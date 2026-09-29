@@ -204,8 +204,8 @@ class primary_index final {
     schema_ptr _table_schema;
     // Non-owning pointer to the cache tracker, which is null when the cache is not set up.
     cache_tracker* _cache_tracker = nullptr;
-    // The caching option of the table, which controls only lookups and populates. Evicts depend
-    // only on `_cache_tracker`, so a partition that stays cached while this is false stays correct.
+    // The caching option of the table, which controls only lookups and populates. Invalidations do
+    // not depend on it, so a partition that stays cached while this is false stays correct.
     bool _cache_enabled = false;
     // Set by the first populate, so that drain_cache() does not scan an index that never had a
     // cached partition. When it is true, `_cache_tracker` is set.
@@ -270,7 +270,7 @@ public:
     ~primary_index() {
         with_allocator(_region.allocator(), [this] {
             _entries.clear_and_dispose([this] (primary_index_entry* e) noexcept {
-                evict_cached_partition(*e);
+                invalidate_cached_partition(*e);
             });
         });
     }
@@ -320,8 +320,8 @@ public:
                 if (old_entry.timestamp == new_entry.timestamp) {
                     return {insert_result::tied, old_entry};
                 }
-                // Overwriting with newer data: evict the stale cached partition.
-                evict_cached_partition(*i);
+                // Overwriting with newer data: the cached partition is stale.
+                invalidate_cached_partition(*i);
                 i->set_entry(new_entry);
                 space_accounting_on_record_freed(old_entry.location);
                 space_accounting_on_record_added(new_entry.location);
@@ -347,14 +347,14 @@ public:
     // Replaces the index value of `key` with `new_entry` only if the index still holds `expected` for
     // the key. Returns false, and changes nothing, if the index holds another value or does not have
     // the key.
-    // Evicts the cached partition and moves the space accounting, as insert() does when it replaces.
+    // Invalidates the cached partition and moves the space accounting, as insert() does when it replaces.
     bool replace_if(const primary_index_key& key, const index_entry& expected, index_entry new_entry) {
         logalloc::reclaim_lock lock(_region);
         auto e = find_entry(key);
         if (!e || e->entry() != expected) {
             return false;
         }
-        evict_cached_partition(*e);
+        invalidate_cached_partition(*e);
         e->set_entry(new_entry);
         space_accounting_on_record_freed(expected.location);
         space_accounting_on_record_added(new_entry.location);
@@ -700,7 +700,7 @@ public:
     future<> drain_cache() {
         if (_cache_used) {
             auto scan = this->scan();
-            while (scan.next_batch(default_scan_batch_size, [this] (const scanned_entry& e) { evict_cached_partition(e._e); })) {
+            while (scan.next_batch(default_scan_batch_size, [this] (const scanned_entry& e) { invalidate_cached_partition(e._e); })) {
                 co_await coroutine::maybe_yield();
             }
         }
@@ -734,9 +734,9 @@ public:
     }
 
 private:
-    void evict_cached_partition(const primary_index_entry& e) noexcept {
+    void invalidate_cached_partition(const primary_index_entry& e) noexcept {
         if (e._cached_entry) {
-            _cache_tracker->evict(e);
+            _cache_tracker->invalidate(e);
         }
     }
 
@@ -767,7 +767,7 @@ private:
     // Evicts the cached partition of an entry that the tree erases, and frees its record in the
     // accounting.
     void dispose_entry(primary_index_entry* e) noexcept {
-        evict_cached_partition(*e);
+        invalidate_cached_partition(*e);
         space_accounting_on_record_freed(e->location());
         --_key_count;
     }
