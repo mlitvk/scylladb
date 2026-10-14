@@ -3930,7 +3930,10 @@ table::table(schema_ptr schema, config config, sstables::table_storage_handle_pt
     , _compaction_manager(compaction_manager)
     , _compaction_strategy(make_compaction_strategy(_schema->compaction_strategy(), _schema->compaction_strategy_options()))
     , _logstor(logstor)
-    , _logstor_index(_schema->logstor_enabled() ? _logstor->make_primary_index(_config.enable_cache, _schema->caching_options().enabled()) : nullptr)
+    // _cache is constructed after the index and destroyed before it. The index only keeps its
+    // address, for the reads of the logstor cache to be accounted in, and has given up its cache
+    // by the time the table stops.
+    , _logstor_index(_schema->logstor_enabled() ? _logstor->make_primary_index(_config.enable_cache ? &_cache : nullptr, _schema->caching_options().enabled()) : nullptr)
     , _sg_manager(make_storage_group_manager())
     , _sstables(make_compound_sstable_set())
     , _sstable_deletion_gate(format("[table {}.{}] sstable_deletion_gate", _schema->ks_name(), _schema->cf_name()))
