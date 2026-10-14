@@ -151,8 +151,8 @@ const compaction_manager& logstor::get_compaction_manager() const noexcept {
     return _segment_manager.get_compaction_manager();
 }
 
-std::unique_ptr<primary_index> logstor::make_primary_index(schema_ptr table_schema, bool with_cache_tracker, bool cache_enabled) {
-    return std::make_unique<primary_index>(std::move(table_schema), _segment_manager, with_cache_tracker ? &_cache_tracker : nullptr,
+std::unique_ptr<primary_index> logstor::make_primary_index(schema_ptr table_schema, row_cache* table_cache, bool cache_enabled) {
+    return std::make_unique<primary_index>(std::move(table_schema), _segment_manager, table_cache ? &_cache_tracker : nullptr, table_cache,
             cache_enabled);
 }
 
