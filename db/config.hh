@@ -295,6 +295,7 @@ public:
     named_value<double> logstor_compaction_space_floor;
     named_value<double> logstor_compaction_utilization_threshold;
     named_value<double> logstor_compaction_min_utilization_threshold;
+    named_value<double> logstor_tablet_migration_utilization_level;
     named_value<float> logstor_compaction_max_shares;
     named_value<double> logstor_critical_disk_utilization_level;
     named_value<uint32_t> file_cache_size_in_mb;

@@ -29,4 +29,9 @@ class record_stream_sink;
 // when the configured level is not in (0, 1] at start.
 inline constexpr double default_critical_disk_utilization_level = 0.9;
 
+// The default of the logstor_tablet_migration_utilization_level option. It is below
+// default_critical_disk_utilization_level, so that a shard stops taking tablets before it rejects
+// writes.
+inline constexpr double default_tablet_migration_utilization_level = 0.85;
+
 } // namespace replica::logstor

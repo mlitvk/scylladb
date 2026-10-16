@@ -61,6 +61,8 @@ public:
 // capacity that logstor_critical_disk_utilization_level gives. It admits or rejects each write
 // before the write takes room in a buffer, and counts the frames of the admitted writes until
 // their index insert. A logstor holds one space check, which refers to its segment manager.
+// The space check also logs a warning when the tablet migration level is not below the space level,
+// because such a shard takes the tablets that migrate into it until it rejects writes.
 class space_check {
 public:
     // Counts the padded frame of an admitted write in the pending bytes until it is destroyed.
@@ -77,7 +79,10 @@ public:
         ~pending_frame();
     };
 
-    space_check(const segment_manager& segment_manager, utils::updateable_value<double> level);
+    // `tablet_migration_level` is the level above which the segment manager refuses a tablet that
+    // migrates into the shard. The space check only compares it with the space level.
+    space_check(const segment_manager& segment_manager, utils::updateable_value<double> level,
+            utils::updateable_value<double> tablet_migration_level);
 
     space_check(const space_check&) = delete;
     space_check& operator=(const space_check&) = delete;
@@ -119,10 +124,14 @@ private:
     double _level_in_effect{default_critical_disk_utilization_level};
     utils::updateable_value<double> _level;
     utils::observer<double> _level_observer;
+    utils::updateable_value<double> _tablet_migration_level;
+    utils::observer<double> _tablet_migration_level_observer;
 
     // Sets the limit to `level` of the usable capacity, and returns true.
     // Logs a warning, changes nothing and returns false when `level` is not in (0, 1].
     bool set_level(double level) noexcept;
+    // Logs a warning when the tablet migration level is at or above the space level in effect.
+    void check_level_order() const noexcept;
 
     // Returns true when the index insert of a write to `key` at `ts`, whose padded frame size is
     // `padded_size`, would add to the padded live record bytes: the write of a key that `index`
