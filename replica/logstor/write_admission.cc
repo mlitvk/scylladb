@@ -30,7 +30,7 @@ utilization_level::utilization_level(std::string_view name, uint64_t capacity, d
         , _level(std::move(level))
         , _level_observer(_level.observe([this] (double level) {
             if (set_level(level)) {
-                logstor_logger.info("Updating the critical {} utilization level to {}", _name, level);
+                logstor_logger.info("Updating the {} to {}", _name, level);
                 if (_on_update) {
                     _on_update();
                 }
@@ -58,7 +58,7 @@ bool utilization_level::clear_warned(uint64_t used) noexcept {
 
 bool utilization_level::set_level(double level) noexcept {
     if (!(level > 0 && level <= 1)) {
-        logstor_logger.warn("Ignoring the critical {} utilization level {}, because it is not in (0, 1]. The level {} stays in effect",
+        logstor_logger.warn("Ignoring the {} {}, because it is not in (0, 1]. The level {} stays in effect",
                 _name, level, _level_in_effect);
         return false;
     }
@@ -87,11 +87,14 @@ write_admission::pending_frame::~pending_frame() {
 }
 
 write_admission::write_admission(const segment_manager& segment_manager, utils::updateable_value<double> space_level,
-        size_t available_memory, utils::updateable_value<double> memory_level)
+        size_t available_memory, utils::updateable_value<double> memory_level,
+        utils::updateable_value<double> tablet_migration_level)
         : _segment_manager(segment_manager)
-        , _disk_space("disk", segment_manager.usable_capacity(), default_critical_disk_utilization_level, std::move(space_level))
-        , _memory("memory", available_memory, default_critical_memory_utilization_level, std::move(memory_level),
-                [this] { log_memory_level_crossing(); }) {
+        , _disk_space("critical disk utilization level", segment_manager.usable_capacity(), default_critical_disk_utilization_level, std::move(space_level))
+        , _memory("critical memory utilization level", available_memory, default_critical_memory_utilization_level, std::move(memory_level),
+                [this] { log_memory_level_crossing(); })
+        , _tablet_migration("tablet migration disk utilization level", segment_manager.usable_capacity(),
+                default_tablet_migration_disk_utilization_level, std::move(tablet_migration_level)) {
 }
 
 void write_admission::after_recovery() noexcept {
@@ -147,6 +150,11 @@ std::expected<write_admission::pending_frame, std::exception_ptr> write_admissio
                 "that the critical disk utilization level allows", space_used, _disk_space.limit());
     }
     return pending_frame(*this, padded_size);
+}
+
+bool write_admission::pool_critical() const noexcept {
+    const uint64_t live_bytes = _segment_manager.live_padded_record_bytes();
+    return _tablet_migration.above(live_bytes) || _disk_space.above(live_bytes);
 }
 
 void write_admission::note_space_rejected() noexcept {

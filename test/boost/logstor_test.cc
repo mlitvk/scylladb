@@ -35,6 +35,7 @@
 
 #include "exceptions/exceptions.hh"
 #include "mutation/canonical_mutation.hh"
+#include "replica/logstor/cluster_options.hh"
 #include "replica/logstor/compaction_policy.hh"
 #include "replica/logstor/column_mapping_registry.hh"
 #include "replica/logstor/index.hh"
@@ -63,6 +64,7 @@
 #include <seastar/core/simple-stream.hh>
 #include "partition_slice_builder.hh"
 #include "serializer_impl.hh"
+#include "test/lib/cql_test_env.hh"
 #include "test/lib/exception_utils.hh"
 #include "test/lib/eventually.hh"
 #include "test/lib/logstor_record_utils.hh"
@@ -2340,6 +2342,91 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_usable_capacity_leaves_out_the_pool_reserv
 
     store.write_new_key().get();
     BOOST_REQUIRE_EQUAL(store.sm().space_utilization(), double(store.sm().live_padded_record_bytes()) / store.sm().usable_capacity());
+}
+
+// Checks that pool_critical() compares the tablet migration level with the space utilization. A
+// level a little below the space utilization is above the live record bytes as a fraction of the
+// whole disk, because the usable capacity leaves out the reserves of the segment pool.
+SEASTAR_THREAD_TEST_CASE(test_logstor_pool_critical_compares_the_space_utilization_with_the_level) {
+    utils::updateable_value_source<double> migration_level(1.0);
+    space_level_test_store store(1.0, logstor_params{
+        .tablet_migration_disk_utilization_level = utils::updateable_value<double>(migration_level),
+    });
+    store.write_while_at_most(store.sm().usable_capacity() / 5);
+    const double utilization = store.sm().space_utilization();
+    BOOST_REQUIRE(!store.ls.pool_critical());
+
+    migration_level.set(0.95 * utilization);
+    BOOST_REQUIRE(store.ls.pool_critical());
+    // The tablet migration level does not affect the writes.
+    store.write_new_key().get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 0);
+
+    migration_level.set(1.05 * store.sm().space_utilization());
+    BOOST_REQUIRE(!store.ls.pool_critical());
+}
+
+// Checks that the pool of a shard above its space level is critical also when the tablet migration
+// level is higher, so that a shard that rejects writes does not take tablets.
+SEASTAR_THREAD_TEST_CASE(test_logstor_pool_is_critical_above_the_space_level) {
+    utils::updateable_value_source<double> migration_level(1.0);
+    space_level_test_store store(1.0, logstor_params{
+        .tablet_migration_disk_utilization_level = utils::updateable_value<double>(migration_level),
+    });
+    store.write_while_at_most(store.sm().usable_capacity() / 5);
+    const double utilization = store.sm().space_utilization();
+
+    for (double level : {1.0, 2 * utilization}) {
+        migration_level.set(level);
+        store.level.set(0.95 * utilization);
+        BOOST_REQUIRE(store.ls.pool_critical());
+        store.level.set(1.05 * utilization);
+        BOOST_REQUIRE(!store.ls.pool_critical());
+    }
+}
+
+// Checks that the database reports the logstor pool as critical, for the tablet migration level that
+// the database gives to the store, on each shard that holds records and on no other shard.
+SEASTAR_THREAD_TEST_CASE(test_logstor_database_pool_critical_follows_the_level) {
+    cql_test_config cfg;
+    cfg.db_config->logstor_sparse_files(true);
+    cfg.db_config->experimental_features({db::experimental_features_t::feature::LOGSTOR});
+    cfg.db_config->tablets_mode_for_new_keyspaces(db::tablets_mode_t::mode::enabled);
+    cfg.db_config->logstor_disk_size_in_mb(16);
+    cfg.db_config->logstor_file_size_in_mb(4);
+    cfg.initial_tablets = 2;
+
+    do_with_cql_env_thread([] (cql_test_env& e) {
+        // Sets the level on each shard, as the listener of cluster config does.
+        auto set_migration_level = [&e] (double level) {
+            e.db().invoke_on_all([level] (replica::database& db) {
+                db.logstor_cluster_options().tablet_migration_disk_utilization_level.set(level);
+            }).get();
+        };
+        // Checks that the pool is critical on each shard that holds records of the table, and on
+        // no other shard. Returns false if no shard holds records.
+        auto pool_critical_where_records_are = [&e] {
+            return e.db().map_reduce0([] (replica::database& db) {
+                const bool has_records = db.find_column_family("ks", "t").logstor_live_record_bytes() > 0;
+                BOOST_REQUIRE_EQUAL(db.logstor_pool_critical(), has_records);
+                return has_records;
+            }, false, std::logical_or<bool>()).get();
+        };
+
+        e.execute_cql("CREATE TABLE ks.t (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'").get();
+        set_migration_level(0.000001);
+        BOOST_REQUIRE(!pool_critical_where_records_are());
+
+        for (int pk = 0; pk < 20; ++pk) {
+            e.execute_cql(format("INSERT INTO ks.t (pk, v) VALUES ({}, '{}')", pk, sstring(20 * 1024, 'x'))).get();
+        }
+        BOOST_REQUIRE(pool_critical_where_records_are());
+
+        set_migration_level(1);
+        e.db().invoke_on_all([] (replica::database& db) {
+            BOOST_REQUIRE(!db.logstor_pool_critical());
+        }).get();
+    }, std::move(cfg)).get();
 }
 
 // Checks that a write that would take the live records above the space level fails with the

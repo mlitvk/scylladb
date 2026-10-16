@@ -1179,6 +1179,7 @@ database::init_logstor() {
         .critical_disk_utilization_level = utils::updateable_value<double>(_logstor_cluster_options->critical_disk_utilization_level),
         .available_memory = _dbcfg.available_memory,
         .critical_memory_utilization_level = utils::updateable_value<double>(_logstor_cluster_options->critical_memory_utilization_level),
+        .tablet_migration_disk_utilization_level = utils::updateable_value<double>(_logstor_cluster_options->tablet_migration_disk_utilization_level),
     };
     _logstor_catalog = std::make_unique<database_logstor_catalog>(*this);
     _logstor = std::make_unique<logstor::logstor>(std::move(cfg), _row_cache_tracker, *_logstor_catalog);
@@ -3428,6 +3429,10 @@ uint64_t database::get_logstor_disk_space_used() const {
 
 uint64_t database::logstor_space_on_disk() const {
     return _logstor ? _logstor->get_segment_manager().get_usage().space_on_disk : 0;
+}
+
+bool database::logstor_pool_critical() const {
+    return _logstor && _logstor->pool_critical();
 }
 
 uint64_t database::disk_space_used() const {

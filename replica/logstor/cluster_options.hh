@@ -18,6 +18,7 @@ namespace replica::logstor {
 struct cluster_options {
     utils::updateable_value_source<double> critical_disk_utilization_level{default_critical_disk_utilization_level};
     utils::updateable_value_source<double> critical_memory_utilization_level{default_critical_memory_utilization_level};
+    utils::updateable_value_source<double> tablet_migration_disk_utilization_level{default_tablet_migration_disk_utilization_level};
 };
 
 } // namespace replica::logstor

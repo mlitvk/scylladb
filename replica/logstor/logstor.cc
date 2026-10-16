@@ -67,7 +67,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
         }, [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
     , _admission(_segment_manager, std::move(config.critical_disk_utilization_level),
-            config.available_memory, std::move(config.critical_memory_utilization_level)) {
+            config.available_memory, std::move(config.critical_memory_utilization_level),
+            std::move(config.tablet_migration_disk_utilization_level)) {
 
     namespace sm = seastar::metrics;
 
@@ -133,6 +134,10 @@ size_t logstor::get_memory_usage() const {
 
 void logstor::update_total_memory_usage(size_t total) noexcept {
     _admission.update_memory_usage(total);
+}
+
+bool logstor::pool_critical() const noexcept {
+    return _admission.pool_critical();
 }
 
 segment_manager& logstor::get_segment_manager() noexcept {

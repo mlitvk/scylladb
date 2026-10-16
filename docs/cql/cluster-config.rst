@@ -410,6 +410,14 @@ Available options
        Deletes and overwrites of existing keys are still accepted, but do not free index memory;
        truncating or dropping a table, or migrating tablets to other nodes, does. Range: greater
        than 0, at most 1; ``1`` disables the check. Default: ``0.6``.
+   * - ``logstor_tablet_migration_disk_utilization_level``
+     - float
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - The fraction of a shard's usable logstor disk space above which the shard refuses logstor
+       tablets that migrate into it. User writes are not affected. A shard above
+       ``logstor_critical_disk_utilization_level`` also refuses tablets, so keep this level below
+       that one to make a shard stop taking tablets before it rejects writes. Range: greater than
+       0, at most 1; ``1`` leaves only the other level. Default: ``0.85``.
 
 .. _cql-cluster-config-yaml-options:
 
