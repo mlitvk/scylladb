@@ -1782,13 +1782,15 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_and_separator_flush) {
 }
 
 // A started store of the default test geometry with one group, whose space level the test changes
-// through `level`.
+// through `level`, and whose tablet migration level the test changes through
+// `tablet_migration_level`.
 class space_level_test_store {
 public:
     schema_ptr schema = make_kv_schema();
     tmpdir dir;
     shared_logstor_cache cache;
     utils::updateable_value_source<double> level;
+    utils::updateable_value_source<double> tablet_migration_level{default_tablet_migration_utilization_level};
     test_table_catalog no_tables;
     logstor ls;
     std::optional<test_logstor_group> cg;
@@ -1800,6 +1802,7 @@ public:
         : level(initial_level)
         , ls(make_test_logstor_config(dir.path(), logstor_params{
                 .critical_disk_utilization_level = utils::updateable_value<double>(level),
+                .tablet_migration_utilization_level = utils::updateable_value<double>(tablet_migration_level),
             }), cache.shared_tracker, no_tables) {
         ls.do_recovery().get();
         ls.start().get();
@@ -1933,6 +1936,21 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_usable_capacity_leaves_out_the_compaction_
 
     store.write_new_key().get();
     BOOST_REQUIRE_EQUAL(store.sm().space_utilization(), double(store.sm().live_padded_record_bytes()) / store.sm().usable_capacity());
+}
+
+// Checks that pool_critical() compares the tablet migration level with the space utilization. A
+// level a little below the space utilization is above the live record bytes as a fraction of the
+// whole disk, because the usable capacity leaves out the compaction reserve.
+SEASTAR_THREAD_TEST_CASE(test_logstor_pool_critical_compares_the_space_utilization_with_the_level) {
+    space_level_test_store store(1.0);
+    BOOST_REQUIRE(!store.sm().pool_critical());
+
+    store.write_while_at_most(store.sm().usable_capacity() / 5);
+    const double utilization = store.sm().space_utilization();
+    store.tablet_migration_level.set(0.95 * utilization);
+    BOOST_REQUIRE(store.sm().pool_critical());
+    store.tablet_migration_level.set(1.05 * utilization);
+    BOOST_REQUIRE(!store.sm().pool_critical());
 }
 
 // Checks that a write that would take the live records above the space level fails with the

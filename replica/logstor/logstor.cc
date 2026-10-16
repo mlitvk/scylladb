@@ -73,19 +73,26 @@ space_check::pending_frame::~pending_frame() {
     }
 }
 
-space_check::space_check(const segment_manager& segment_manager, utils::updateable_value<double> level)
+space_check::space_check(const segment_manager& segment_manager, utils::updateable_value<double> level,
+        utils::updateable_value<double> tablet_migration_level)
         : _segment_manager(segment_manager)
         , _level(std::move(level))
         , _level_observer(_level.observe([this] (double level) {
             if (set_level(level)) {
                 logstor_logger.info("Updating the critical disk utilization level to {}", level);
+                check_level_order();
             }
+        }))
+        , _tablet_migration_level(std::move(tablet_migration_level))
+        , _tablet_migration_level_observer(_tablet_migration_level.observe([this] (double) {
+            check_level_order();
         })) {
     // A level outside the range leaves the default level in effect, as a live update to such a
     // level leaves the level before it.
     if (!set_level(_level())) {
         set_level(_level_in_effect);
     }
+    check_level_order();
 }
 
 void space_check::after_recovery() noexcept {
@@ -140,6 +147,14 @@ bool space_check::adds_live_records(const primary_index& index, const primary_in
     return !old || (old->timestamp <= ts && padded_size > ondisk::padded_frame_size(old->location.size));
 }
 
+void space_check::check_level_order() const noexcept {
+    if (_tablet_migration_level() >= _level_in_effect) {
+        logstor_logger.warn("The tablet migration utilization level {} is not below the critical disk utilization level {}, "
+                "so the shard takes the tablets that migrate into it until it rejects writes",
+                _tablet_migration_level(), _level_in_effect);
+    }
+}
+
 void space_check::note_rejected() noexcept {
     ++_writes_rejected;
     if (!_over_level) {
@@ -169,7 +184,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
             .flush_sg = config.flush_sg,
         }, [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
-    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level)) {
+    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level),
+            config.segment_manager_cfg.tablet_migration_utilization_level) {
 
     namespace sm = seastar::metrics;
 

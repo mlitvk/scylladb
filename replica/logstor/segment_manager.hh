@@ -24,6 +24,7 @@
 #include "replica/logstor/segment_scanner.hh"
 #include "replica/logstor/write_buffer.hh"
 #include "replica/logstor/compaction.hh"
+#include "replica/logstor/logstor_fwd.hh"
 #include "replica/logstor/segment_stats.hh"
 #include "types.hh"
 #include "utils/phased_barrier.hh"
@@ -69,6 +70,9 @@ struct segment_manager_config {
     // utilization_threshold_curve. At or above compaction_utilization_threshold the threshold is
     // constant above the anchor.
     utils::updateable_value<double> compaction_min_utilization_threshold{default_compaction_min_utilization_threshold};
+    // The space utilization above which the shard refuses a tablet that migrates into it, see
+    // segment_manager::pool_critical().
+    utils::updateable_value<double> tablet_migration_utilization_level{default_tablet_migration_utilization_level};
     seastar::scheduling_group compaction_sg;
     utils::updateable_value<float> compaction_static_shares;
     // The shares of the compaction scheduling group at the space floor, see
@@ -187,6 +191,11 @@ public:
     // After a shrink of the disk size, the segments above the configured count hold records until
     // they are retired, so the fraction can be above 1.
     double space_utilization() const noexcept;
+
+    // Returns true when space_utilization() is above tablet_migration_utilization_level. The level
+    // is below the level at which the shard rejects writes, so that the shard stops taking tablets
+    // before it rejects writes.
+    bool pool_critical() const noexcept;
 
     // The statistics of the segments that the compaction groups of this shard own, with their
     // distribution by utilization. The segment_set of each group adds its changes to them. A group

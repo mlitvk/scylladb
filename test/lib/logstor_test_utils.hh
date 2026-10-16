@@ -122,6 +122,7 @@ struct logstor_params {
     // The space level of 1 disables the check, so that a test that fills the store does not fail
     // its writes. A test of the level gives a value of an updateable_value_source, to change it.
     utils::updateable_value<double> critical_disk_utilization_level{1.0};
+    utils::updateable_value<double> tablet_migration_utilization_level{replica::logstor::default_tablet_migration_utilization_level};
 };
 
 inline replica::logstor::logstor_config make_test_logstor_config(const std::filesystem::path& base_dir, logstor_params params = {}) {
@@ -136,6 +137,7 @@ inline replica::logstor::logstor_config make_test_logstor_config(const std::file
             .format_retry_interval = params.format_retry_interval,
             .compaction_enabled = params.compaction_enabled,
             .compaction_min_utilization_threshold = utils::updateable_value<double>(params.compaction_min_utilization_threshold),
+            .tablet_migration_utilization_level = params.tablet_migration_utilization_level,
             .compaction_sg = seastar::current_scheduling_group(),
             .compaction_static_shares = utils::updateable_value<float>(0.0f),
             .compaction_max_shares = utils::updateable_value<float>(2000.0f),
