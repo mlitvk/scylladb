@@ -736,6 +736,10 @@ public:
         return _cfg.sparse_files ? get_segment_bytes_in_use() : get_disk_usage();
     }
 
+    bool pool_critical() const noexcept {
+        return space_utilization() > _cfg.tablet_migration_utilization_level();
+    }
+
     shard_segment_totals& shard_segment_stats() noexcept {
         return _segment_stats;
     }
@@ -2917,6 +2921,10 @@ uint64_t segment_manager::usable_capacity() const noexcept {
 
 double segment_manager::space_utilization() const noexcept {
     return _impl->space_utilization();
+}
+
+bool segment_manager::pool_critical() const noexcept {
+    return _impl->pool_critical();
 }
 
 shard_segment_totals& segment_manager::shard_segment_stats() noexcept {

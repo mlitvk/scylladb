@@ -1071,6 +1071,9 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , logstor_compaction_min_utilization_threshold(this, "logstor_compaction_min_utilization_threshold", liveness::LiveUpdate, value_status::Used, 0.1,
         "The utilization threshold of logstor compaction while more than twice logstor_compaction_space_floor of the disk is free. It limits the space that segments with a few long-lived records hold, "
         "at a lower write amplification than logstor_compaction_utilization_threshold. A value at or above logstor_compaction_utilization_threshold keeps that threshold also when more of the disk is free.")
+    , logstor_tablet_migration_utilization_level(this, "logstor_tablet_migration_utilization_level", liveness::LiveUpdate, value_status::Used, replica::logstor::default_tablet_migration_utilization_level,
+        "Fraction of the usable logstor store of a shard that live data may take. Above it, the shard refuses a tablet that migrates into it, and the node reports the shard as critical to the topology coordinator. "
+        "The usable store is the same as for logstor_critical_disk_utilization_level. Keep this level below that one, so that a shard stops taking tablets before it rejects writes. User writes are not affected.")
     , logstor_compaction_max_shares(this, "logstor_compaction_max_shares", liveness::LiveUpdate, value_status::Used, 2000,
         "Maximum CPU shares of the logstor compaction scheduling group, reached at logstor_compaction_space_floor. As the free space falls from twice the space floor to the space floor, the shares increase linearly from 50.")
     , logstor_critical_disk_utilization_level(this, "logstor_critical_disk_utilization_level", liveness::LiveUpdate, value_status::Used, replica::logstor::default_critical_disk_utilization_level,
