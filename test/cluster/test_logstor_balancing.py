@@ -15,11 +15,13 @@ import struct
 import time
 from collections import defaultdict
 
+import pytest
+from cassandra import ConsistencyLevel
 from cassandra.murmur3 import murmur3
 
 from test.pylib.rest_client import read_barrier
 from test.pylib.scylla_cluster_manager import ScyllaClusterManager
-from test.pylib.tablets import get_all_tablet_replicas, get_tablet_count
+from test.pylib.tablets import get_all_tablet_replicas, get_tablet_count, get_tablet_replica
 from test.pylib.util import wait_for
 from test.cluster.util import get_topology_coordinator, new_test_keyspace
 
@@ -79,8 +81,9 @@ async def keys_by_tablet(manager: ScyllaClusterManager, server, ks: str, table: 
     return [(t.last_token, t.replicas[0][0], keys[t.last_token]) for t in tablets]
 
 
-async def write(cql, ks: str, keys: list[int], value: str):
+async def write(cql, ks: str, keys: list[int], value: str, consistency_level: int | None = None):
     insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+    insert.consistency_level = consistency_level
     await asyncio.gather(*[cql.run_async(insert, [pk, value]) for pk in keys])
 
 
@@ -100,6 +103,31 @@ async def flush_and_refresh(manager: ScyllaClusterManager, servers):
 
 async def placement(manager: ScyllaClusterManager, server, ks: str):
     return sorted((t.last_token, t.replicas) for t in await get_all_tablet_replicas(manager, server, ks, 'test'))
+
+
+migration_level_option = 'logstor_tablet_migration_utilization_level'
+
+# The topology coordinator logs this line when it rolls a migration back.
+rollback_log = 'Will set tablet .* stage to cleanup_target'
+
+
+def critical_pool_reason(host, shard: int) -> str:
+    """Returns the reason that the topology coordinator gives when it rolls back a migration into
+    a shard whose logstor pool is critical"""
+    return f'critical logstor pool on {host} shard {shard}'
+
+
+async def set_migration_level(manager: ScyllaClusterManager, servers, level: float):
+    """Changes the tablet migration level of the running nodes, and waits until each node uses the
+    new level. A node reads its configuration again some time after the update, and a stream that
+    starts before that meets the old level."""
+    for s in servers:
+        await manager.server_update_config(s.server_id, migration_level_option, level)
+    async def level_in_use() -> bool | None:
+        values = [float(await manager.api.get_config(s.ip_addr, migration_level_option)) for s in servers]
+        if all(v == level for v in values):
+            return True
+    await wait_for(level_in_use, time.time() + 60)
 
 
 async def test_tablet_split_trigger_by_size(manager: ScyllaClusterManager):
@@ -362,3 +390,249 @@ async def test_tablet_sizes_reach_coordinator(manager: ScyllaClusterManager):
         assert load.effective_capacity >= disk_usage
         assert load.storage_load == size
         assert 0 <= load.storage_utilization < 1
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_pool_critical_rolls_back_migration(manager: ScyllaClusterManager):
+    """
+    The live records of a node take more of its usable logstor capacity than
+    logstor_tablet_migration_utilization_level. A logstor tablet moved into it must be refused, and
+    the topology coordinator must roll the migration back rather than retry it, because the node
+    reports the shard as critical. The coordinator must not roll back the migration of an
+    sstable tablet into the same node when its streaming stage fails once, because the pool of a
+    shard says nothing about the disk. Once the level is raised, the logstor move succeeds.
+    """
+    value = 'x' * (60 * 1024)
+    # 25 keys of 60KB in each of the two tablets of the target node take about 3MB of its 6MB
+    # usable capacity, above the level of 0.25. The tablet to move holds a few keys, so it has records to
+    # stream: a tablet with no live record streams nothing, and nothing would be refused.
+    keys_per_tablet = 25
+    keys_to_move = 4
+    critical_cfg = cfg | {migration_level_option: 0.25}
+    stream_cmdline = cmdline + ['--logger-log-level', 'stream_blob=debug']
+
+    servers = await manager.servers_add(2, cmdline=stream_cmdline, config=critical_cfg, property_file={'dc': 'dc1', 'rack': 'r1'})
+    cql = manager.get_cql()
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await cql.run_async(f"CREATE TABLE {ks}.sst (pk int PRIMARY KEY, v text)")
+
+        source_host = await manager.get_host_id(servers[0].server_id)
+        target_host = await manager.get_host_id(servers[1].server_id)
+        tablets = await keys_by_tablet(manager, servers[0], ks, 'test', keys_per_tablet)
+        assert sorted(host for _, host, _ in tablets) == sorted([source_host] * 2 + [target_host] * 2), f"expected 2 tablets on each node, got {tablets}"
+        moved_token, _, moved_keys = next(t for t in tablets if t[1] == source_host)
+        moved_keys = moved_keys[:keys_to_move]
+        await write(cql, ks, [pk for _, host, keys in tablets if host == target_host for pk in keys] + moved_keys, value)
+        await flush_and_refresh(manager, servers)
+
+        target_log = await manager.server_open_log(servers[1].server_id)
+        target_mark = await target_log.mark()
+        coordinator = await manager.find_server_by_host_id(servers, await get_topology_coordinator(manager))
+        coordinator_log = await manager.server_open_log(coordinator.server_id)
+        coordinator_mark = await coordinator_log.mark()
+
+        try:
+            await manager.api.move_tablet(servers[0].ip_addr, ks, 'test', source_host, 0, target_host, 0, moved_token)
+        except Exception as e:
+            logger.info(f"move_tablet failed: {e}")
+        await target_log.wait_for('rejected streamed logstor records', from_mark=target_mark, timeout=60)
+        await coordinator_log.wait_for(f'{rollback_log}: .*{critical_pool_reason(target_host, 0)}', from_mark=coordinator_mark, timeout=60)
+        await manager.api.quiesce_topology(servers[0].ip_addr)
+        assert await get_tablet_replica(manager, servers[0], ks, 'test', moved_token) == (source_host, 0)
+
+        # The injection makes the coordinator handle the streaming stage of the next migration one
+        # time as if the stream failed, before the stream starts. The coordinator rolls back at this
+        # point only when the target does not take the tablet, so here it must start the stream.
+        sst_token = next(t for t in await get_all_tablet_replicas(manager, servers[0], ks, 'sst') if t.replicas[0][0] == source_host).last_token
+        coordinator_mark = await coordinator_log.mark()
+        await manager.api.enable_injection(coordinator.ip_addr, 'stream_tablet_fail', one_shot=True)
+        await manager.api.move_tablet(servers[0].ip_addr, ks, 'sst', source_host, 0, target_host, 0, sst_token)
+        assert await get_tablet_replica(manager, servers[0], ks, 'sst', sst_token) == (target_host, 0)
+        rollbacks = await coordinator_log.grep(rollback_log, from_mark=coordinator_mark)
+        assert rollbacks == [], f"the sstable migration was rolled back: {[line for line, _ in rollbacks]}"
+
+        await set_migration_level(manager, servers, 0.85)
+        await flush_and_refresh(manager, servers)
+        await manager.api.move_tablet(servers[0].ip_addr, ks, 'test', source_host, 0, target_host, 0, moved_token)
+        assert await get_tablet_replica(manager, servers[0], ks, 'test', moved_token) == (target_host, 0)
+
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk IN ({', '.join(map(str, moved_keys))})")
+        assert sorted(r.pk for r in rows) == sorted(moved_keys)
+        assert all(r.v == value for r in rows)
+
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_pool_critical_of_another_shard_does_not_roll_back_migration(manager: ScyllaClusterManager):
+    """
+    The logstor pool of shard 0 of a node is critical, and shard 1 of the same node holds no
+    records. The node reports only shard 0 as critical, so the topology coordinator must roll
+    back a logstor migration into shard 0, and it must not roll back a logstor migration into
+    shard 1 when its streaming stage fails once.
+    """
+    value = 'x' * (60 * 1024)
+    # Each shard has a usable capacity of 6MB. 25 keys of 60KB in each of the two tablets of the
+    # target node take about 3MB of shard 0, above the level of 0.25. The tablet to move holds a few
+    # keys, so it has records to stream.
+    keys_per_tablet = 25
+    keys_to_move = 4
+    # Both nodes have two shards, so that the tablets of the table are spread equally over the nodes.
+    two_shard_cmdline = cmdline[:-2] + ['--smp', '2']
+    assert cmdline[-2:] == ['--smp', '1']
+
+    servers = await manager.servers_add(2, cmdline=two_shard_cmdline, config=cfg | {migration_level_option: 0.25}, property_file={'dc': 'dc1', 'rack': 'r1'})
+    cql = manager.get_cql()
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+
+        source_host = await manager.get_host_id(servers[0].server_id)
+        target_host = await manager.get_host_id(servers[1].server_id)
+        tablets = await keys_by_tablet(manager, servers[0], ks, 'test', keys_per_tablet)
+        assert sorted(host for _, host, _ in tablets) == sorted([source_host] * 2 + [target_host] * 2), f"expected 2 tablets on each node, got {tablets}"
+
+        # Both tablets of the target node go to shard 0, while they hold no records.
+        shard_of_tablet = {}
+        for t in await get_all_tablet_replicas(manager, servers[0], ks, 'test'):
+            host, shard = t.replicas[0]
+            shard_of_tablet[t.last_token] = shard
+            if host == target_host and shard != 0:
+                await manager.api.move_tablet(servers[0].ip_addr, ks, 'test', target_host, shard, target_host, 0, t.last_token)
+
+        moved_token, _, moved_keys = next(t for t in tablets if t[1] == source_host)
+        source_shard = shard_of_tablet[moved_token]
+        moved_keys = moved_keys[:keys_to_move]
+        await write(cql, ks, [pk for _, host, keys in tablets if host == target_host for pk in keys] + moved_keys, value)
+        await flush_and_refresh(manager, servers)
+
+        coordinator = await manager.find_server_by_host_id(servers, await get_topology_coordinator(manager))
+        coordinator_log = await manager.server_open_log(coordinator.server_id)
+        coordinator_mark = await coordinator_log.mark()
+
+        # The roll-back with shard 0 in its reason shows that the coordinator has the report of the
+        # node before the move into shard 1 starts.
+        try:
+            await manager.api.move_tablet(servers[0].ip_addr, ks, 'test', source_host, source_shard, target_host, 0, moved_token)
+        except Exception as e:
+            logger.info(f"move_tablet failed: {e}")
+        await coordinator_log.wait_for(f'{rollback_log}: .*{critical_pool_reason(target_host, 0)}', from_mark=coordinator_mark, timeout=60)
+        await manager.api.quiesce_topology(servers[0].ip_addr)
+        assert await get_tablet_replica(manager, servers[0], ks, 'test', moved_token) == (source_host, source_shard)
+
+        # The injection makes the coordinator handle the streaming stage of the next migration one
+        # time as if the stream failed, before the stream starts.
+        coordinator_mark = await coordinator_log.mark()
+        await manager.api.enable_injection(coordinator.ip_addr, 'stream_tablet_fail', one_shot=True)
+        await manager.api.move_tablet(servers[0].ip_addr, ks, 'test', source_host, source_shard, target_host, 1, moved_token)
+        assert await get_tablet_replica(manager, servers[0], ks, 'test', moved_token) == (target_host, 1)
+        rollbacks = await coordinator_log.grep(rollback_log, from_mark=coordinator_mark)
+        assert rollbacks == [], f"the migration into shard 1 was rolled back: {[line for line, _ in rollbacks]}"
+
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk IN ({', '.join(map(str, moved_keys))})")
+        assert sorted(r.pk for r in rows) == sorted(moved_keys)
+        assert all(r.v == value for r in rows)
+
+
+async def test_decommission_fails_into_critical_pool(manager: ScyllaClusterManager):
+    """
+    The only node that can take the logstor tablets of a decommissioned node has a critical logstor
+    pool. The shard refuses the streams, and the topology coordinator must roll the migrations back
+    and fail the decommission with the reason, as it does for a node whose disk is full. The
+    decommission must not wait for the pool. Once the level is raised, the decommission completes.
+    """
+    value = 'x' * (60 * 1024)
+    # 25 keys of 60KB in each of the two tablets of the critical node take about 3MB of its 6MB usable
+    # capacity, above the level of 0.25. Each tablet of the decommissioned node holds a few keys, so it
+    # has records to stream: a tablet with no live record streams nothing, and nothing would be refused.
+    critical_keys_per_tablet = 25
+    leaving_keys_per_tablet = 4
+
+    critical = await manager.server_add(cmdline=cmdline, config=cfg | {migration_level_option: 0.25}, property_file={'dc': 'dc1', 'rack': 'r1'})
+    leaving = await manager.server_add(cmdline=cmdline, config=cfg, property_file={'dc': 'dc1', 'rack': 'r1'})
+    servers = [critical, leaving]
+    cql = manager.get_cql()
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 4}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+
+        critical_host = await manager.get_host_id(critical.server_id)
+        leaving_host = await manager.get_host_id(leaving.server_id)
+        tablets = await keys_by_tablet(manager, critical, ks, 'test', critical_keys_per_tablet)
+        assert sorted(host for _, host, _ in tablets) == sorted([critical_host] * 2 + [leaving_host] * 2), f"expected 2 tablets on each node, got {tablets}"
+        keys = [pk for _, host, tablet_keys in tablets for pk in (tablet_keys if host == critical_host else tablet_keys[:leaving_keys_per_tablet])]
+        await write(cql, ks, keys, value)
+        await flush_and_refresh(manager, servers)
+        before = await placement(manager, critical, ks)
+
+        await manager.decommission_node(leaving.server_id, expected_error=critical_pool_reason(critical_host, 0), timeout=120)
+        await manager.api.quiesce_topology(critical.ip_addr)
+        assert leaving.server_id in [s.server_id for s in await manager.running_servers()]
+        assert await placement(manager, critical, ks) == before, "expected no logstor tablet to move into the critical node"
+
+        await set_migration_level(manager, [critical], 0.85)
+        await flush_and_refresh(manager, servers)
+        await manager.decommission_node(leaving.server_id, timeout=120)
+        assert all(replicas == [(critical_host, 0)] for _, replicas in await placement(manager, critical, ks))
+
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test")
+        assert sorted(r.pk for r in rows) == sorted(keys)
+        assert all(r.v == value for r in rows)
+
+
+async def test_removenode_fails_into_critical_pool(manager: ScyllaClusterManager):
+    """
+    The only node that can take the logstor replicas of a removed node has a critical logstor
+    pool. The shard refuses the streams that rebuild the replicas, and the topology coordinator must
+    roll the rebuilds back and fail the removenode with the reason. Once the level is raised, the
+    removenode completes.
+    """
+    value = 'x' * (60 * 1024)
+    # With a replication factor of 2 and two racks, each tablet has a replica on the node of rack r1
+    # and a replica on one of the two nodes of rack r2. So the replicas of the removed node can be
+    # rebuilt only on the other node of r2, which is the critical node.
+    # 25 keys of 60KB in each of the two tablets of the critical node take about 3MB of its 6MB usable
+    # capacity, above the level of 0.25. Each tablet of the removed node holds a few keys, so it has
+    # records to stream.
+    critical_keys_per_tablet = 25
+    removed_keys_per_tablet = 4
+
+    source = await manager.server_add(cmdline=cmdline, config=cfg, property_file={'dc': 'dc1', 'rack': 'r1'})
+    critical = await manager.server_add(cmdline=cmdline, config=cfg | {migration_level_option: 0.25}, property_file={'dc': 'dc1', 'rack': 'r2'})
+    removed = await manager.server_add(cmdline=cmdline, config=cfg, property_file={'dc': 'dc1', 'rack': 'r2'})
+    live_servers = [source, critical]
+    cql = manager.get_cql()
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 2} AND tablets = {'initial': 4}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+
+        source_host = await manager.get_host_id(source.server_id)
+        critical_host = await manager.get_host_id(critical.server_id)
+        removed_host = await manager.get_host_id(removed.server_id)
+        keys_of_tablet = {last_token: tablet_keys for last_token, _, tablet_keys in await keys_by_tablet(manager, source, ks, 'test', critical_keys_per_tablet)}
+        r2_host_of_tablet = {t.last_token: next(host for host, _ in t.replicas if host != source_host)
+                             for t in await get_all_tablet_replicas(manager, source, ks, 'test')}
+        assert sorted(r2_host_of_tablet.values()) == sorted([critical_host] * 2 + [removed_host] * 2), f"expected 2 tablets on each node of r2, got {r2_host_of_tablet}"
+        keys = [pk for last_token, host in r2_host_of_tablet.items()
+                for pk in (keys_of_tablet[last_token] if host == critical_host else keys_of_tablet[last_token][:removed_keys_per_tablet])]
+        await write(cql, ks, keys, value, ConsistencyLevel.ALL)
+        await flush_and_refresh(manager, [source, critical, removed])
+        before = await placement(manager, source, ks)
+
+        await manager.server_stop_gracefully(removed.server_id)
+        await manager.remove_node(source.server_id, removed.server_id, expected_error=critical_pool_reason(critical_host, 0), timeout=120)
+        await manager.api.quiesce_topology(source.ip_addr)
+        assert await placement(manager, source, ks) == before, "expected no replica to be rebuilt on the critical node"
+
+        await set_migration_level(manager, [critical], 0.85)
+        await flush_and_refresh(manager, live_servers)
+        await manager.remove_node(source.server_id, removed.server_id, timeout=120)
+        assert all(sorted(replicas) == sorted([(source_host, 0), (critical_host, 0)]) for _, replicas in await placement(manager, source, ks))
+
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test")
+        assert sorted(r.pk for r in rows) == sorted(keys)
+        assert all(r.v == value for r in rows)
