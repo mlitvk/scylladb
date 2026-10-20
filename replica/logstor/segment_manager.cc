@@ -65,6 +65,7 @@
 #include "utils/serialized_action.hh"
 #include "utils/small_vector.hh"
 #include "replica/logstor/table_catalog.hh"
+#include "replica/exceptions.hh"
 
 namespace replica::logstor {
 
@@ -2822,16 +2823,34 @@ future<utils::chunked_vector<log_segment_id>> segment_manager_impl::order_least_
     co_return ordered;
 }
 
+// Returns the exception of a refused record stream, which is the exception that an sstable stream
+// fails with on a full disk.
+static replica::critical_disk_utilization_exception record_stream_refused() {
+    return replica::critical_disk_utilization_exception("rejected streamed logstor records");
+}
+
 future<std::unique_ptr<record_stream_sink>> segment_manager_impl::make_record_stream_sink(table_id table,
         utils::phased_barrier::operation table_stream) {
     // This function holds the gate before it allocates buffers, so that no sink is made while the
     // segment manager stops.
     auto segment_manager_holder = _async_gate.hold();
+    // A streamed tablet takes the space that compaction needs. The check reads the space
+    // utilization and not the free segments, because compaction can reclaim the dead records and
+    // not the live ones.
+    if (pool_critical()) {
+        throw record_stream_refused();
+    }
     // This function makes the sink before it allocates the buffers, so that a failure cannot destroy
     // a buffer that the sink does not own yet. The pool does not take back a buffer that is not
     // closed, and only the sink closes its buffers.
     auto sink = std::make_unique<record_stream_sink>(table, _catalog, _column_mappings,
             [this] (full_write_buffer& wb, logstor_group& group) {
+                // The level can rise during a long stream. The records of a segment count in the
+                // live records when the segment is written, so each open sink writes at most one
+                // segment above the level.
+                if (pool_critical()) {
+                    return make_exception_future<>(record_stream_refused());
+                }
                 // The sink waits for a segment with no abort source, as normal writes and the
                 // separator do. When the pool has no free segment, the sink waits until the pool
                 // gets one or until the replenisher fails.
