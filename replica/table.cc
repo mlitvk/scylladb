@@ -1957,7 +1957,7 @@ future<std::vector<std::unique_ptr<logstor::record_stream_source>>> table::make_
 future<std::unique_ptr<logstor::record_stream_sink>> table::make_logstor_record_sink() {
     // The sink keeps the stream in progress for the table until the sink is closed or aborted, so
     // the stop of the table and await_pending_ops() wait for the sink.
-    return get_logstor_segment_manager().make_record_stream_sink(schema()->id(), stream_in_progress());
+    return _logstor->make_record_stream_sink(schema()->id(), stream_in_progress());
 }
 
 future<utils::chunked_vector<sstables::entry_descriptor>>

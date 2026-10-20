@@ -65,6 +65,7 @@
 #include "utils/serialized_action.hh"
 #include "utils/small_vector.hh"
 #include "replica/logstor/table_catalog.hh"
+#include "replica/exceptions.hh"
 
 namespace replica::logstor {
 
@@ -628,7 +629,9 @@ public:
     future<utils::chunked_vector<log_segment_id>> segment_ids(logstor_group&);
     future<> read_chunks(log_segment_id, noncopyable_function<future<>(const scanned_chunk&)> fn);
     future<std::unique_ptr<record_stream_source>> make_record_stream_source(logstor_group& group);
-    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id, utils::phased_barrier::operation table_stream);
+    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id, utils::phased_barrier::operation table_stream,
+            noncopyable_function<bool()> must_refuse);
+    replica::critical_disk_utilization_exception refuse_record_stream();
 
     uint64_t available_segment_count() const noexcept {
         return _segment_pool.available_segment_count();
@@ -1009,6 +1012,8 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config, table_
                        sm::description("Counts the records that this shard received in record streams and wrote to segments.")),
         sm::make_counter("stream_records_superseded", _stream_stats.records_superseded,
                        sm::description("Counts the received records that were older than the record of their key in the index, so they were dead when they were written.")),
+        sm::make_counter("streams_refused", _stream_stats.streams_refused,
+                       sm::description("Counts the record streams that this shard refused to receive because its pool was critical.")),
         sm::make_gauge("kept_segments", _stats.kept_segments,
                        sm::description("Number of segments that are not freed until the node restarts, because the index can still point into them.")),
         sm::make_gauge("separator_task_queue_size", [this]() { return _separator_task_queue.size(); },
@@ -2596,15 +2601,23 @@ future<utils::chunked_vector<log_segment_id>> segment_manager_impl::order_least_
 }
 
 future<std::unique_ptr<record_stream_sink>> segment_manager_impl::make_record_stream_sink(table_id table,
-        utils::phased_barrier::operation table_stream) {
+        utils::phased_barrier::operation table_stream, noncopyable_function<bool()> must_refuse) {
     // This function holds the gate before it allocates buffers, so that no sink is made while the
     // segment manager stops.
     auto segment_manager_holder = _async_gate.hold();
+    if (must_refuse && must_refuse()) {
+        throw refuse_record_stream();
+    }
     // This function makes the sink before it allocates the buffers, so that a failure cannot destroy
     // a buffer that the sink does not own yet. The pool does not take back a buffer that is not
     // closed, and only the sink closes its buffers.
     auto sink = std::make_unique<record_stream_sink>(table, _catalog, _column_mappings,
-            [this] (full_write_buffer& wb, logstor_group& group) {
+            [this, must_refuse = std::move(must_refuse)] (full_write_buffer& wb, logstor_group& group) {
+                // The shard can become too full during a long stream, so the sink checks again
+                // before each segment.
+                if (must_refuse && must_refuse()) {
+                    return make_exception_future<>(refuse_record_stream());
+                }
                 // The sink waits for a segment with no abort source, as normal writes and the
                 // separator do. When the pool has no free segment, the sink waits until the pool
                 // gets one or until a refill of the pool fails.
@@ -2618,6 +2631,13 @@ future<std::unique_ptr<record_stream_sink>> segment_manager_impl::make_record_st
     abort_source never_aborted;
     sink->set_buffers(co_await _stream_buffer_pool.allocate_many(record_stream_sink_buffers, never_aborted));
     co_return sink;
+}
+
+// Counts a refused record stream and returns its exception, which is the exception that an sstable
+// stream fails with on a full disk.
+replica::critical_disk_utilization_exception segment_manager_impl::refuse_record_stream() {
+    ++_stream_stats.streams_refused;
+    return replica::critical_disk_utilization_exception("rejected streamed logstor records");
 }
 
 // segment_manager wrapper
@@ -2747,8 +2767,8 @@ future<std::unique_ptr<record_stream_source>> segment_manager::make_record_strea
 }
 
 future<std::unique_ptr<record_stream_sink>> segment_manager::make_record_stream_sink(table_id table,
-        utils::phased_barrier::operation table_stream) {
-    return _impl->make_record_stream_sink(table, std::move(table_stream));
+        utils::phased_barrier::operation table_stream, noncopyable_function<bool()> must_refuse) {
+    return _impl->make_record_stream_sink(table, std::move(table_stream), std::move(must_refuse));
 }
 
 separator_buffer::~separator_buffer() {

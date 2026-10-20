@@ -117,6 +117,11 @@ public:
     // write_admission::pool_critical().
     bool pool_critical() const noexcept;
 
+    // Makes a sink that receives a record stream of the table, see
+    // segment_manager::make_record_stream_sink(). While the pool is critical, the function fails
+    // with critical_disk_utilization_exception, and so does an open sink at its next segment write.
+    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream);
+
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;
 

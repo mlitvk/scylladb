@@ -16,6 +16,7 @@
 #include "mutation/frozen_mutation.hh"
 #include "replica/logstor/key_utils.hh"
 #include "replica/logstor/record_merge.hh"
+#include "replica/logstor/record_stream.hh"
 #include "replica/logstor/record_value.hh"
 #include "replica/logstor/segment_manager.hh"
 #include "replica/logstor/single_row_partition.hh"
@@ -138,6 +139,14 @@ void logstor::update_total_memory_usage(size_t total) noexcept {
 
 bool logstor::pool_critical() const noexcept {
     return _admission.pool_critical();
+}
+
+future<std::unique_ptr<record_stream_sink>> logstor::make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream) {
+    // A streamed tablet takes the space that compaction needs. The check reads the live records and
+    // not the free segments, because compaction can reclaim the dead records and not the live ones.
+    // The records of a segment count in the live records when the segment is written, so each open
+    // sink writes at most one segment above the level.
+    return _segment_manager.make_record_stream_sink(table, std::move(table_stream), [this] { return pool_critical(); });
 }
 
 segment_manager& logstor::get_segment_manager() noexcept {
