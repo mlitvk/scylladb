@@ -176,10 +176,24 @@ compaction reclaims them.
 | Live record bytes the index refers to, the records in mixed segments included | the `logstor_live_record_bytes` table metric, the `live_record_bytes` metric | metrics only |
 | Segments that hold records | `segment_bytes_in_use`, the `segments_in_use` metric | the load of the node (`database::disk_space_used()`) |
 | Files allocated for segments | `disk_usage`, the `disk_usage` metric; `segment_bytes_in_use` with sparse files (`space_on_disk`) | the capacity of the node for the tablet balancer |
-| Padded live record bytes as a fraction of the usable capacity | `segment_manager::space_utilization()`, the `space_utilization` metric | the space level |
+| Padded live record bytes as a fraction of the usable capacity | `segment_manager::space_utilization()`, the `space_utilization` metric | the space level, the tablet migration level |
 
 A write counts in the live record bytes of a group only after the separator moves it into a segment
 of the group.
+
+These settings act on the pool of a shard:
+
+- `logstor_compaction_utilization_threshold` and `logstor_compaction_space_floor`: compaction takes
+  the segments whose utilization is at most a threshold, and the threshold increases when the free
+  segments of the pool decrease toward the space floor (see "Automatic compaction" above).
+- `logstor_tablet_migration_utilization_level` (0.85 by default): when the space utilization of
+  the shard is above this level, the shard refuses streamed tablets, and the node reports the shard
+  as critical to the topology coordinator, which rolls a logstor migration into it back and cancels
+  a decommission or removenode that streams into it, as for a node whose disk is full. The tablet
+  balancer does not read the flag, so it can plan such a migration again. User writes are not
+  affected. The level reads the same utilization as the space level below and is below it by
+  default, so that a shard stops taking tablets before it rejects writes. A shard logs a warning
+  when the level is not below the space level.
 
 ## Space Level
 
@@ -260,6 +274,10 @@ the tablet streams. Then the sink gives each record to the left or the right gro
 a sender that did not split yet sends the records of the two groups mixed. So the sink has a buffer
 for each of two groups, and packs the records of each group into segments of their own, as split
 compaction does.
+
+A shard whose space utilization is above `logstor_tablet_migration_utilization_level` refuses a
+stream: it does not make a sink, and an open sink fails before it writes its next segment. The
+exception is `critical_disk_utilization_exception`, as for an sstable stream on a full disk.
 
 A shard receives at most `tablet_streaming_write_concurrency_per_shard` streams at once, because each
 sink holds two write buffers for its life. The `stream_records_sent`, `stream_records_received` and
