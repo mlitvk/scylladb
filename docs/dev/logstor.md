@@ -186,10 +186,48 @@ compaction reclaims them.
 | Live record bytes the index refers to, the records in mixed segments included | the `logstor_live_record_bytes` table metric, the `live_record_bytes` metric | metrics only |
 | Segments that hold records | `segment_bytes_in_use`, the `segments_in_use` metric | the load of the node (`database::disk_space_used()`) |
 | Files allocated for segments | `disk_usage`, the `disk_usage` metric; `segment_bytes_in_use` with sparse files (`space_on_disk`) | the capacity of the node for the tablet balancer |
-| Padded live record bytes as a fraction of the usable capacity | `segment_manager::space_utilization()`, the `space_utilization` metric | the space level |
+| Padded live record bytes as a fraction of the usable capacity | `segment_manager::space_utilization()`, the `space_utilization` metric | the space level, the tablet migration level |
 
 A write counts in the live record bytes of a group only after the separator moves it into a segment
 of the group.
+
+These settings act on the pool of a shard:
+
+- `logstor_compaction_utilization_threshold` and `logstor_compaction_space_floor`: compaction takes
+  the segments whose utilization is at most a threshold, and the threshold increases when the free
+  segments of the pool decrease toward the space floor (see "Automatic compaction" above).
+- `logstor_tablet_migration_utilization_level` (0.85 by default): when the space utilization of
+  the shard is above this level, the pool of the shard is critical. The shard refuses streamed
+  tablets, and the node reports the shard as critical to the topology coordinator. The coordinator
+  then rolls a logstor migration into the shard back and cancels a decommission or removenode that
+  streams into it, as for a node whose disk is full. User writes are not affected. The level reads
+  the same utilization as the space level below and is below it by default, so that a shard stops
+  taking tablets before it rejects writes. A shard logs a warning when the level is not below the
+  space level.
+
+The tablet balancer does not read the pool-critical flag, in the same way that it does not read the
+critical disk utilization flag of a node. It keeps tablets away from a full pool only through the
+load of the node, which is the tablet sizes divided by a capacity that comes from the disk. That
+load follows the space utilization of the pools only when both of these conditions hold:
+
+- All the tablet tables of the cluster use logstor.
+- The logstor disk of every node is the same fraction of its data disk, and the data disk holds no
+  other large data.
+
+In such a cluster, normal balancing selects the node with the lowest space utilization as the
+target. In another cluster the balancer can select a shard whose pool is critical as the target,
+and it plans the same migration again after each roll-back (SCYLLADB-6947).
+
+A migration can meet a critical pool also when both conditions hold, in these cases:
+
+- When a shard is the target while one more tablet makes its pool critical, the stream fails, and
+  the balancer plans the migration again after the roll-back. To avoid this case, keep the
+  `space_utilization` of the shards low enough that each shard has room for one more tablet below
+  the level, and add capacity before the shards reach that point.
+- When a decommission or a removenode moves the tablets of a node away, the balancer does not stop
+  at equal loads, so it can send more tablets to one shard than the shard has room for below the
+  level. The operation then fails with the critical pool as its reason, and the operator can start
+  it again.
 
 ## Space Level
 
@@ -247,6 +285,10 @@ split mode, the sink packs the records of each of the two groups into segments o
 
 When a stream fails, the sink drops the records in its buffers, and the segments that it wrote stay
 in their groups. A roll-back of the migration erases these segments with the rest of the tablet.
+
+A shard whose space utilization is above `logstor_tablet_migration_utilization_level` refuses a
+stream: it does not make a sink, and an open sink fails before it writes its next segment. The
+exception is `critical_disk_utilization_exception`, as for an sstable stream on a full disk.
 
 Each sink holds two write buffers, so a shard receives at most
 `tablet_streaming_write_concurrency_per_shard` streams at once. The `stream_records_sent`,
