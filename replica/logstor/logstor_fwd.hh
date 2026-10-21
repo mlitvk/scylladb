@@ -25,6 +25,7 @@ struct write_target;
 class record_stream_source;
 class record_stream_sink;
 struct cluster_options;
+struct recovery_summary;
 
 // The default of the logstor_critical_disk_utilization_level option. A shard uses this level until
 // cluster config gives it the level of its node.
