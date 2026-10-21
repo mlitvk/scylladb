@@ -31,7 +31,7 @@ async def count_logstor_data_files(manager: ScyllaClusterManager, server_id: int
 
 async def assert_no_dropped_records(server_log: ScyllaLogFile, from_mark: int):
     """Asserts that each recovery after `from_mark` logged its completion and dropped no record."""
-    matches = await server_log.grep(r"Recovery complete: .*, (\d+) dropped records", from_mark=from_mark)
+    matches = await server_log.grep(r"Recovery complete .*, (\d+) dropped records", from_mark=from_mark)
     assert matches and all(int(m.group(1)) == 0 for _, m in matches)
 
 async def test_config_option_consistency(manager: ScyllaClusterManager):
@@ -1480,7 +1480,7 @@ async def test_recovery_after_tablet_migration(manager: ScyllaClusterManager):
             assert rows[0].v == f"{i}_{value}", f"Wrong value for key {i} after recovery"
 
         await assert_no_dropped_records(server_log, log_mark)
-        matches = await server_log.grep(r"Recovery complete: .*, (\d+) erased records", from_mark=log_mark)
+        matches = await server_log.grep(r"Recovery complete .*, (\d+) erased, \d+ dropped records", from_mark=log_mark)
         assert sum(int(m.group(1)) for _, m in matches) >= nrows
         metrics = await manager.metrics.query(s1.ip_addr)
         assert (metrics.get("scylla_logstor_sm_erased_ranges") or 0) >= 1
@@ -1897,7 +1897,7 @@ async def test_tablet_migration_roll_back_erases_the_streamed_records(manager: S
         # Recovery drops the records of a tablet that the shard does not own, so the live record
         # bytes are 0 also when a streamed segment is still valid on disk. The destination has no
         # other logstor data, so recovery must find no segment that holds records.
-        matches = await dst_log.grep(r"Recovery complete: .* in (\d+) used segments, .*, (\d+) dropped records", from_mark=mark)
+        matches = await dst_log.grep(r"Recovery complete in .* in (\d+) used segments, .*, (\d+) dropped records", from_mark=mark)
         assert matches
         assert all(int(m.group(1)) == 0 and int(m.group(2)) == 0 for _, m in matches)
 
