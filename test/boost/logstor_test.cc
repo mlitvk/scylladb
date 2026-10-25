@@ -156,14 +156,6 @@ rewritten_stream_result rewrite_streamed_segment(log_segment_id segment_id, segm
     return rewritten_stream_result{.data = std::move(out), .write_count = write_count};
 }
 
-std::set<log_segment_id> snapshot_segment_ids(const utils::chunked_vector<segment_snapshot>& snapshot) {
-    std::set<log_segment_id> ids;
-    for (const auto& seg : snapshot) {
-        ids.insert(seg.segment_id);
-    }
-    return ids;
-}
-
 // Writes all the mutations and flushes the group's separator once, so that they all end up in a
 // single segment of the group.
 void write_and_flush_segment(logstor& ls, test_logstor_group& cg, std::span<const mutation> ms) {
@@ -192,23 +184,17 @@ std::vector<sstring> make_token_ordered_keys(schema_ptr schema, size_t count) {
     return keys;
 }
 
-// Scans every segment of the snapshot and counts the records it holds by their timestamp, which is
+// Scans the segments and counts the records they hold by their timestamp, which is
 // what the tests give each record version to tell them apart.
-std::map<api::timestamp_type, size_t> count_records_by_timestamp(logstor& ls, utils::chunked_vector<segment_snapshot>& snapshot) {
+std::map<api::timestamp_type, size_t> count_records_by_timestamp(logstor& ls, const std::set<log_segment_id>& segments) {
     std::map<api::timestamp_type, size_t> counts;
-    const auto segment_size = ls.get_segment_manager().get_segment_size();
-    for (auto& snap : snapshot) {
-        auto in = snap.source(seastar::file_input_stream_options{
-            .buffer_size = std::min<size_t>(segment_size, 128 * 1024),
-            .read_ahead = 1,
-        }).get();
-        segment_scanner scanner(in, snap.segment_id, segment_size);
-        while (auto* chunk = scanner.next_chunk().get()) {
-            for (const auto& record : chunk->records()) {
+    for (const auto segment_id : segments) {
+        ls.get_segment_manager().read_chunks(segment_id, [&counts] (const scanned_chunk& chunk) {
+            for (const auto& record : chunk.records()) {
                 counts[record.header.timestamp]++;
             }
-        }
-        in.close().get();
+            return make_ready_future<>();
+        }).get();
     }
     return counts;
 }
@@ -1866,13 +1852,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_and_separator_flush) {
     BOOST_REQUIRE_EQUAL(cg.logstor_segments().segment_count(), 1u);
     BOOST_REQUIRE_EQUAL(read_segment_manager_metric("kept_segments"), 0);
 
-    auto snapshot = ls.get_segment_manager().make_snapshot(cg).get();
-    BOOST_REQUIRE_EQUAL(snapshot.size(), 1u);
+    const auto ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(ids.size(), 1u);
 
     auto entry_after_flush = lookup_location(cg.logstor_index(), make_index_key(*schema, key), *schema);
     BOOST_REQUIRE(entry_after_flush);
     BOOST_REQUIRE(entry_after_flush->segment != entry_before_flush->segment);
-    BOOST_REQUIRE_EQUAL(entry_after_flush->segment.value, snapshot.front().segment_id.value);
+    BOOST_REQUIRE_EQUAL(entry_after_flush->segment.value, ids.begin()->value);
 
     auto actual = read_mutation(ls, schema, cg.logstor_index(), key, schema->full_slice()).get();
     BOOST_REQUIRE(actual);
@@ -2387,8 +2373,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_writers_of_a_group_share_one_buf
     }
     ls.flush_to_separator().get();
     cg.flush_separator().get();
-    auto snapshot = ls.get_segment_manager().make_snapshot(cg).get();
-    BOOST_REQUIRE_EQUAL(snapshot.size(), 1u);
+    const auto ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(ids.size(), 1u);
+    const auto segment_id = *ids.begin();
+    const auto seg_ref = ls.get_segment_manager().make_segment_ref(segment_id);
 
     constexpr std::string_view allocated = "logstor_separator_buffer_allocated";
     auto& injector = utils::get_local_injector();
@@ -2405,7 +2393,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_writers_of_a_group_share_one_buf
             .key = key,
             .prev_location = *entry,
         };
-        return cg.write_to_separator(log_record_writer(std::move(record)), snapshot.front().seg_ref,
+        return cg.write_to_separator(log_record_writer(std::move(record)), seg_ref,
                 std::nullopt, std::move(update));
     };
 
@@ -2434,7 +2422,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_writers_of_a_group_share_one_buf
         auto m = make_kv_mutation(schema, pk, value);
         auto entry = lookup_location(cg.logstor_index(), make_index_key(*schema, m.decorated_key()), *schema);
         BOOST_REQUIRE(entry);
-        BOOST_REQUIRE(entry->segment != snapshot.front().segment_id);
+        BOOST_REQUIRE(entry->segment != segment_id);
         auto actual = read_mutation(ls, schema, cg.logstor_index(), m.decorated_key(), schema->full_slice()).get();
         BOOST_REQUIRE(actual);
         assert_that(*actual).is_equal_to(m);
@@ -2807,17 +2795,15 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_group_compaction_rewrites_live_records) {
     BOOST_REQUIRE(live_pk1_before);
     BOOST_REQUIRE(live_pk2_before);
 
-    auto old_snapshot = ls.get_segment_manager().make_snapshot(cg).get();
-    BOOST_REQUIRE_EQUAL(old_snapshot.size(), 5u);
-    const auto old_segment_ids = snapshot_segment_ids(old_snapshot);
+    const auto old_segment_ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(old_segment_ids.size(), 5u);
 
     setup_guard.reset();
     ls.get_compaction_manager().submit(cg);
     auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
 
-    auto new_snapshot = ls.get_segment_manager().make_snapshot(cg).get();
-    BOOST_REQUIRE_EQUAL(new_snapshot.size(), 1u);
-    const auto new_segment_ids = snapshot_segment_ids(new_snapshot);
+    const auto new_segment_ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(new_segment_ids.size(), 1u);
 
     auto live_pk0_after = lookup_location(cg.logstor_index(), pk0, *schema);
     auto live_pk1_after = lookup_location(cg.logstor_index(), pk1, *schema);
@@ -2857,7 +2843,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_group_compaction_rewrites_live_records) {
     // Scan all segments after compaction and verify they contain exactly the live records.
     // Live records (pk0_v1 ts=4, pk1_v1 ts=5, pk2_v0 ts=3) must appear exactly once;
     // overwritten records (pk0_v0 ts=1, pk1_v0 ts=2) must not appear at all.
-    auto record_counts = count_records_by_timestamp(ls, new_snapshot);
+    auto record_counts = count_records_by_timestamp(ls, new_segment_ids);
 
     // Each live record appears exactly once.
     BOOST_REQUIRE_EQUAL(record_counts[api::timestamp_type(3)], 1u); // pk2_v0 - untouched
@@ -2992,15 +2978,12 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_disabled_group_does_not_compact_on_submit)
     BOOST_REQUIRE(live_pk1_before);
     BOOST_REQUIRE(live_pk2_before);
 
-    auto snapshot_before = ls.get_segment_manager().make_snapshot(cg).get();
-    const auto segment_ids_before = snapshot_segment_ids(snapshot_before);
+    const auto segment_ids_before = segment_ids(ls, cg);
 
     ls.get_compaction_manager().submit(cg);
 
-    auto snapshot_after = ls.get_segment_manager().make_snapshot(cg).get();
-    const auto segment_ids_after = snapshot_segment_ids(snapshot_after);
+    const auto segment_ids_after = segment_ids(ls, cg);
 
-    BOOST_REQUIRE_EQUAL(snapshot_after.size(), snapshot_before.size());
     BOOST_REQUIRE(segment_ids_after == segment_ids_before);
 
     auto live_pk0_after = lookup_location(cg.logstor_index(), pk0, *schema);
@@ -3067,9 +3050,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_that_fails_after_a_free_keeps_t
             }
         }
     };
-    auto segment_ids = [&] {
-        return snapshot_segment_ids(ls.get_segment_manager().make_snapshot(cg).get());
-    };
 
     for (size_t s = 0; s < input_count; ++s) {
         std::vector<mutation> ms;
@@ -3078,7 +3058,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_that_fails_after_a_free_keeps_t
         }
         write_and_flush_segment(ls, cg, ms);
     }
-    const auto input_ids = segment_ids();
+    const auto input_ids = segment_ids(ls, cg);
     BOOST_REQUIRE_EQUAL(input_ids.size(), input_count);
 
     // Overwrite half of the records of each segment. The overwrites fill their own segments, so
@@ -3107,7 +3087,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_that_fails_after_a_free_keeps_t
     setup_guard = ls.get_compaction_manager().disable_compaction(cg).get();
 
     // The compaction wrote one new segment and freed the segments that the new segment emptied.
-    const auto ids_after_failure = segment_ids();
+    const auto ids_after_failure = segment_ids(ls, cg);
     const auto kept_inputs = std::ranges::count_if(input_ids, [&] (log_segment_id id) { return ids_after_failure.contains(id); });
     BOOST_REQUIRE_GT(kept_inputs, 0);
     BOOST_REQUIRE_LT(kept_inputs, input_count);
@@ -3122,7 +3102,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_that_fails_after_a_free_keeps_t
     ls.get_compaction_manager().submit(cg);
     setup_guard = ls.get_compaction_manager().disable_compaction(cg).get();
 
-    const auto ids_after_next_compaction = segment_ids();
+    const auto ids_after_next_compaction = segment_ids(ls, cg);
     BOOST_REQUIRE_EQUAL(ids_after_next_compaction.size(), ids_after_failure.size() - kept_inputs + 1);
     BOOST_REQUIRE(std::ranges::none_of(input_ids, [&] (log_segment_id id) { return ids_after_next_compaction.contains(id); }));
     require_latest_versions();
@@ -3211,10 +3191,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_split_compaction_splits_segments_between_t
     // Every segment of the group being split ends up in one of the target groups.
     BOOST_REQUIRE_EQUAL(src.logstor_segments().segment_count(), 0u);
 
-    auto left_snapshot = ls.get_segment_manager().make_snapshot(left).get();
-    auto right_snapshot = ls.get_segment_manager().make_snapshot(right).get();
-    const auto left_ids = snapshot_segment_ids(left_snapshot);
-    const auto right_ids = snapshot_segment_ids(right_snapshot);
+    const auto left_ids = segment_ids(ls, left);
+    const auto right_ids = segment_ids(ls, right);
 
     std::vector<record_location> locations_after;
     for (const auto& key : index_keys) {
@@ -3250,8 +3228,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_split_compaction_splits_segments_between_t
 
     // Each live record is held exactly once, by the group of its side, and the record the overwrite
     // of k2 made dead was not rewritten.
-    auto left_records = count_records_by_timestamp(ls, left_snapshot);
-    auto right_records = count_records_by_timestamp(ls, right_snapshot);
+    auto left_records = count_records_by_timestamp(ls, left_ids);
+    auto right_records = count_records_by_timestamp(ls, right_ids);
 
     const auto expected_left = std::map<api::timestamp_type, size_t>{
         {api::timestamp_type(1), 1}, // k0
