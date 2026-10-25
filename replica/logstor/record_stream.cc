@@ -27,12 +27,13 @@
 namespace replica::logstor {
 
 record_stream_source::record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
-        chunk_reader read_chunks, reuse_check is_reused, size_t max_chunk_size)
+        chunk_reader read_chunks, reuse_check is_reused, size_t max_chunk_size, record_stream_stats& stats)
     : _table(table)
     , _index(index)
     , _segment_refs(std::move(segments))
     , _read_chunks(std::move(read_chunks))
     , _is_reused(std::move(is_reused))
+    , _stats(stats)
     , _buffer(max_chunk_size, segment_kind::full)
 {
     std::ranges::sort(_segment_refs, {}, &segment_ref::id);
@@ -113,6 +114,7 @@ void record_stream_source::add_record(log_segment_id segment_id, const chunk_rec
 void record_stream_source::seal_chunk() {
     // The receiver does not read the segment sequence.
     const auto sealed = _buffer.seal(segment_sequence{0}, _table);
+    _stats.records_sent += _buffer.record_count();
     // The receiver takes the size of a chunk from its header, so the chunk goes without the padding
     // after its records.
     const auto chunk = sealed.substr(0, _buffer.unpadded_size());
@@ -199,12 +201,13 @@ temporary_buffer<char> stream_chunk_assembler::take_front(size_t n) {
 
 record_stream_sink::record_stream_sink(table_id table, table_catalog& catalog, std::vector<owned_write_buffer> buffers,
         segment_writer write_segment, seastar::gate::holder segment_manager_holder,
-        utils::phased_barrier::operation table_stream)
+        utils::phased_barrier::operation table_stream, record_stream_stats& stats)
     : _table(table)
     , _catalog(catalog)
     , _write_segment(std::move(write_segment))
     , _segment_manager_holder(std::move(segment_manager_holder))
     , _table_stream(std::move(table_stream))
+    , _stats(stats)
 {
     if (buffers.size() != _buffers.size()) {
         on_internal_error(logstor_logger, fmt::format("A record stream sink takes {} buffers, not {}", _buffers.size(), buffers.size()));
@@ -312,8 +315,11 @@ future<> record_stream_sink::write_record(const chunk_record& record) {
 
     auto* index = &gb->target.cg->logstor_index();
     gb->index_updates.push_back(gb->buffer->write(writer).then_unpack(
-            [index, key = std::move(key), timestamp = header.timestamp] (record_location location, seastar::gate::holder) {
-        index->insert(key, index_entry{.location = location, .timestamp = timestamp});
+            [stats = &_stats, index, key = std::move(key), timestamp = header.timestamp] (record_location location, seastar::gate::holder) {
+        ++stats->records_received;
+        if (!index->insert(key, index_entry{.location = location, .timestamp = timestamp}).inserted()) {
+            ++stats->records_superseded;
+        }
     }));
 }
 
