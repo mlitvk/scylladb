@@ -26,6 +26,7 @@ target_sources(replica
     logstor/record_value.cc
     logstor/column_mapping_registry.cc
     logstor/record_merge.cc
+    logstor/update.cc
     multishard_query.cc
     mutation_dump.cc
     schema_describe_helper.cc
