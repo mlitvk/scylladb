@@ -692,15 +692,16 @@ static file_manager_config make_file_manager_config(const segment_manager_config
     };
 }
 
-// The writes and the separator do not take the last compaction_segment_reserve segments of the
-// segment pool, so on a disk of fewer than min_disk_segment_count segments, the first write could not
-// be copied to its group.
+// The writes do not take the last compaction_segment_reserve and separator_segment_reserve segments
+// of the segment pool, and the separator does not take the last compaction_segment_reserve, so on a
+// disk of fewer than min_disk_segment_count segments, the first write could not be copied to its
+// group.
 static segment_geometry checked_geometry(const segment_manager_config& config) {
     segment_geometry geometry(config.segment_size, config.file_size, config.disk_size);
     if (geometry.segment_count() < min_disk_segment_count) {
-        throw exceptions::configuration_exception(fmt::format("Disk size {} holds {} segments of size {}, but it must hold at least {}, {} more than logstor reserves for compaction",
+        throw exceptions::configuration_exception(fmt::format("Disk size {} holds {} segments of size {}, but it must hold at least {}, {} more than logstor reserves for compaction and for the separator",
                 config.disk_size, geometry.segment_count(), config.segment_size, min_disk_segment_count,
-                min_disk_segment_count - compaction_segment_reserve));
+                min_disk_segment_count - compaction_segment_reserve - separator_segment_reserve));
     }
     return geometry;
 }
@@ -722,9 +723,11 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config)
     , _cfg(config)
     , _segment_descs(static_cast<size_t>(_geometry.segment_count()))
     , _allocator(_geometry.segment_count(), _allocator_opener)
+    // The separator reserve is added to the compaction reserve (see separator_segment_reserve).
     , _segment_pool(segment_pool::config{
             .capacity = segment_pool_capacity,
             .compaction_reserve = compaction_segment_reserve,
+            .separator_reserve = separator_segment_reserve,
       }, _allocator)
     // Compaction concurrency is limited by buffer availability. Normal compaction
     // uses one buffer; split compaction allocates two buffers. The buffers are built up front and
@@ -778,6 +781,8 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config)
                        sm::description("Counts number of segments taken from the segment pool for separator writes.")),
         sm::make_counter("segment_pool_normal_segments_wait", _segment_pool.get_stats().segments_wait[static_cast<size_t>(write_source::normal)],
                        sm::description("Counts number of times normal writes had to wait for a segment to become available in the segment pool.")),
+        sm::make_counter("segment_pool_separator_segments_wait", _segment_pool.get_stats().segments_wait[static_cast<size_t>(write_source::separator)],
+                       sm::description("Counts the times a separator flush waited for a segment from the segment pool.")),
         sm::make_counter("bytes_written", _stats.bytes_written[static_cast<size_t>(write_source::normal)],
                        sm::description("Counts number of bytes written to the disk.")),
         sm::make_counter("data_bytes_written", _stats.data_bytes_written[static_cast<size_t>(write_source::normal)],
