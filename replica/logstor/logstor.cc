@@ -181,7 +181,7 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
         sm::make_counter("total_queued_writes", [this] { return _write_buffer.total_queued_writes(); },
                        sm::description("Counts the writes that waited in the write buffer queue for room in a buffer.")),
         sm::make_counter("write_failures", [this] { return _stats.write_failures; },
-                       sm::description("Number of writes that failed to be persisted.")),
+                       sm::description("Counts the writes that failed, except the writes that writes_rejected_space counts.")),
         sm::make_counter("writes_rejected_space", [this] { return _space_check.writes_rejected(); },
                        sm::description("Counts the writes that the shard rejected because the live records would take more of the usable logstor store "
                                "than logstor_critical_disk_utilization_level allows. write_failures does not count them.")),
@@ -276,6 +276,7 @@ future<> logstor::write(const mutation& m, write_target target, db::timeout_cloc
         return do_write(*m.schema(), m.decorated_key(), record_timestamp(m), encode_record_value(m),
                 std::move(target), timeout);
     } catch (...) {
+        _stats.write_failures++;
         return current_exception_as_future();
     }
 }
@@ -286,12 +287,18 @@ future<> logstor::write(const frozen_mutation& m, const schema& s, write_target 
         return do_write(s, m.decorated_key(s), record_timestamp(m), encode_record_value(m, s),
                 std::move(target), timeout);
     } catch (...) {
+        _stats.write_failures++;
         return current_exception_as_future();
     }
 }
 
 future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
         write_target target, db::timeout_clock::time_point timeout) {
+    // Every exit before the index insert is a failed write: a closed gate, a failure to buffer or
+    // persist the record, an allocation failure. A rejection by the space level is not a failed
+    // write, because writes_rejected_space counts it.
+    // The write() overloads count a failure that happens before this coroutine starts.
+    auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
     auto gate_holder = _async_gate.hold();
 
     auto& cg = *target.cg;
@@ -307,9 +314,9 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
 
     auto pending = _space_check.admit(cg.logstor_index(), key, ts, ondisk::padded_frame_size(record_frame_size(writer)));
     if (!pending) [[unlikely]] {
+        count_failure.cancel();
         co_await coroutine::return_exception_ptr(std::move(pending.error()));
     }
-    auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
 
     auto [location, op] = co_await coroutine::try_future(
             _write_buffer.write(std::move(writer), timeout, std::move(target)));
