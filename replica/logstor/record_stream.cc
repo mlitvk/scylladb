@@ -14,6 +14,7 @@
 #include <seastar/core/simple-stream.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/coroutine/as_future.hh>
+#include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/defer.hh>
 
 #include <fmt/format.h>
@@ -23,6 +24,88 @@
 #include "serializer.hh"
 
 namespace replica::logstor {
+
+record_stream_source::record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
+        size_t segment_size, chunk_reader read_chunks, reuse_check is_reused)
+    : _table(table)
+    , _index(index)
+    , _segment_refs(std::move(segments))
+    , _read_chunks(std::move(read_chunks))
+    , _is_reused(std::move(is_reused))
+    , _buffer(segment_size, segment_kind::full)
+{
+    std::ranges::sort(_segment_refs, {}, &segment_ref::id);
+    _segment_ids.reserve(_segment_refs.size());
+    for (const auto& ref : _segment_refs) {
+        _segment_ids.push_back(ref.id());
+    }
+}
+
+future<temporary_buffer<char>> record_stream_source::get() {
+    // An empty buffer ends the stream, so a segment from which the source sends no record gives
+    // no buffer.
+    while (_next_segment < _segment_ids.size()) {
+        const auto i = _next_segment++;
+        co_await collect_records(_segment_ids[i]);
+        // The records to send are in the buffer, so the segment can be freed from now on.
+        _segment_refs[i] = {};
+        if (_buffer.has_data()) {
+            co_return take_chunk();
+        }
+    }
+    co_return temporary_buffer<char>();
+}
+
+future<> record_stream_source::collect_records(log_segment_id segment_id) {
+    bool found_chunk = false;
+    co_await _read_chunks(segment_id, [this, segment_id, &found_chunk] (const scanned_chunk& chunk) -> future<> {
+        found_chunk = true;
+        const auto& info = chunk.info();
+        if (!chunk.body_valid() || info.kind() != segment_kind::full || std::get<segment_info::full>(info.v).table != _table) {
+            throw record_stream_error(fmt::format("Record stream of table {} cannot send {}: it is not a valid full segment of the table",
+                    _table, segment_id));
+        }
+        for (const auto& record : chunk.records()) {
+            co_await coroutine::maybe_yield();
+            if (!should_send(record)) {
+                continue;
+            }
+            // The records of a segment fit a chunk of the segment size.
+            auto writer = log_record_bytes_writer(record.header, record.bytes);
+            if (!_buffer.fits(writer)) {
+                on_internal_error(logstor_logger, fmt::format("The records of {} do not fit a chunk of {} bytes",
+                        segment_id, _buffer.buffer_size()));
+            }
+            _buffer.append(writer);
+        }
+    });
+    if (!found_chunk) {
+        throw record_stream_error(fmt::format("Record stream of table {} cannot send {}: it has no valid chunk", _table, segment_id));
+    }
+}
+
+bool record_stream_source::should_send(const chunk_record& record) const {
+    const auto entry = _index.find(record.header.index_key());
+    if (!entry) {
+        return false;
+    }
+    if (entry->location == record.location) {
+        return true;
+    }
+    const auto segment = entry->location.segment;
+    return !std::ranges::binary_search(_segment_ids, segment) || _is_reused(segment);
+}
+
+temporary_buffer<char> record_stream_source::take_chunk() {
+    // The receiver does not read the segment sequence.
+    const auto sealed = _buffer.seal(segment_sequence{0}, _table);
+    // The receiver takes the size of a chunk from its header, so the chunk goes without the padding
+    // after its records.
+    const auto chunk = sealed.substr(0, _buffer.unpadded_size());
+    temporary_buffer<char> buf(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+    _buffer.reset();
+    return buf;
+}
 
 void stream_chunk_assembler::push(temporary_buffer<char> buf) {
     if (buf.empty()) {
