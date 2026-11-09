@@ -17,12 +17,15 @@
 
 #include <seastar/core/future.hh>
 #include <seastar/core/gate.hh>
+#include <seastar/core/iostream.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/util/noncopyable_function.hh>
 
 #include "replica/logstor/compaction.hh"
 #include "replica/logstor/segment_io.hh"
+#include "replica/logstor/segment_ref.hh"
 #include "replica/logstor/write_buffer.hh"
+#include "utils/chunked_vector.hh"
 #include "utils/phased_barrier.hh"
 
 namespace replica::logstor {
@@ -35,11 +38,73 @@ class table_catalog;
 // of that size holds fits a stream chunk.
 inline constexpr size_t max_stream_chunk_size = 128 * 1024;
 
-// The sink throws this error when a record stream is not valid, for example when a chunk does not
-// parse, a record is not of the table of the stream, or the stream ends inside a chunk.
+// The sink and the source throw this error when a record stream is not valid, for example when a
+// chunk does not parse, a record is not of the table of the stream, the stream ends inside a chunk,
+// or a segment of the sender is not a full segment of the table.
 class record_stream_error : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+// The sender of a record stream. It packs the records that it sends from the segments in its list
+// into chunks of at most `max_chunk_size` bytes, and then gives an empty buffer.
+// A record that does not fit a stream chunk fails the stream.
+//
+// The source owns a reference to each segment in its list until it has read the segment, so the
+// segment is not freed and used again before the read. Compaction of the group runs during the
+// stream. It can move a record out of a listed segment, and a split or a merge can move a listed
+// segment to another group, but the source reads each listed segment as it was listed.
+//
+// The source sends a record when the index points at it. It also sends a record when the index
+// points at a record of the same key that is not in the list, because a write replaced the listed
+// record or compaction moved it after the source was made, and the stream does not carry the new
+// record. The receiver then keeps the newer of the two records.
+// The source does not send a record whose key has no index entry, or whose key has its entry at
+// another record in the list, because the stream carries that record.
+// A segment that the source has read can be freed and used again during the stream. A record in
+// its new use is not in the list, although the id of its segment is.
+//
+// A segment that has no valid chunk, or that is not a full segment of the table, fails the
+// stream, so that the stream does not lose records without notice.
+// Apart from a corruption on disk, such a segment is a bug, because the reference of the source
+// keeps the segment from another use until the source has read it.
+class record_stream_source final : public data_source_impl {
+public:
+    // Calls the function with each chunk of the segment, in order.
+    using chunk_reader = noncopyable_function<future<>(log_segment_id, noncopyable_function<future<>(const scanned_chunk&)>)>;
+    // Returns true if the segment was freed and taken for another use after the source was made.
+    using reuse_check = noncopyable_function<bool(log_segment_id)>;
+
+    // `segments` is the list, with the reference of the source to each segment.
+    // The stream protocol limits `max_chunk_size` to max_stream_chunk_size. A smaller limit lets a
+    // test split a segment that the index can hold.
+    record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
+            chunk_reader read_chunks, reuse_check is_reused, size_t max_chunk_size);
+
+    future<temporary_buffer<char>> get() override;
+
+private:
+    table_id _table;
+    const primary_index& _index;
+    // Holds the ids of the list in ascending order, so that should_send() can search them.
+    utils::chunked_vector<log_segment_id> _segment_ids;
+    // Holds the reference to each segment of `_segment_ids`, at the same position, until the
+    // source has read the segment.
+    utils::chunked_vector<segment_ref> _segment_refs;
+    size_t _next_segment = 0;
+    chunk_reader _read_chunks;
+    reuse_check _is_reused;
+    // Holds the chunk that takes the next record.
+    chunk_builder _buffer;
+    // Holds the sealed chunks that get() did not give yet. The records of one segment can fill
+    // more than one chunk.
+    std::deque<temporary_buffer<char>> _chunks;
+
+    future<> collect_records(log_segment_id segment_id);
+    // Returns true if the stream must carry the record, as the class comment says.
+    bool should_send(const chunk_record& record) const;
+    void add_record(log_segment_id segment_id, const chunk_record& record);
+    void seal_chunk();
 };
 
 // Cuts the bytes of a stream into chunks. The bytes arrive in buffers of any size, so a chunk can
