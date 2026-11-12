@@ -153,6 +153,7 @@ public:
             .available_segments = available_segments,
             .utilization = utilization,
             .set_changes = set_changes,
+            .reclaimable_segments_allocated = 0,
         };
     }
 
