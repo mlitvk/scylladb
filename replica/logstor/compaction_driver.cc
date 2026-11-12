@@ -56,6 +56,7 @@ void compaction_driver::start(disk_geometry geometry) {
         set_space_floor(fraction);
     }));
 
+    _last_rate_tick = lowres_clock::now() - compaction_rate_control_period;
     tick_rate_controller();
     _rate_timer.arm_periodic(compaction_rate_control_period);
     _completion = shared_future(with_scheduling_group(_cfg.sg, [this] {
@@ -106,13 +107,27 @@ utilization_threshold_curve compaction_driver::threshold_curve() const noexcept 
 }
 
 void compaction_driver::tick_rate_controller() noexcept {
+    const auto now = lowres_clock::now();
+    const auto dt = std::chrono::duration<double>(now - _last_rate_tick).count();
+    // A period of zero gives no rate. Its counts go to the next tick.
+    if (!(dt > 0)) {
+        return;
+    }
+    _last_rate_tick = now;
+
     const auto shard = _host.sample();
+    const auto allocated = shard.reclaimable_segments_allocated;
 
     _rate_controller.tick({
         .available_segments = shard.available_segments,
         .curve = threshold_curve(),
         .utilization = shard.utilization,
+        .segments_allocated = allocated - _last_segments_allocated,
+        // The bucket keeps one batch, so an idle period saves at most one job.
+        .burst_cap = double(max_segments_per_compaction),
+        .dt = dt,
     });
+    _last_segments_allocated = allocated;
 
     wake_if_inputs_changed(shard);
 }
@@ -301,10 +316,22 @@ bool compaction_driver::refuse_marginal(const candidate& c, const compaction_can
 }
 
 void compaction_driver::start_job(candidate c, compaction_batch_limits limits, semaphore_units<> units) {
+    // The job is charged the estimate of what its batch reclaims, because the real count is known
+    // only when the job ends, and the charge holds while the job runs. When the job ends, the
+    // difference to what it reclaimed is settled.
+    const auto estimate = double(c.score.reclaimed());
+    _rate_controller.charge_job(estimate);
+
     auto job = _jobs_in_flight.insert(_jobs_in_flight.end(), c.score);
-    (void)_host.submit_normal_compaction(*c.group, limits).discard_result().handle_exception([] (std::exception_ptr ep) {
-        logstor_logger.debug("An automatic compaction job failed: {}. Ignored", ep);
-    }).finally([this, job, units = std::move(units)] {
+    (void)_host.submit_normal_compaction(*c.group, limits).then_wrapped(
+            [this, job, estimate, units = std::move(units)] (future<job_result> f) {
+        job_result result;
+        if (f.failed()) {
+            logstor_logger.debug("An automatic compaction job failed: {}. Ignored", f.get_exception());
+        } else {
+            result = f.get();
+        }
+        _rate_controller.settle_job(estimate, double(result.reclaimed()));
         on_job_end(job);
     });
 }
