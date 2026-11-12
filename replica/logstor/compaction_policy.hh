@@ -99,7 +99,7 @@ constexpr double max_space_floor_fraction = 0.25;
 // The utilization threshold as a function of the free level, in available segments: a
 // piecewise-linear curve through three points.
 //
-//     available <= space floor          -> 1         any batch with a net gain
+//     available <= space floor          -> 1         any batch with a net gain; the throttle is off
 //     space floor < available < anchor  -> 1 .. u    space pressure increases the threshold
 //     available == anchor               -> u         the configured threshold
 //     anchor < available < ceiling      -> u .. m    more free space decreases it
@@ -219,6 +219,8 @@ struct compaction_batch_limits {
     // The fraction of the best efficiency that a longer batch must keep, see
     // compaction_batch_extension_tolerance.
     double extension_tolerance = compaction_batch_extension_tolerance;
+
+    bool operator==(const compaction_batch_limits&) const noexcept = default;
 };
 
 // Returns how many full segments `record_count` records of `record_bytes` bytes take.
