@@ -200,6 +200,68 @@ The default leaves room for compaction: a compaction of `n` segments frees a seg
 than `1 - 1/n` of them is live, and a full segment can lose up to one frame or one 4 KiB block to
 packing.
 
+## Tablet Streaming
+
+A tablet migration moves the live records of the tablet, not its segments, so the stream carries
+about the live record bytes of the tablet whatever the dead records in its segments. The code is in
+`replica/logstor/record_stream.{hh,cc}`.
+
+The node that sends the tablet flushes the separator, so that the segments of the compaction groups
+of the tablet hold every write that completed, and makes a record stream source for each group that
+has live records (`table::make_logstor_record_sources()`). A source reads the segments that its
+group had when the source was made, and sends, for each segment, a chunk of the records that the
+stream must carry.
+
+Compaction of the groups of the tablet is disabled only while the sources list their segments. A
+source owns a reference to each segment in its list until it has read the segment, so the segment is
+not freed and used again before the read. Compaction, a split compaction and a tablet merge can
+therefore run during the stream. They can move a record to a segment that no source reads, and a
+segment to another group, but each source still reads its segments as they were listed.
+
+A write that comes during the stream also goes to a segment that the source does not read, and the
+write-both stage of the migration sends it to the new replica. The source still sends the record
+that such a write replaced, because the write can fail on the new replica, and the new replica must
+then have the older record. The source also sends a record that compaction moved, because the
+stream does not carry the new copy. So the source leaves out a record only when its key has no index
+entry, or when the index points at another record of the key in a segment that the source reads. The
+new replica keeps the newer of two records of a key.
+
+A segment that the source has read can be freed and used again during the stream. A record in its
+new use is not in the list of the source, so the source compares the `segment_seq` of the segment
+with the sequence counter at the time of the list.
+
+After a tablet merge, the tablet also has merging groups until the merge moves their segments to the
+main group, and the stream makes a source for each of them. A merge does not move segments while the
+sources list them, so each segment is in the list of one source.
+
+Each chunk of the stream is a chunk of a full segment, as in [Chunks](#chunks), sealed at
+`record_alignment` rather than `block_alignment`, so it has no padding to a block. The chunk header
+names the table and gives the size of the records and their CRC. The `segment_seq` of a chunk has no
+meaning on the wire. A chunk is at most 128 KiB, the largest segment size.
+
+The node that receives the tablet gives the bytes to a record stream sink on the shard of the tablet
+(`table::make_logstor_record_sink()`). The sink checks each chunk with its CRCs and packs the
+records into full segments of its own size, as compaction does. It finds the compaction group of
+each record in the table catalog, and a record whose token has no compaction group on the shard
+fails the stream. When it writes a segment, it adds the records to the index and the segment to the
+compaction group of the records. A record that is older than the record of its key in the index,
+because a write of the write-both stage came first, stays in the segment as dead space. Only whole
+segments reach the disk. When a stream fails, the sink drops the records in its buffers, and the
+segments that it wrote are sealed and indexed in their group. A migration that is rolled back erases
+them with the rest of the tablet.
+
+The tablet on the receiving node can be in split mode, because the table can prepare a split while
+the tablet streams. Then the sink gives each record to the left or the right group of the split, and
+a sender that did not split yet sends the records of the two groups mixed. So the sink has a buffer
+for each of two groups, and packs the records of each group into segments of their own, as split
+compaction does.
+
+A shard receives at most `tablet_streaming_write_concurrency_per_shard` streams at once, because each
+sink holds two write buffers for its life. The `stream_records_sent`, `stream_records_received` and
+`stream_records_superseded` metrics count the records of the streams. The `stream_bytes_written`
+metric counts the bytes that the sinks write to the disk, and `stream_data_bytes_written` counts the
+record bytes among them.
+
 ## Measuring Performance
 
 Two tests measure the cost of a logstor operation on one node, at two levels.
@@ -276,7 +338,7 @@ A record frame holds one record and has these parts, in this order:
 
 The value of a record is encoded and decoded by `encode_record_value()` and `decode_record_value()`
 in [replica/logstor/record_value.hh](../../replica/logstor/record_value.hh). All other code copies
-the value as bytes, for example compaction, the separator and segment streaming.
+the value as bytes, for example compaction, the separator and tablet streaming.
 
 For each record, the index holds a `record_location`, which points at the start of the record frame
 and gives the frame size, so one read at that location returns the whole record. The position of a
