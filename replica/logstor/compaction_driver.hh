@@ -52,6 +52,9 @@ public:
         uint64_t available_segments;
         const utilization_histogram& utilization;
         uint64_t set_changes;
+        // The count since the start, which the driver subtracts from the count at the previous
+        // tick. See compaction_rate_controller::sample::segments_allocated.
+        uint64_t reclaimable_segments_allocated;
     };
 
     // Holds the segments that one compaction job read (`n_in`) and wrote (`n_out`).
@@ -218,6 +221,8 @@ private:
 
     compaction_rate_controller _rate_controller;
     timer<lowres_clock> _rate_timer;
+    lowres_clock::time_point _last_rate_tick{};
+    uint64_t _last_segments_allocated{0};
 
     // The candidates of the last ranking, worst first, the limits that ranked them, and the best
     // batch of the ranking that copies data, which the marginal admission gate measures against.
@@ -254,8 +259,8 @@ private:
     // Returns true when the marginal admission gate refuses `c`, a batch that would run next to the
     // jobs in flight, against `admission_bar`. It counts each refusal in batches_refused.
     bool refuse_marginal(const candidate& c, const compaction_candidate_score& admission_bar);
-    // Submits the job of `c` under `limits`. The job holds `units` of the driver's semaphore until
-    // the job finishes.
+    // Charges the batch of `c` to the rate controller and submits its job under `limits`. The job
+    // holds `units` of the driver's semaphore until the job finishes, and then settles the charge.
     void start_job(candidate c, compaction_batch_limits limits, semaphore_units<> units);
     void on_job_end(std::list<compaction_candidate_score>::iterator job) noexcept;
     // Waits for the jobs still in flight, so that the end of run() is the end of the driver.
