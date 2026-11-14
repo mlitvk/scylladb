@@ -12,8 +12,10 @@
 #include <seastar/util/log.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/metrics.hh>
+#include <seastar/core/sleep.hh>
 #include "keys/keys.hh"
 #include "mutation/frozen_mutation.hh"
+#include "replica/logstor/injected_delay.hh"
 #include "replica/logstor/key_utils.hh"
 #include "replica/logstor/record_merge.hh"
 #include "replica/logstor/record_value.hh"
@@ -240,6 +242,9 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         auto [location, op] = co_await coroutine::try_future(
                 _write_buffer.write(log_record_writer(std::move(record), mapping), timeout, target));
         co_await utils::get_local_injector().inject("logstor_write_wait_before_insert", utils::wait_for_message(std::chrono::seconds(60)));
+        if (auto delay = injected_delay("logstor_delay_index_insert")) {
+            co_await seastar::sleep(*delay);
+        }
         const auto outcome = index.insert(key, index_entry{
             .location = location,
             .timestamp = ts,
@@ -331,6 +336,9 @@ future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const lo
     // a superseded write does. A location from an earlier call is not safe to install, because the
     // separator can copy the record and free its segment after `op` is released.
     auto [location, op] = co_await coroutine::try_future(_write_buffer.write(std::move(writer), timeout, target));
+    if (auto delay = injected_delay("logstor_delay_index_insert")) {
+        co_await seastar::sleep(*delay);
+    }
     // During the append, compaction can move the stored record and free its segment, and the
     // segment can get a record of another write at the same location with the same timestamp. So
     // an index value equal to `stored` does not show that the stored record did not change, but a
