@@ -21,7 +21,7 @@
 #include "mutation/mutation.hh"
 #include "replica/logstor/ondisk.hh"
 #include "replica/logstor/record_value.hh"
-#include "replica/logstor/segment_io.hh"
+#include "replica/logstor/segment_scanner.hh"
 #include "replica/logstor/single_row_partition.hh"
 #include "schema/schema_builder.hh"
 
