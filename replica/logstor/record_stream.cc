@@ -12,8 +12,8 @@
 
 #include <seastar/core/on_internal_error.hh>
 #include <seastar/core/simple-stream.hh>
-#include <seastar/core/when_all.hh>
 #include <seastar/coroutine/as_future.hh>
+#include <seastar/coroutine/exception.hh>
 #include <seastar/coroutine/maybe_yield.hh>
 #include <seastar/util/defer.hh>
 
@@ -243,17 +243,15 @@ record_stream_sink::record_stream_sink(table_id table, table_catalog& catalog, c
 
 record_stream_sink::~record_stream_sink() {
     // close() and abort() give the buffers back to the pool, so a sink that still has a buffer
-    // was not closed or aborted, which is a bug of the caller. The pool drops such a buffer, so
-    // the error is not fatal.
+    // was not closed or aborted, which is a bug of the caller. The destructor aborts the writes
+    // of the buffers and the pool takes the buffers back, so the error is not fatal.
     if (std::ranges::none_of(_buffers, [] (const group_buffer& gb) { return bool(gb.buffer); })) {
         return;
     }
     on_internal_error_noexcept(logstor_logger, fmt::format("Record stream sink of table {} was destroyed before close() or abort()", _table));
-    // The index updates can fail when the buffers are dropped. Consume them, so that they are not
-    // reported as ignored.
     for (auto& gb : _buffers) {
-        for (auto& update : gb.index_updates) {
-            (void)std::move(update).handle_exception([] (std::exception_ptr) {});
+        if (gb.buffer) {
+            gb.buffer->abort_writes(std::make_exception_ptr(std::runtime_error("The record stream sink was destroyed")));
         }
     }
 }
@@ -289,23 +287,21 @@ future<> record_stream_sink::close() {
         co_await abort();
         co_await std::move(f);
     }
-    co_await release();
+    release();
 }
 
 future<> record_stream_sink::abort() {
     if (_released) {
-        co_return;
+        return make_ready_future<>();
     }
     for (auto& gb : _buffers) {
         if (gb.buffer) {
-            co_await gb.buffer->abort_writes(std::make_exception_ptr(std::runtime_error(fmt::format(
+            gb.buffer->abort_writes(std::make_exception_ptr(std::runtime_error(fmt::format(
                     "Record stream of table {} was aborted before its records were written", _table))));
         }
-        for (auto& update : std::exchange(gb.index_updates, {})) {
-            co_await std::move(update).handle_exception([] (std::exception_ptr) {});
-        }
     }
-    co_await release();
+    release();
+    return make_ready_future<>();
 }
 
 void record_stream_sink::throw_if_failed() const {
@@ -373,19 +369,13 @@ future<> record_stream_sink::write_record(const chunk_record& record) {
     }
 
     auto* index = &gb->target.cg->logstor_index();
-    gb->index_updates.push_back(gb->buffer->write(writer).then_unpack(
-            [stats = &_stats, index, key = std::move(key), timestamp = header.timestamp] (record_location location, seastar::gate::holder) {
-        ++stats->records_received;
-        const index_entry entry{.location = location, .timestamp = timestamp};
-        const auto outcome = index->insert(key, entry);
-        if (outcome.result == primary_index::insert_result::tied) {
-            // Known limit: a streamed record replaces a stored record with the same timestamp, and
-            // does not merge with it. See SCYLLADB-6194.
-            index->replace_if(key, *outcome.previous_entry, entry);
-        } else if (!outcome.inserted()) {
-            ++stats->records_superseded;
-        }
-    }));
+    gb->buffer->write(writer, stream_insert{
+        .index = index,
+        .key = std::move(key),
+        .timestamp = header.timestamp,
+        .stats = &_stats,
+        .error = &gb->insert_error,
+    });
 }
 
 write_target record_stream_sink::find_target(dht::token token) {
@@ -450,18 +440,16 @@ future<> record_stream_sink::flush(group_buffer& gb) {
             throw std::runtime_error("logstor_stream_sink_after_flush injection");
         });
     }
-    auto updates = std::exchange(gb.index_updates, {});
-    co_await when_all_succeed(updates.begin(), updates.end());
-    co_await gb.buffer->close();
+    if (auto error = std::exchange(gb.insert_error, nullptr)) {
+        co_await coroutine::return_exception_ptr(std::move(error));
+    }
     gb.buffer->reset();
 }
 
-future<> record_stream_sink::release() noexcept {
+void record_stream_sink::release() noexcept {
     _released = true;
     for (auto& gb : _buffers) {
         if (gb.buffer) {
-            // The pool takes back only a closed buffer.
-            co_await gb.buffer->close();
             gb.buffer.reset();
         }
         gb.target = {};

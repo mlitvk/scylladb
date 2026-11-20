@@ -294,7 +294,7 @@ struct failing_sink {
 
     failing_sink(schema_ptr schema, table_catalog& catalog) {
         sink = std::make_unique<record_stream_sink>(schema->id(), catalog, mappings,
-                [] (full_write_buffer&, logstor_group&) -> future<> {
+                [] (rewrite_buffer&, logstor_group&) -> future<> {
                     return make_exception_future<>(std::runtime_error("injected segment write failure"));
                 },
                 segment_manager_gate.hold(), utils::phased_barrier::operation(), stats);

@@ -24,6 +24,7 @@ target_sources(replica
     logstor/write_admission.cc
     logstor/readers.cc
     logstor/write_buffer.cc
+    logstor/index_update.cc
     logstor/record_value.cc
     logstor/column_mapping_registry.cc
     logstor/record_merge.cc

@@ -21,6 +21,7 @@
 #include "readers/mutation_source.hh"
 #include "types.hh"
 #include "index.hh"
+#include "index_update.hh"
 #include "segment_manager.hh"
 #include "write_buffer.hh"
 #include "cache.hh"
@@ -177,6 +178,12 @@ private:
     future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
             write_target target, db::timeout_clock::time_point timeout);
 
+    // Appends the record of `writer` through the write buffer ring. The future resolves when
+    // `completion` updated the index, or fails when the record is not written.
+    // The caller must wait for the future, because `completion` refers to state of the caller.
+    future<index_insert_outcome> append_and_install(log_record_writer writer, index_insert completion,
+            const write_target& target, db::timeout_clock::time_point timeout);
+
     // Writes `incoming` over `stored`, the index value of a record of its key with the same
     // timestamp. The content of the two records decides what the index keeps:
     // - If the stored record contains `incoming`, the write stores nothing.
@@ -193,7 +200,7 @@ private:
     // `incoming_mapping` is the column mapping of the schema version of `incoming`, and `key` is the
     // index key of `incoming`.
     // `pending` holds the pending frame of the write. try_write_tied() replaces it with the frame of
-    // a merge, and destroys it in the continuation that installs a record.
+    // a merge, and the completion of the append destroys it when it installs a record.
     future<std::expected<bool, std::exception_ptr>> try_write_tied(const log_record& incoming, const schema_mapping& incoming_mapping,
             const primary_index_key& key, index_entry stored,
             const write_target& target, db::timeout_clock::time_point timeout, std::optional<write_admission::pending_frame>& pending);

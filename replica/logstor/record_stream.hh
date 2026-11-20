@@ -10,6 +10,7 @@
 
 #include <array>
 #include <deque>
+#include <exception>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -171,7 +172,7 @@ inline constexpr size_t record_stream_sink_buffers = 2;
 class record_stream_sink {
 public:
     // Writes the buffer as a full segment of the group, and completes the writes of the buffer.
-    using segment_writer = noncopyable_function<future<>(full_write_buffer&, logstor_group&)>;
+    using segment_writer = noncopyable_function<future<>(rewrite_buffer&, logstor_group&)>;
 
     // The sink has no buffers until set_buffers().
     record_stream_sink(table_id table, table_catalog& catalog, column_mapping_registry& mappings,
@@ -181,7 +182,7 @@ public:
     record_stream_sink& operator=(const record_stream_sink&) = delete;
     ~record_stream_sink();
 
-    // Gives the sink its buffers, which it closes in close() and abort().
+    // Gives the sink its buffers, which it gives back in close() and abort().
     // `buffers` holds record_stream_sink_buffers buffers.
     // The caller must call set_buffers() once, before put() or close().
     void set_buffers(std::vector<owned_write_buffer> buffers) noexcept;
@@ -211,7 +212,8 @@ private:
         // so the holders stay only while the buffer holds records of the group, and until close()
         // returns.
         write_target target;
-        std::vector<future<>> index_updates;
+        // Holds the first error of an index insert of a record of the buffer.
+        std::exception_ptr insert_error;
     };
 
     table_id _table;
@@ -249,7 +251,7 @@ private:
     future<group_buffer*> buffer_for(write_target target);
     future<> write_buffered_records();
     future<> flush(group_buffer& gb);
-    future<> release() noexcept;
+    void release() noexcept;
 };
 
 }

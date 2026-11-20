@@ -78,7 +78,7 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
             .flush_sg = config.flush_sg,
             .ring_size = config.write_buffer_ring_size,
             .sync_period_in_us = std::move(config.write_buffer_sync_period_in_us),
-        }), [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
+        }), [&sm = _segment_manager] (user_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
     , _admission(_segment_manager, std::move(config.critical_disk_utilization_level),
             config.available_memory, std::move(config.critical_memory_utilization_level)) {
@@ -265,26 +265,28 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
             continue;
         }
 
-        auto [location, op] = co_await coroutine::try_future(
-                _write_buffer.write(log_record_writer(std::move(record), mapping), timeout, target));
-        co_await utils::get_local_injector().inject("logstor_write_wait_before_insert", utils::wait_for_message(std::chrono::seconds(60)));
-        const auto outcome = index.insert(key, index_entry{
-            .location = location,
-            .timestamp = ts,
-        });
-        if (outcome.result != primary_index::insert_result::tied) [[likely]] {
+        const auto outcome = co_await coroutine::try_future(append_and_install(
+                log_record_writer(std::move(record), mapping),
+                index_insert{.index = &index, .key = key, .timestamp = ts, .pending = &pending},
+                target, timeout));
+        if (outcome.result != index_insert_result::tied) [[likely]] {
             break;
         }
 
         // Another write of the key with the same timestamp got into the index during the append.
         // The record of this write is on disk with no index entry, and the write buffer has its
-        // value, so the write reads the record back for the next round. `op` keeps the mixed segment
-        // of the record allocated during the read, because the separator gets the buffer only after
-        // `op` is released.
-        const auto guarded = index.find_guarded(key);
-        record = co_await coroutine::try_future(_segment_manager.read(guarded->guard, location));
+        // value, so the write reads the record back for the next round.
+        co_await utils::get_local_injector().inject("logstor_write_wait_before_read_back", utils::wait_for_message(std::chrono::seconds(60)));
+        record = co_await coroutine::try_future(_segment_manager.read(*outcome.guard, outcome.location));
     }
     count_failure.cancel();
+}
+
+future<index_insert_outcome> logstor::append_and_install(log_record_writer writer, index_insert completion,
+        const write_target& target, db::timeout_clock::time_point timeout) {
+    auto installed = completion.done.get_future();
+    _write_buffer.write(std::move(writer), std::move(completion), timeout, target);
+    return installed;
 }
 
 future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const log_record& incoming, const schema_mapping& incoming_mapping,
@@ -354,26 +356,19 @@ future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const lo
 
     co_await utils::get_local_injector().inject("logstor_write_wait_before_append", utils::wait_for_message(std::chrono::seconds(60)));
 
-    // The write installs its record only in the continuation that gets its location, with `op`
-    // held. When the install fails, the record stays on disk with no index entry, as the record of
-    // a superseded write does. A location from an earlier call is not safe to install, because the
-    // separator can copy the record and free its segment after `op` is released.
-    auto [location, op] = co_await coroutine::try_future(_write_buffer.write(std::move(writer), timeout, target));
-    // During the append, compaction can move the stored record and free its segment, and the
-    // segment can get a record of another write at the same location with the same timestamp. So
-    // an index value equal to `stored` does not show that the stored record did not change, but a
-    // segment that was not used again does.
-    if (_segment_manager.segment_seq(stored.location.segment) != stored_segment_seq) {
+    // When the install fails, the record stays on disk with no index entry, as the record of a
+    // superseded write does.
+    const index_replacement replacement{
+        .stored = stored,
+        .stored_segment_seq = stored_segment_seq,
+        .segments = &_segment_manager,
+    };
+    const auto installed = co_await coroutine::try_future(append_and_install(std::move(writer),
+            index_insert{.index = &index, .key = key, .timestamp = incoming.header.timestamp, .pending = &pending, .replaces = &replacement},
+            target, timeout));
+    if (installed.result != index_insert_result::installed) {
         co_return false;
     }
-    const bool installed = index.replace_if(key, stored, index_entry{
-        .location = location,
-        .timestamp = incoming.header.timestamp,
-    });
-    if (!installed) {
-        co_return false;
-    }
-    pending.reset();
     if (outcome.merged) {
         ++_stats.tied_writes_merged;
     }

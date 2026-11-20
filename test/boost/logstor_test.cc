@@ -26,6 +26,7 @@
 #include <seastar/core/memory.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/seastar.hh>
+#include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/closeable.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/core/format.hh>
@@ -1206,55 +1207,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_with_a_failed_room_reservation_
 }
 
 #endif // SCYLLA_ENABLE_ERROR_INJECTION
-
-// Checks that a compaction whose index updates fail returns its buffer to the pool. This failure
-// surfaces only after the output segment was written, so it lands after flush() handed the pending
-// updates to when_all_succeed() - which moves them out of the vector. That is the path where a
-// teardown still walking that vector would operate on moved-from futures.
-SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_failing_index_update_returns_its_buffer_to_the_pool) {
-    if constexpr (!std::is_same_v<utils::error_injection_type, utils::error_injection<true>>) {
-        return;
-    }
-
-    auto schema = make_kv_schema();
-    tmpdir dir;
-
-    shared_logstor_cache cache;
-    test_table_catalog no_tables;
-    logstor ls(make_test_logstor_config(dir.path()), cache.shared_tracker, no_tables);
-    ls.do_recovery().get();
-    ls.start().get();
-    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
-
-    test_logstor_group cg(schema, ls);
-    auto setup_guard = std::make_optional(ls.get_compaction_manager().disable_compaction(cg).get());
-
-    auto pk0_v0 = make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1));
-    auto pk1_v0 = make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(2));
-    auto pk0_v1 = make_kv_mutation(schema, "pk0", "v0-new", api::timestamp_type(3));
-
-    write_and_flush_segment(ls, cg, pk0_v0);
-    write_and_flush_segment(ls, cg, pk1_v0);
-    write_and_flush_segment(ls, cg, pk0_v1);
-
-    utils::get_local_injector().enable("logstor_compaction_fail_index_update", true /* one shot */);
-
-    setup_guard.reset();
-    ls.get_compaction_manager().submit(cg);
-    setup_guard = ls.get_compaction_manager().disable_compaction(cg).get();
-
-    // The records are readable whichever location the index kept for them.
-    assert_that(*read_mutation(ls, schema, cg.logstor_index(), pk0_v1.decorated_key(), schema->full_slice()).get()).is_equal_to(pk0_v1);
-    assert_that(*read_mutation(ls, schema, cg.logstor_index(), pk1_v0.decorated_key(), schema->full_slice()).get()).is_equal_to(pk1_v0);
-
-    // The buffer of the failed compaction is back in the pool, so compaction still runs.
-    setup_guard.reset();
-    ls.get_compaction_manager().submit(cg);
-    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
-
-    assert_that(*read_mutation(ls, schema, cg.logstor_index(), pk0_v1.decorated_key(), schema->full_slice()).get()).is_equal_to(pk0_v1);
-    assert_that(*read_mutation(ls, schema, cg.logstor_index(), pk1_v0.decorated_key(), schema->full_slice()).get()).is_equal_to(pk1_v0);
-}
 
 // Checks that the segment scan returns mixed-segment record locations that can be used to read back the expected records.
 SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_mixed_chunks_report_readable_record_locations) {
@@ -2863,12 +2815,12 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_writers_of_a_group_share_one_buf
         auto key = writer.header().index_key();
         auto entry = lookup_location(cg.logstor_index(), key, *schema);
         BOOST_REQUIRE(entry);
-        auto update = separator_index_update{
+        auto relocation = index_relocation{
             .index = &cg.logstor_index(),
             .key = key,
-            .prev_location = *entry,
+            .old_location = *entry,
         };
-        return cg.write_to_separator(writer, seg_ref, std::nullopt, std::move(update));
+        return cg.write_to_separator(writer, seg_ref, std::nullopt, std::move(relocation));
     };
 
     auto first = separate(writers[0]);
@@ -3512,6 +3464,30 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_retry_ends_when_logstor_sto
     BOOST_REQUIRE_EQUAL(read_segment_manager_metric("kept_segments"), 1u);
 }
 
+// Runs `fn`, and fails the allocation number `n`, counted from 0, of the allocations that code in
+// the scheduling group `sg` makes meanwhile. Returns true if an allocation failed.
+// The function counts no allocation of another scheduling group, because work that is not under test
+// can still run on the shard, and some of it ends the process after a failed allocation.
+static bool fail_allocation_of_group(scheduling_group sg, uint64_t n, noncopyable_function<void()> fn) {
+    auto& alloc_injector = memory::local_failure_injector();
+    bool injected = false;
+    auto on_allocation = [&alloc_injector, sg, left = n] () mutable {
+        if (current_scheduling_group() != sg || left-- > 0) {
+            // Lets this allocation pass, and stops at the next one.
+            alloc_injector.fail_after(0);
+            return;
+        }
+        throw std::bad_alloc();
+    };
+    alloc_injector.run_with_callback(std::move(on_allocation), [&] {
+        auto cancel = seastar::defer([&alloc_injector] noexcept { alloc_injector.cancel(); });
+        alloc_injector.fail_after(0);
+        fn();
+        injected = alloc_injector.failed();
+    });
+    return injected;
+}
+
 // Checks a separator task against a failed allocation at each of its allocation points, one point
 // in each round. The task moves its record to the separator buffer of the group, the separator
 // fiber goes on with the next task, and no segment is kept.
@@ -3521,7 +3497,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
 
     shared_logstor_cache cache;
     test_table_catalog no_tables;
-    logstor ls(make_test_logstor_config(dir.path()), cache.shared_tracker, no_tables);
+    // Only the separator runs in this scheduling group, so the test can fail an allocation of the
+    // task and no other allocation.
+    auto separator_sg = create_scheduling_group("logstor_separator", 100).get();
+    auto destroy_sg = seastar::defer([&separator_sg] noexcept { destroy_scheduling_group(separator_sg).get(); });
+    auto config = make_test_logstor_config(dir.path());
+    config.segment_manager_cfg.separator_sg = separator_sg;
+    logstor ls(std::move(config), cache.shared_tracker, no_tables);
     ls.do_recovery().get();
     ls.start().get();
     auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
@@ -3538,21 +3520,17 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
     injector.enable(task_wait);
     auto disable = seastar::defer([&injector, task_wait] noexcept { injector.disable(task_wait); });
 
-    auto& alloc_injector = memory::local_failure_injector();
-    auto cancel = seastar::defer([&alloc_injector] noexcept { alloc_injector.cancel(); });
     for (uint64_t round = 0; ; ++round) {
         auto m = make_kv_mutation(schema, seastar::format("pk{}", round), "separator-value");
         ls.write(m, cg.target(), db::no_timeout).get();
         BOOST_REQUIRE(eventually_true([&] { return injector.waiters(task_wait) == 1; }));
 
-        alloc_injector.fail_after(round);
-        injector.receive_message(task_wait);
-        // This wait makes no allocation, so the failed allocation is one of the task.
-        while (!cg.separator_has_data()) {
-            seastar::thread::yield();
-        }
-        const bool injected = alloc_injector.failed();
-        alloc_injector.cancel();
+        const bool injected = fail_allocation_of_group(separator_sg, round, [&] {
+            injector.receive_message(task_wait);
+            while (!cg.separator_has_data()) {
+                seastar::thread::yield();
+            }
+        });
         testlog.debug("round {}: injected {}", round, injected);
 
         ls.flush_to_separator().get();
@@ -3581,7 +3559,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
 
     shared_logstor_cache cache;
     test_table_catalog no_tables;
-    logstor ls(make_test_logstor_config(dir.path()), cache.shared_tracker, no_tables);
+    // Only the separator runs in this scheduling group, so the test can fail an allocation of the
+    // task and no other allocation.
+    auto separator_sg = create_scheduling_group("logstor_separator", 100).get();
+    auto destroy_sg = seastar::defer([&separator_sg] noexcept { destroy_scheduling_group(separator_sg).get(); });
+    auto config = make_test_logstor_config(dir.path());
+    config.segment_manager_cfg.separator_sg = separator_sg;
+    logstor ls(std::move(config), cache.shared_tracker, no_tables);
     ls.do_recovery().get();
     ls.start().get();
     auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
@@ -3593,12 +3577,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
 
     // The test takes all the buffers of the pool of separator buffers, so that the allocation of the
     // buffer of the group waits. A wait injection cannot hold the allocation here, because the wait
-    // of an injection allocates in a function that must not fail.
+    // of an injection allocates, and a failed allocation ends the wait.
     std::vector<owned_write_buffer> pool_buffers;
     auto give_back_pool_buffers = [&pool_buffers] {
-        for (auto& buf : pool_buffers) {
-            buf->close().get();
-        }
         pool_buffers.clear();
     };
     auto give_back = seastar::defer([&give_back_pool_buffers] noexcept { give_back_pool_buffers(); });
@@ -3621,8 +3602,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
         return uint64_t(read_segment_manager_metric("separator_task_failures") + read_segment_manager_metric("separator_flush_failures"));
     };
 
-    auto& alloc_injector = memory::local_failure_injector();
-    auto cancel = seastar::defer([&alloc_injector] noexcept { alloc_injector.cancel(); });
     for (uint64_t round = 0; ; ++round) {
         const auto pool_capacity = size_t(read_segment_manager_metric("separator_buffer_pool_capacity"));
         while (pool_buffers.size() < pool_capacity) {
@@ -3637,28 +3616,23 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_task_survives_allocation_failure
         const auto failures_before = separator_failures();
         const auto resumes_before = injector.enter_count(retry_resumed);
 
-        alloc_injector.fail_after(round);
-        injector.receive_message(task_wait);
-        // The loop ends when an allocation of the buffer waits for the pool and no retry waits for
-        // its backoff, so a second allocation of a buffer, if a retry starts one, also waits.
-        // A retry waits for its backoff while the failures are more than the ends of the backoffs.
-        // The two counts only increase, so the result does not depend on when the loop reads them.
-        // The loop makes no allocation that can fail, so the failed allocation is one of the task.
-        while (true) {
-            {
-                // The read of a metric allocates.
-                memory::scoped_critical_alloc_section metric_reads;
+        const bool injected = fail_allocation_of_group(separator_sg, round, [&] {
+            injector.receive_message(task_wait);
+            // The loop ends when an allocation of the buffer waits for the pool and no retry waits
+            // for its backoff, so a second allocation of a buffer, if a retry starts one, also waits.
+            // A retry waits for its backoff while the failures are more than the ends of the
+            // backoffs. The two counts only increase, so the result does not depend on when the loop
+            // reads them.
+            while (true) {
                 const auto failures = separator_failures() - failures_before;
                 const auto resumes = injector.enter_count(retry_resumed) - resumes_before;
                 if (failures == resumes
                         && read_segment_manager_metric("separator_buffer_allocation_waits") > pool_waits_before) {
                     break;
                 }
+                seastar::thread::yield();
             }
-            seastar::thread::yield();
-        }
-        const bool injected = alloc_injector.failed();
-        alloc_injector.cancel();
+        });
         testlog.debug("round {}: injected {}", round, injected);
 
         // Each allocation that waits gets a buffer now. A second allocation for the group ends in
@@ -6244,6 +6218,65 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_tied_deletion_and_row_leave_a_deletion_in_
     }
 }
 
+// Checks the outcomes of an index_insert that does not find the index as the write left it. A tied
+// or stale write appends again, so it keeps its pending frame, and a tied write also gets a guard
+// that keeps its record readable.
+SEASTAR_THREAD_TEST_CASE(test_logstor_index_insert_reports_an_equal_timestamp_and_a_lost_replacement) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    primary_index index(schema, noop_space_accounting, nullptr, false);
+    const auto& segments = store.ls().get_segment_manager();
+    write_admission admission(segments, utils::updateable_value<double>(1.0), 0, utils::updateable_value<double>(1.0));
+    std::optional<write_admission::pending_frame> pending;
+
+    const auto key = make_log_record(schema, "pk0", "v0", api::timestamp_type(7)).header.index_key();
+    const auto location_at = [] (uint32_t offset) {
+        return record_location{.segment = log_segment_id{1}, .offset = offset, .size = 64};
+    };
+    const auto complete = [&] (record_location location, api::timestamp_type ts, const index_replacement* replaces = nullptr) {
+        pending.reset();
+        pending.emplace(admission, 64);
+        index_insert completion{.index = &index, .key = key, .timestamp = ts, .pending = &pending, .replaces = replaces};
+        auto done = completion.done.get_future();
+        completion.on_written(location);
+        return done.get();
+    };
+
+    BOOST_REQUIRE(complete(location_at(0), 7).result == index_insert_result::installed);
+    BOOST_REQUIRE(!pending);
+
+    {
+        const auto tied = complete(location_at(64), 7);
+        BOOST_REQUIRE(tied.result == index_insert_result::tied);
+        BOOST_REQUIRE(tied.location == location_at(64));
+        BOOST_REQUIRE(tied.guard);
+        BOOST_REQUIRE(pending);
+        BOOST_REQUIRE(index.find(key)->location == location_at(0));
+    }
+
+    BOOST_REQUIRE(complete(location_at(64), 6).result == index_insert_result::superseded);
+    BOOST_REQUIRE(!pending);
+
+    const auto stored = *index.find(key);
+    const auto seq = segments.segment_seq(stored.location.segment);
+
+    // The segment of the stored record was freed and used again since the comparison.
+    const index_replacement reused_segment{.stored = stored, .stored_segment_seq = segment_sequence{seq.value + 1}, .segments = &segments};
+    BOOST_REQUIRE(complete(location_at(64), 7, &reused_segment).result == index_insert_result::stale);
+    BOOST_REQUIRE(pending);
+    BOOST_REQUIRE(index.find(key)->location == location_at(0));
+
+    const index_replacement replacement{.stored = stored, .stored_segment_seq = seq, .segments = &segments};
+    BOOST_REQUIRE(complete(location_at(64), 7, &replacement).result == index_insert_result::installed);
+    BOOST_REQUIRE(!pending);
+    BOOST_REQUIRE(index.find(key)->location == location_at(64));
+
+    // The index does not hold `stored` any more.
+    BOOST_REQUIRE(complete(location_at(128), 7, &replacement).result == index_insert_result::stale);
+    BOOST_REQUIRE(pending);
+    BOOST_REQUIRE(index.find(key)->location == location_at(64));
+}
+
 // Two writes of one key with one timestamp that are in flight together both find no stored record
 // before they append. The second one finds the tie when it installs its record. Its record is on
 // disk with no index entry, so it reads the record back and merges it with the stored one.
@@ -6362,6 +6395,54 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_does_not_install_a_record_that_
     ls.flush_to_separator().get();
     cg.flush_separator().get();
     require_stored(ls, cg, both);
+}
+
+// A write that finds the tie at the insert reads its own record back from the mixed segment. The
+// index does not hold the record, and the separator can have the chunk already, so only the read
+// guard of the write keeps the segment allocated.
+// The test parks the write before the read back and starts the flush of the group, which must not
+// end before the write read its record.
+SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_keeps_the_segment_of_its_record_during_the_read_back) {
+    auto schema = make_two_column_schema();
+    auto other_schema = make_kv_schema();
+    const auto ts = api::timestamp_type(1);
+    started_logstor store;
+    auto& ls = store.ls();
+    test_logstor_group cg(schema, ls);
+    test_logstor_group other_cg(other_schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    const auto only_v = make_row_mutation(schema, ts, {{"v", "a"}});
+    const auto only_w = make_row_mutation(schema, ts, {{"w", "b"}});
+
+    auto& injector = utils::get_local_injector();
+    const auto hold_read_back = "logstor_write_wait_before_read_back";
+    injector.enable(hold_read_back, true);
+    auto first = start_write(ls, cg, only_v);
+    auto second = start_write(ls, cg, only_w);
+    first.get();
+    wait_for_waiter(hold_read_back);
+    const auto mixed_segment = stored_location(cg, only_v).segment;
+
+    ls.flush_to_separator().get();
+    auto group_flush = cg.flush_separator();
+    while (stored_location(cg, only_v).segment == mixed_segment) {
+        seastar::sleep(std::chrono::milliseconds(1)).get();
+    }
+    // The flush moved the stored record, and only the guard can hold it now. A write and a flush of
+    // another group give it more than the time to end.
+    write_and_wait(ls, other_cg, make_kv_mutation(other_schema, "pk0", "v0", ts));
+    ls.flush_to_separator().get();
+    other_cg.flush_separator().get();
+    BOOST_REQUIRE(!group_flush.available());
+    BOOST_REQUIRE(!second.available());
+
+    injector.receive_message(hold_read_back);
+    second.get();
+    group_flush.get();
+
+    require_stored(ls, cg, make_row_mutation(schema, ts, {{"v", "a"}, {"w", "b"}}));
+    require_tied_writes(1, 0, 1);
 }
 
 // A compaction moves the stored record while a tied write reads it. The compaction updates the
