@@ -229,6 +229,9 @@ mixed_write_buffer::mixed_write_buffer(size_t buffer_size)
 future<record_location_with_holder> mixed_write_buffer::write(log_record_writer writer, write_target target) {
     // The record goes into the vector before its frame goes into the chunk, so that a failed
     // allocation of the vector cannot fail a write whose frame is already in the chunk.
+    if (_separator_records.capacity() == 0) {
+        _separator_records.reserve(_last_record_count);
+    }
     auto& record = _separator_records.emplace_back(separator_record{
         .writer = std::move(writer),
         .target = std::move(target),
@@ -243,6 +246,7 @@ future<record_location_with_holder> mixed_write_buffer::write(log_record_writer 
 }
 
 std::vector<separator_record> mixed_write_buffer::take_separator_records() {
+    _last_record_count = _separator_records.size();
     return std::move(_separator_records);
 }
 

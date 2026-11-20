@@ -332,7 +332,10 @@ protected:
 // that it took until its chunk is written, so that the separator can rewrite them into full
 // segments.
 class mixed_write_buffer final : public write_buffer {
+    // The separator takes the vector with each chunk, so write() reserves the record count of the
+    // last chunk for the next one.
     std::vector<separator_record> _separator_records;
+    size_t _last_record_count = 0;
 
 public:
     explicit mixed_write_buffer(size_t buffer_size);
