@@ -28,6 +28,17 @@ space_check::pending_frame::pending_frame(pending_frame&& other) noexcept
         , _padded_size(other._padded_size) {
 }
 
+space_check::pending_frame& space_check::pending_frame::operator=(pending_frame&& other) noexcept {
+    if (this != &other) {
+        if (_check) {
+            _check->_pending_bytes -= _padded_size;
+        }
+        _check = std::exchange(other._check, nullptr);
+        _padded_size = other._padded_size;
+    }
+    return *this;
+}
+
 space_check::pending_frame::~pending_frame() {
     if (_check) {
         _check->_pending_bytes -= _padded_size;
