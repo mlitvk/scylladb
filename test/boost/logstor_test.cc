@@ -4322,7 +4322,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_rejects_a_cached_partiti
     primary_index_key key(ms[0].decorated_key());
     auto where = lookup_guarded_location(index, key, *env.schema);
     BOOST_REQUIRE(where);
-    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1]))));
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1]))));
 
     auto rd = env.make_reader(singular_range(ms[0]));
     auto close_rd = deferred_close(rd);
@@ -4386,6 +4386,73 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_under_an_older_schema_is_stored_unde
         expected.upgrade(new_schema);
         assert_that(env.make_reader(new_schema, singular_range(m), new_schema->full_slice())).produces(expected).produces_end_of_stream();
     }
+}
+
+// A miss under a schema that is older than the schema of the table decodes the record under the
+// schema of the table, fills the cache, and gives the read an upgraded copy, as the row cache does.
+// A coordinator whose schema is not up to date sends such a read.
+SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_under_an_older_schema_fills_the_cache) {
+    auto old_schema = make_kv_schema();
+    reader_test_env env(true, schema_builder(old_schema).with_column("c", utf8_type).build());
+    auto m = make_kv_mutation_with_c(env.schema, "pk0", "v0", "c0");
+    env.populate(std::span<const mutation>(&m, 1));
+    const auto& stats = env.cache_stats();
+
+    auto old_m = m;
+    old_m.upgrade(old_schema);
+    assert_that(env.make_reader(old_schema, singular_range(m), old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+
+    auto hits_before = stats.partition_hits;
+    assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, hits_before + 1);
+}
+
+// A miss that reads its record while the table gets a newer schema does not fill the cache, because
+// the miss decoded the record under the older schema, which can lack the columns of the newer one.
+// A miss under the newer schema fills the cache (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_populate_cache_after_a_schema_change_is_refused) {
+    reader_test_env env(true);
+    auto ms = make_token_ordered_mutations(env.schema, 1);
+    env.populate(ms);
+    const auto& stats = env.cache_stats();
+
+    auto& index = env.cg->logstor_index();
+    primary_index_key key(ms[0].decorated_key());
+    auto where = lookup_guarded_location(index, key, *env.schema);
+    BOOST_REQUIRE(where);
+    auto new_schema = schema_builder(env.schema).with_column("c", utf8_type).build();
+    index.set_table_schema(new_schema);
+    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, *env.schema, ms[0].key(), to_single_row_partition(mutation(ms[0]))));
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 0);
+
+    auto new_m = ms[0];
+    new_m.upgrade(new_schema);
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *new_schema, new_m.key(), to_single_row_partition(mutation(new_m))));
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+}
+
+// A cache hit under a schema that is older than the schema of the table gives an upgraded copy, and
+// does not remove the columns of the newer schema from the cached partition. The hits of a point
+// read and of a range read are checked.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_hit_under_an_older_schema_keeps_the_newer_columns) {
+    auto old_schema = make_kv_schema();
+    reader_test_env env(true, schema_builder(old_schema).with_column("c", utf8_type).build());
+    auto m = make_kv_mutation_with_c(env.schema, "pk0", "v0", "c0");
+    env.populate(std::span<const mutation>(&m, 1));
+    const auto& stats = env.cache_stats();
+
+    assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+
+    auto old_m = m;
+    old_m.upgrade(old_schema);
+    assert_that(env.make_reader(old_schema, singular_range(m), old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+    assert_that(env.make_reader(old_schema, query::full_partition_range, old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 2);
+
+    assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 3);
 }
 
 // The reader contract over a cached partition: next_partition() before the partition was entered

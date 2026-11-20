@@ -61,10 +61,10 @@ protected:
     };
 
     // The query's schema, _schema, is what the fragments are pushed under. Its forward version is
-    // what the cache is asked and a record decoded under. The two differ for a reversed read, whose
-    // query schema is the reversed one: a table without clustering columns has nothing to reverse,
-    // and a cached partition upgraded to the reversed schema would only be upgraded back by the next
-    // forward read.
+    // what the cache is asked for, and what a decoded record is upgraded to. The two differ for a
+    // reversed read, whose query schema is the reversed one: a table without clustering columns has
+    // nothing to reverse, and a cached partition upgraded to the reversed schema would only be
+    // upgraded back by the next forward read.
     schema_ptr _forward_schema;
     query::partition_slice _slice;
     // Decided once, from the slice: a slice with bypass_cache neither looks the cache up nor admits
@@ -87,6 +87,18 @@ protected:
 
     bool emitting() const noexcept {
         return bool(_emitting);
+    }
+
+    // Returns `partition`, which a record gave when it was decoded under `table_schema`, under the
+    // forward schema of the read.
+    // A record is decoded under the current schema of the table, as the row cache reads the sstables
+    // under it, so that a read under an older version gets the same partition from a record as from
+    // the cache.
+    single_row_partition to_forward_schema(single_row_partition&& partition, const schema& table_schema) const {
+        if (table_schema.version() == _forward_schema->version()) {
+            return std::move(partition);
+        }
+        return partition.upgraded_copy(table_schema, *_forward_schema);
     }
 
     // What a partition holds while it waits outside the buffer: the pending_partition, the bytes of
@@ -178,7 +190,7 @@ class logstor_single_key_reader : public logstor_reader_base {
         _end_of_stream = !emitting();
     }
 
-    future<> read_miss(primary_index_key key, primary_index::guarded_location where) {
+    future<> read_miss(primary_index_key key, primary_index::guarded_location where, schema_ptr table_schema) {
         // The record is charged from the read until the end of this function, which frees it.
         auto record_memory = _permit.consume_memory(where.location.size);
         // The permit awaits only while the record is read from the disk, and not while it is
@@ -189,12 +201,12 @@ class logstor_single_key_reader : public logstor_reader_base {
         if (record.header.key.key() != _dk.key()) [[unlikely]] {
             co_await coroutine::return_exception(key_mismatch_error(_dk.key(), record.header.key.key(), where.location));
         }
-        auto partition = decode_record_value(record.value, *_forward_schema, record.header, _segment_manager.column_mappings());
+        auto partition = decode_record_value(record.value, *table_schema, record.header, _segment_manager.column_mappings());
         if (_use_cache) {
-            _index.populate_cache(where.guard, key, where.location, _forward_schema, _dk.key(), partition);
+            _index.populate_cache(where.guard, key, where.location, *table_schema, _dk.key(), partition);
         }
         tracing::trace(_trace_state, "logstor_single_key_reader: fetched key {}", _dk);
-        begin(std::move(partition));
+        begin(to_forward_schema(std::move(partition), *table_schema));
     }
 
 public:
@@ -232,7 +244,7 @@ public:
                 begin(std::move(cached->partition));
                 return make_ready_future<>();
             }
-            return read_miss(key, std::get<primary_index::guarded_location>(std::move(*found)));
+            return read_miss(key, std::get<primary_index::guarded_location>(std::move(*found)), _index.table_schema());
         } catch (...) {
             return current_exception_as_future();
         }
@@ -286,6 +298,9 @@ class logstor_range_reader : public logstor_reader_base {
         std::vector<batch_slot> slots;
         // Keeps the locations of the slots readable until the batch is read.
         index_read_guard guard;
+        // The current schema of the table at the scan of the batch, which the records are decoded
+        // under.
+        schema_ptr table_schema;
         dht::token first_token;
         dht::token last_token;
     };
@@ -358,9 +373,9 @@ class logstor_range_reader : public logstor_reader_base {
         partitions.reserve(slots.size());
         for (auto& slot : slots) {
             if (slot.record) {
-                auto partition = decode_record_value(slot.record->value, *_forward_schema, slot.record->header,
+                auto partition = decode_record_value(slot.record->value, *batch.table_schema, slot.record->header,
                         _segment_manager.column_mappings());
-                slot.partition = make_pending(std::move(slot.record->header.key), std::move(partition));
+                slot.partition = make_pending(std::move(slot.record->header.key), to_forward_schema(std::move(partition), *batch.table_schema));
                 slot.record.reset();
             }
             partitions.push_back(std::move(*slot.partition));
@@ -430,6 +445,7 @@ class logstor_range_reader : public logstor_reader_base {
         return partition_batch{
             .slots = std::move(slots),
             .guard = std::move(index_batch->guard),
+            .table_schema = _index.table_schema(),
             .first_token = index_batch->first_token,
             .last_token = index_batch->last_token,
         };
