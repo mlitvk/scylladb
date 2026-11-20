@@ -64,9 +64,10 @@ class logstor {
     };
 
     segment_manager _segment_manager;
+    // The completions of the writes in the write buffer ring hold pending frames of the space check.
+    space_check _space_check;
     write_buffer_ring _write_buffer;
     cache_tracker _cache_tracker;
-    space_check _space_check;
     seastar::metrics::metric_groups _metrics;
     stats _stats;
     seastar::gate _async_gate;

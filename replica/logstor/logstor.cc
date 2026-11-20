@@ -69,14 +69,14 @@ static write_buffer_ring_config checked_write_buffer_ring_config(write_buffer_ri
 
 logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
     : _segment_manager(config.segment_manager_cfg)
+    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level))
     , _write_buffer(checked_write_buffer_ring_config(write_buffer_ring_config{
             .buffer_size = _segment_manager.get_segment_size(),
             .flush_sg = config.flush_sg,
             .ring_size = config.write_buffer_ring_size,
             .sync_period_in_us = std::move(config.write_buffer_sync_period_in_us),
-        }), [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
-    , _cache_tracker(shared_cache_tracker)
-    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level)) {
+        }), [&sm = _segment_manager] (user_write_buffer& buf) { return sm.write(buf); })
+    , _cache_tracker(shared_cache_tracker) {
 
     namespace sm = seastar::metrics;
 
@@ -188,8 +188,8 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         write_target target, db::timeout_clock::time_point timeout) {
     auto gate_holder = _async_gate.hold();
 
-    auto& cg = *target.cg;
-    primary_index_key key(dk);
+    auto& index = target.cg->logstor_index();
+    const primary_index_key key(dk);
     auto writer = log_record_writer(log_record{
         .header = {
             .key = std::move(dk),
@@ -199,19 +199,23 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         .value = std::move(value),
     });
 
-    auto pending = _space_check.admit(cg.logstor_index(), key, ts, ondisk::padded_frame_size(record_frame_size(writer)));
+    auto pending = _space_check.admit(index, key, ts, ondisk::padded_frame_size(record_frame_size(writer)));
     if (!pending) [[unlikely]] {
         co_await coroutine::return_exception_ptr(std::move(pending.error()));
     }
     auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
 
-    auto [location, op] = co_await coroutine::try_future(
-            _write_buffer.write(std::move(writer), timeout, std::move(target)));
-
-    cg.logstor_index().insert(key, index_entry{
-        .location = location,
+    index_insert completion{
+        .index = &index,
+        .key = key,
         .timestamp = ts,
-    });
+        .pending = std::move(*pending),
+    };
+    auto written = completion.done.get_future();
+
+    // The ring inserts the record into the index once it is in a segment, before it resolves `written`.
+    _write_buffer.write(std::move(writer), std::move(completion), timeout, std::move(target));
+    co_await coroutine::try_future(std::move(written));
     count_failure.cancel();
 }
 

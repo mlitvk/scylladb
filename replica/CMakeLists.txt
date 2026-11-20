@@ -22,6 +22,7 @@ target_sources(replica
     logstor/space_check.cc
     logstor/readers.cc
     logstor/write_buffer.cc
+    logstor/index_update.cc
     logstor/record_value.cc
     multishard_query.cc
     mutation_dump.cc
