@@ -429,11 +429,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_mixed_write_buffer_keeps_its_records_for_t
     for (auto& write : writes) {
         locations.push_back(wait_for_persisted(write));
     }
-    completed.get();
+    auto records = completed.get();
 
-    auto records = wb.take_separator_records();
     BOOST_REQUIRE_EQUAL(records.size(), 3u);
-    BOOST_REQUIRE(wb.take_separator_records().empty());
     for (size_t i = 0; i < records.size(); ++i) {
         BOOST_REQUIRE(records[i].location(chunk_position) == locations[i]);
         BOOST_REQUIRE_GE(locations[i].offset, chunk_position.offset + ondisk::chunk_header_size(segment_kind::mixed));
@@ -451,7 +449,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_mixed_write_buffer_keeps_its_records_for_t
     aborted.abort_writes(std::make_exception_ptr(std::runtime_error("chunk was not written"))).get();
     BOOST_REQUIRE_THROW(write.get(), std::runtime_error);
     BOOST_REQUIRE_EQUAL(target_gate.get_count(), 0u);
-    BOOST_REQUIRE(aborted.take_separator_records().empty());
 
     target_gate.close().get();
 }

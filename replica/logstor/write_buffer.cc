@@ -245,9 +245,10 @@ future<record_location_with_holder> mixed_write_buffer::write(log_record_writer 
     return track(record.frame);
 }
 
-std::vector<separator_record> mixed_write_buffer::take_separator_records() {
+future<std::vector<separator_record>> mixed_write_buffer::complete_writes(segment_position chunk_position) {
+    co_await write_buffer::complete_writes(chunk_position);
     _last_record_count = _separator_records.size();
-    return std::move(_separator_records);
+    co_return std::move(_separator_records);
 }
 
 future<> mixed_write_buffer::abort_writes(std::exception_ptr ex) {

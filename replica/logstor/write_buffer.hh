@@ -346,9 +346,9 @@ public:
         return builder().seal(segment_seq);
     }
 
-    // Returns the records of the buffer for the separator, after the chunk of the buffer is
-    // written.
-    std::vector<separator_record> take_separator_records();
+    // Completes the writes, and only then returns the records of the chunk for the separator, so
+    // that the index already points at each record when the separator moves the record.
+    future<std::vector<separator_record>> complete_writes(segment_position chunk_position);
 
     future<> abort_writes(std::exception_ptr ex);
 
