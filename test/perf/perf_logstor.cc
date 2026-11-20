@@ -865,7 +865,7 @@ public:
             if (!outcome.inserted()) [[unlikely]] {
                 on_internal_error(logstor_logger, "the entry of the prepared partition was not replaced");
             }
-            if (!_private_index->populate_cache(where.guard, key, where.location, _mutation->schema(), _mutation->key(), *_partition)) [[unlikely]] {
+            if (!_private_index->populate_cache(where.guard, key, where.location, *_mutation->schema(), _mutation->key(), *_partition)) [[unlikely]] {
                 on_internal_error(logstor_logger, "the entry of the prepared partition was not populated");
             }
         }

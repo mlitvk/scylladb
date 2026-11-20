@@ -4478,7 +4478,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_rejects_a_cached_partiti
     primary_index_key key(ms[0].decorated_key());
     auto where = lookup_guarded_location(index, key, *env.schema);
     BOOST_REQUIRE(where);
-    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1]))));
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1]))));
 
     auto rd = env.make_reader(singular_range(ms[0]));
     auto close_rd = deferred_close(rd);
@@ -4692,6 +4692,45 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_under_an_older_schema_does_not_bring
             t.expect({{"k", std::nullopt}});
         });
     }
+}
+
+// A read from a coordinator that did not apply an ADD COLUMN yet does not return the new column, and
+// does not remove the column from later reads (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_read_under_an_older_schema_does_not_change_later_reads) {
+    for_each_read_plan(make_kv_schema(), [] (schema_change_table& t) {
+        const auto old_schema = t.schema();
+        t.add_c(utf8_type);
+        t.write("k", "x", 1);
+
+        t.expect_under(old_schema, {{"k", std::nullopt}});
+        t.expect({{"k", "x"}});
+        t.expect_under(old_schema, {{"k", std::nullopt}});
+        t.expect({{"k", "x"}});
+    });
+}
+
+// A miss that reads its record while the table gets a newer schema does not fill the cache, because
+// the miss decoded the record under the older schema, which can lack the columns of the newer one.
+// A miss under the newer schema fills the cache (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_populate_cache_after_a_schema_change_is_refused) {
+    reader_test_env env(true);
+    auto ms = make_token_ordered_mutations(env.schema, 1);
+    env.populate(ms);
+    const auto& stats = env.cache_stats();
+
+    auto& index = env.cg->logstor_index();
+    primary_index_key key(ms[0].decorated_key());
+    auto where = lookup_guarded_location(index, key, *env.schema);
+    BOOST_REQUIRE(where);
+    auto new_schema = schema_builder(env.schema).with_column("c", utf8_type).build();
+    index.set_table_schema(new_schema);
+    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, *env.schema, ms[0].key(), to_single_row_partition(mutation(ms[0]))));
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 0);
+
+    auto new_m = ms[0];
+    new_m.upgrade(new_schema);
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *new_schema, new_m.key(), to_single_row_partition(mutation(new_m))));
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
 }
 
 // The reader contract over a cached partition: next_partition() before the partition was entered
