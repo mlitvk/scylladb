@@ -38,7 +38,8 @@ public:
     public:
         pending_frame(space_check& check, size_t padded_size) noexcept;
         pending_frame(pending_frame&& other) noexcept;
-        pending_frame& operator=(pending_frame&&) = delete;
+        // Stops counting the frame of this object, and counts the frame of `other` in its place.
+        pending_frame& operator=(pending_frame&& other) noexcept;
         ~pending_frame();
     };
 
