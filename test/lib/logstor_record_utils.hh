@@ -66,7 +66,7 @@ inline replica::logstor::log_record make_log_record(schema_ptr schema, sstring p
 // The mutation that a record value decodes to, for the tests that compare mutations: the decoder
 // gives a single_row_partition.
 inline mutation decode_to_mutation(const replica::logstor::record_value& v, schema_ptr s, const replica::logstor::record_header& h) {
-    auto partition = replica::logstor::decode_record_value(v, *s, h);
+    auto partition = replica::logstor::decode_record_value(v, *s, h).partition;
     return replica::logstor::to_mutation(std::move(s), h.key, std::move(partition));
 }
 
