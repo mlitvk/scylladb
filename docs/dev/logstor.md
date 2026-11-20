@@ -45,7 +45,7 @@ The `column_mapping_registry` keeps in memory the column mapping of each schema 
 
 - A write adds the mapping of the schema version of its record.
 - A segment scan adds the mappings that the schema table of each chunk lists.
-- A read under another schema version takes the mapping of the record version from the registry.
+- A read of a record of another schema version than the table takes the mapping of the record version from the registry.
 - Compaction and the separator rewrite records from their bytes, without a schema. They take the mapping of each record version from the registry, and list it in the schema table of the new chunk.
 
 ### Data Flow

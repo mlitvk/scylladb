@@ -126,13 +126,13 @@ public:
     // partition already.
     void populate(const primary_index_entry&, const schema_ptr& schema, const partition_key& key, const single_row_partition& partition);
 
-    // The hit path of a read: touches the LRU, counts a hit or a miss, upgrades the entry in place,
-    // and hands out the partition with its key. A reader turns the partition into fragments without
-    // a mutation in between. The index entry has only the hash of the key, so a point read compares
-    // the key it gets with its own. The schema is taken by reference, because only a hit that
-    // upgrades the entry needs a reference to it. Never yields.
-    // The entry does not store its token, so the caller passes the token of the entry's key.
-    std::optional<keyed_single_row_partition> read_partition(const primary_index_entry&, dht::token token, const schema& target_schema);
+    // Returns a copy of the cached partition under `target_schema`, with its key, or std::nullopt if
+    // the entry holds no partition. Touches the LRU, counts a hit or a miss, and never yields.
+    // Can upgrade the cached partition to `table_schema`.
+    // The caller must pass the current schema of the table as `table_schema`, and the token of the
+    // key, because the entry does not store the token.
+    std::optional<keyed_single_row_partition> read_partition(const primary_index_entry&, dht::token token, const schema_ptr& table_schema,
+            const schema& target_schema);
 
     // For introspection: a snapshot of the cached partition as a mutation, taken without
     // touching the LRU, without counting a hit or a miss and without upgrading the cached

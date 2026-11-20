@@ -85,7 +85,7 @@ mutation make_mutation(schema_ptr schema, sstring pk, sstring value) {
 void populate(primary_index& index, const primary_index_key& key, const mutation& m) {
     auto where = lookup_guarded_location(index, key, *m.schema());
     BOOST_REQUIRE(where);
-    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, m.schema(), m.key(), to_single_row_partition(mutation(m))));
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *m.schema(), m.key(), to_single_row_partition(mutation(m))));
 }
 
 mutation lookup_mutation(primary_index& index, const primary_index_key& key, schema_ptr schema) {
@@ -1110,6 +1110,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_upgrades_cached_partition_after_sche
     BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().partition_insertions, 1);
 
     auto new_schema = schema_builder(schema).with_column("v2", utf8_type).build();
+    index.set_table_schema(new_schema);
 
     auto hits_before = cache.shared_tracker.get_stats().partition_hits;
     BOOST_REQUIRE(lookup_exists(index, key, new_schema));
@@ -1269,6 +1270,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_read_partition_upgrades_the_entry) {
     populate(index, key, original);
 
     auto new_schema = schema_builder(schema).with_column("v2", utf8_type).build();
+    index.set_table_schema(new_schema);
     auto partition = read_partition(index, "pk0", *new_schema);
     BOOST_REQUIRE(partition);
     auto expected = original;
@@ -1276,6 +1278,34 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_read_partition_upgrades_the_entry) {
     assert_that(to_mutation(new_schema, "pk0", std::move(*partition))).is_equal_to(expected);
     // The entry was upgraded in place, so a read under the new schema finds it there already.
     assert_that(lookup_mutation(index, key, new_schema)).is_equal_to(expected);
+    index.drain_cache().get();
+}
+
+// A read under a schema that is older than the schema of the table gets an upgraded copy, and the
+// entry stays under the schema of the table, so that the read does not remove the columns of the
+// newer schema from the cache.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_read_partition_under_an_older_schema_keeps_the_entry) {
+    auto old_schema = make_logstor_schema();
+    auto schema = schema_builder(old_schema).with_column("c", utf8_type).build();
+    shared_logstor_cache cache;
+    primary_index index(schema, noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key = make_primary_index_key(*schema, "pk0");
+    BOOST_REQUIRE(!index.insert(key, make_index_entry(1, 0, 10, 1)).previous_entry);
+
+    auto m = make_mutation(schema, "pk0", "v0");
+    const auto& c_def = *schema->get_column_definition("c");
+    m.partition().clustered_row(*schema, clustering_key::make_empty()).cells().apply(*schema, c_def,
+            atomic_cell::make_live(*c_def.type, api::timestamp_type(1), serialized(sstring("c0"))));
+    populate(index, key, m);
+
+    auto old_m = m;
+    old_m.upgrade(old_schema);
+    auto partition = read_partition(index, "pk0", *old_schema);
+    BOOST_REQUIRE(partition);
+    assert_that(to_mutation(old_schema, "pk0", std::move(*partition))).is_equal_to(old_m);
+
+    assert_that(lookup_mutation(index, key, schema)).is_equal_to(m);
     index.drain_cache().get();
 }
 
@@ -1363,7 +1393,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_disabled_index_does_not_read_or_popu
     auto m = make_mutation(schema, "pk0", "v0");
     auto where = lookup_guarded_location(index, key, *schema);
     BOOST_REQUIRE(where);
-    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, schema, m.key(), to_single_row_partition(mutation(m))));
+    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, *schema, m.key(), to_single_row_partition(mutation(m))));
     BOOST_REQUIRE_EQUAL(cache.shared_tracker.partitions(), 0);
     BOOST_REQUIRE(!lookup_exists(index, key, schema));
     BOOST_REQUIRE(!scan_read_cached(index, key, *schema));

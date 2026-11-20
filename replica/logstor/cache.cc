@@ -67,7 +67,8 @@ void cache_tracker::evict(const primary_index_entry& pie) noexcept {
     });
 }
 
-std::optional<keyed_single_row_partition> cache_tracker::read_partition(const primary_index_entry& pie, dht::token token, const schema& target_schema) {
+std::optional<keyed_single_row_partition> cache_tracker::read_partition(const primary_index_entry& pie, dht::token token, const schema_ptr& table_schema,
+        const schema& target_schema) {
     // The partition is built inside the section and returned out of it by value: an allocation
     // failure re-runs the section's function from the start, and nothing outside it has been
     // touched by then.
@@ -77,12 +78,20 @@ std::optional<keyed_single_row_partition> cache_tracker::read_partition(const pr
         }
         auto& e = *pie._cached_entry;
         get_lru().touch(e);
-        if (e.schema().get() != &target_schema) {
+        // The entry keeps its partition only under the current schema of the table, and a read under
+        // another version gets an upgraded copy. An upgrade of the entry to an older version would
+        // remove the columns that only the newer version has, and later reads would not get them.
+        if (e.schema()->version() != table_schema->version()) {
             with_allocator(allocator(), [&] {
-                e.upgrade(target_schema.shared_from_this());
+                e.upgrade(table_schema);
             });
         }
-        return keyed_single_row_partition{dht::decorated_key(token, e.key()), e.partition().copy(*e.schema())};
+        dht::decorated_key key(token, e.key());
+        if (target_schema.version() == e.schema()->version()) {
+            return keyed_single_row_partition{std::move(key), e.partition().copy(*e.schema())};
+        } else {
+            return keyed_single_row_partition{std::move(key), e.partition().upgraded_copy(*e.schema(), target_schema)};
+        }
     });
 
     if (cached) {
