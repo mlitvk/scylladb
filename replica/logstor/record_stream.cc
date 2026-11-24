@@ -98,7 +98,7 @@ bool record_stream_source::should_send(const chunk_record& record) const {
 }
 
 void record_stream_source::add_record(log_segment_id segment_id, const chunk_record& record) {
-    auto writer = log_record_bytes_writer(record.header, record.bytes);
+    auto writer = log_record_bytes_writer(record.header, record.bytes, record.format_version);
     // A segment of the sender can be larger than a stream chunk, so a record of the segment can be
     // too large for the stream.
     const auto max_record_size = chunk_layout::max_record_size(_buffer.buffer_size(), segment_kind::full);
@@ -300,7 +300,7 @@ future<> record_stream_sink::write_record(const chunk_record& record) {
     if (header.table != _table) {
         throw record_stream_error(fmt::format("Record stream of table {} has a record of table {}", _table, header.table));
     }
-    auto writer = log_record_bytes_writer(header, record.bytes);
+    auto writer = log_record_bytes_writer(header, record.bytes, record.format_version);
     // The buffers of a sink have the same size.
     const auto max_record_size = chunk_layout::max_record_size(_buffers[0].buffer->buffer_size(), segment_kind::full);
     if (writer.record_size() > max_record_size) {

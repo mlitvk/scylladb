@@ -347,7 +347,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_chunk_builder_bytes_writer_writes_the_same
     BOOST_REQUIRE_EQUAL(in.size(), 0u);
 
     chunk_builder rewritten(32 * 1024, segment_kind::full);
-    const auto bytes_writer = log_record_bytes_writer(parsed->header, parsed->bytes);
+    const auto bytes_writer = log_record_bytes_writer(parsed->header, parsed->bytes, ondisk::current_version);
     BOOST_REQUIRE_EQUAL(bytes_writer.record_size(), writer.record_size());
     const auto rewritten_frame = rewritten.append(bytes_writer);
 
