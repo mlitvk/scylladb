@@ -32,9 +32,11 @@ namespace replica::logstor {
 
 class table_catalog;
 
-// A chunk of a stream is at most this long, because it holds the records of one segment of the
-// sender, and no segment is larger than this.
-inline constexpr size_t max_stream_chunk_size = segment_descriptor_hist_options.max_size;
+// A chunk of a stream is at most this long. The limit is part of the stream protocol and does not
+// follow the segment size of the sender or of the receiver, so that nodes with other segment sizes
+// can stream to each other. The limit is the default segment size, so a record that a full segment
+// of that size holds fits a stream chunk.
+inline constexpr size_t max_stream_chunk_size = 128 * 1024;
 
 // The sink and the source throw this error when a record stream is not valid, for example when a
 // chunk does not parse, a record is not of the table of the stream, the stream ends inside a chunk,
@@ -55,8 +57,9 @@ struct record_stream_stats {
     uint64_t records_superseded{0};
 };
 
-// The sender of a record stream. It gives one chunk for each segment in its list from which it
-// sends records, and then an empty buffer.
+// The sender of a record stream. It packs the records that it sends from the segments in its list
+// into chunks of at most `max_chunk_size` bytes, and then gives an empty buffer.
+// A record that does not fit a stream chunk fails the stream.
 //
 // The source owns a reference to each segment in its list until it has read the segment, so the
 // segment is not freed and used again before the read. Compaction of the group runs during the
@@ -86,8 +89,10 @@ public:
 
     // `segments` is the list, with the reference of the source to each segment, in the order in
     // which the source reads the segments.
+    // The stream protocol limits `max_chunk_size` to max_stream_chunk_size. A smaller limit lets a
+    // test split a segment that the index can hold.
     record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
-            size_t segment_size, chunk_reader read_chunks, reuse_check is_reused, record_stream_stats& stats);
+            chunk_reader read_chunks, reuse_check is_reused, size_t max_chunk_size, record_stream_stats& stats);
 
     future<temporary_buffer<char>> get() override;
 
@@ -103,12 +108,17 @@ private:
     chunk_reader _read_chunks;
     reuse_check _is_reused;
     record_stream_stats& _stats;
+    // Holds the chunk that takes the next record.
     chunk_builder _buffer;
+    // Holds the sealed chunks that get() did not give yet. The records of one segment can fill
+    // more than one chunk.
+    std::deque<temporary_buffer<char>> _chunks;
 
     future<> collect_records(log_segment_id segment_id);
     // Returns true if the stream must carry the record, as the class comment says.
     bool should_send(const chunk_record& record) const;
-    temporary_buffer<char> take_chunk();
+    void add_record(log_segment_id segment_id, const chunk_record& record);
+    void seal_chunk();
 };
 
 // Cuts the bytes of a stream into chunks. The bytes arrive in buffers of any size, so a chunk can

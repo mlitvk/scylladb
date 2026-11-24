@@ -2650,14 +2650,14 @@ future<std::unique_ptr<record_stream_source>> segment_manager_impl::make_record_
         co_await coroutine::maybe_yield();
     }
 
-    co_return std::make_unique<record_stream_source>(group.table_id(), group.logstor_index(), std::move(segments), _cfg.segment_size,
+    co_return std::make_unique<record_stream_source>(group.table_id(), group.logstor_index(), std::move(segments),
             [this] (log_segment_id segment_id, noncopyable_function<future<>(const scanned_chunk&)> fn) {
                 return read_chunks(segment_id, std::move(fn));
             },
             [this, segment_seq_at_list] (log_segment_id segment_id) {
                 return get_segment_descriptor(segment_id).seq >= segment_seq_at_list;
             },
-            _stream_stats);
+            max_stream_chunk_size, _stream_stats);
 }
 
 future<utils::chunked_vector<log_segment_id>> segment_manager_impl::order_least_utilized_first(utils::chunked_vector<log_segment_id> segment_ids) {

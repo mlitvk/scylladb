@@ -27,14 +27,14 @@
 namespace replica::logstor {
 
 record_stream_source::record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
-        size_t segment_size, chunk_reader read_chunks, reuse_check is_reused, record_stream_stats& stats)
+        chunk_reader read_chunks, reuse_check is_reused, size_t max_chunk_size, record_stream_stats& stats)
     : _table(table)
     , _index(index)
     , _segment_refs(std::move(segments))
     , _read_chunks(std::move(read_chunks))
     , _is_reused(std::move(is_reused))
     , _stats(stats)
-    , _buffer(segment_size, segment_kind::full)
+    , _buffer(max_chunk_size, segment_kind::full)
 {
     _segment_ids.reserve(_segment_refs.size());
     for (const auto& ref : _segment_refs) {
@@ -45,18 +45,23 @@ record_stream_source::record_stream_source(table_id table, const primary_index& 
 
 future<temporary_buffer<char>> record_stream_source::get() {
     co_await utils::get_local_injector().inject("logstor_record_source_wait", utils::wait_for_message(std::chrono::minutes(5)));
-    // An empty buffer ends the stream, so a segment from which the source sends no record gives
-    // no buffer.
-    while (_next_segment < _segment_refs.size()) {
+    while (_chunks.empty() && _next_segment < _segment_refs.size()) {
         const auto i = _next_segment++;
         co_await collect_records(_segment_refs[i].id());
-        // The records to send are in the buffer, so the segment can be freed from now on.
+        // The records to send are in the buffer or in sealed chunks, so the segment can be freed
+        // from now on.
         _segment_refs[i] = {};
-        if (_buffer.has_data()) {
-            co_return take_chunk();
-        }
     }
-    co_return temporary_buffer<char>();
+    if (_chunks.empty() && _buffer.has_data()) {
+        seal_chunk();
+    }
+    // An empty buffer ends the stream, so the source gives only a chunk with records.
+    if (_chunks.empty()) {
+        co_return temporary_buffer<char>();
+    }
+    auto chunk = std::move(_chunks.front());
+    _chunks.pop_front();
+    co_return chunk;
 }
 
 future<> record_stream_source::collect_records(log_segment_id segment_id) {
@@ -70,16 +75,9 @@ future<> record_stream_source::collect_records(log_segment_id segment_id) {
         }
         for (const auto& record : chunk.records()) {
             co_await coroutine::maybe_yield();
-            if (!should_send(record)) {
-                continue;
+            if (should_send(record)) {
+                add_record(segment_id, record);
             }
-            // The records of a segment fit a chunk of the segment size.
-            auto writer = log_record_bytes_writer(record.header, record.bytes, record.format_version);
-            if (!_buffer.fits(writer)) {
-                on_internal_error(logstor_logger, fmt::format("The records of {} do not fit a chunk of {} bytes",
-                        segment_id, _buffer.buffer_size()));
-            }
-            _buffer.append(writer);
         }
     });
     if (!found_chunk) {
@@ -99,16 +97,30 @@ bool record_stream_source::should_send(const chunk_record& record) const {
     return !std::ranges::binary_search(_segment_ids, segment) || _is_reused(segment);
 }
 
-temporary_buffer<char> record_stream_source::take_chunk() {
+void record_stream_source::add_record(log_segment_id segment_id, const chunk_record& record) {
+    auto writer = log_record_bytes_writer(record.header, record.bytes, record.format_version);
+    // A segment of the sender can be larger than a stream chunk, so a record of the segment can be
+    // too large for the stream.
+    const auto max_record_size = chunk_layout::max_record_size(_buffer.buffer_size(), segment_kind::full);
+    if (writer.record_size() > max_record_size) {
+        throw record_stream_error(fmt::format("Record stream of table {} cannot send a record of {} bytes in {}, more than the limit of {} bytes",
+                _table, writer.record_size(), segment_id, max_record_size));
+    }
+    if (!_buffer.fits(writer)) {
+        seal_chunk();
+    }
+    _buffer.append(writer);
+}
+
+void record_stream_source::seal_chunk() {
     // The receiver does not read the segment sequence.
     const auto sealed = _buffer.seal(segment_sequence{0}, _table);
     _stats.records_sent += _buffer.record_count();
     // The receiver takes the size of a chunk from its header, so the chunk goes without the padding
     // after its records.
     const auto chunk = sealed.substr(0, _buffer.unpadded_size());
-    temporary_buffer<char> buf(reinterpret_cast<const char*>(chunk.data()), chunk.size());
+    _chunks.emplace_back(reinterpret_cast<const char*>(chunk.data()), chunk.size());
     _buffer.reset();
-    return buf;
 }
 
 void stream_chunk_assembler::push(temporary_buffer<char> buf) {

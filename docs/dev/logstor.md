@@ -210,8 +210,8 @@ about the live record bytes of the tablet whatever the dead records in its segme
 The node that sends the tablet flushes the separator, so that the segments of the compaction groups
 of the tablet hold every write that completed, and makes a record stream source for each group that
 has live records (`table::make_logstor_record_sources()`). A source reads the segments that its
-group had when the source was made, and sends, for each segment, a chunk of the records that the
-stream must carry.
+group had when the source was made, and sends the records that the stream must carry, packed into
+stream chunks.
 
 Compaction of the groups of the tablet is disabled only while the sources list their segments. A
 source owns a reference to each segment in its list until it has read the segment, so the segment is
@@ -242,7 +242,11 @@ sources list them, so each segment is in the list of one source.
 Each chunk of the stream is a chunk of a full segment, as in [Chunks](#chunks), sealed at
 `record_alignment` rather than `block_alignment`, so it has no padding to a block. The chunk header
 names the table and gives the size of the records and their CRC. The `segment_seq` of a chunk has no
-meaning on the wire. A chunk is at most 128 KiB, the largest segment size.
+meaning on the wire. A chunk is at most `max_stream_chunk_size` (128 KiB). This limit is part of the
+stream protocol and does not follow the segment size of the sender or of the receiver, so nodes with
+other segment sizes can stream to each other. The chunks do not follow the segments of the sender,
+so the live records of several segments can share a chunk, and the live records of a segment that is
+larger than a chunk fill more than one chunk. A record that does not fit a chunk fails the stream.
 
 The node that receives the tablet gives the bytes to a record stream sink on the shard of the tablet
 (`table::make_logstor_record_sink()`). The sink checks each chunk with its CRCs and packs the
