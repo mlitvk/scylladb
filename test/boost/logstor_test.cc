@@ -1006,6 +1006,48 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_failed_compaction_returns_its_buffer_to_th
     assert_that(*read_mutation(ls, schema, cg.logstor_index(), pk1_v0.decorated_key(), schema->full_slice()).get()).is_equal_to(pk1_v0);
 }
 
+// A reenabler can outlive its group, and a new group can then get the address of the removed
+// group. The release of the reenabler of the removed group does not enable compaction of the new
+// group while another holder keeps it disabled.
+SEASTAR_THREAD_TEST_CASE(test_logstor_reenabler_of_a_removed_group_keeps_compaction_of_a_new_group_disabled) {
+    auto schema = make_kv_schema();
+    tmpdir dir;
+
+    shared_logstor_cache cache;
+    logstor ls(make_test_logstor_config(dir.path()), cache.shared_tracker);
+    test_recovery_catalog no_tables;
+    ls.do_recovery(no_tables).get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+    auto& cm = ls.get_compaction_manager();
+
+    // The group is in a std::optional, so that a new group made in its place gets the address of
+    // the removed group.
+    std::optional<test_logstor_group> cg(std::in_place, schema, ls);
+    auto old_group_guard = std::make_optional(cm.disable_compaction(*cg).get());
+    cg.reset();
+    cg.emplace(schema, ls);
+
+    // The guard keeps compaction of the new group disabled until the test resets it. The second
+    // segment overwrites the record of the first segment, so compaction can free the first segment.
+    auto new_group_guard = std::make_optional(cm.disable_compaction(*cg).get());
+    write_and_flush_segment(ls, *cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
+    write_and_flush_segment(ls, *cg, make_kv_mutation(schema, "pk0", "v0-new", api::timestamp_type(2)));
+    write_and_flush_segment(ls, *cg, make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(3)));
+    BOOST_REQUIRE_EQUAL(cg->logstor_segments().segment_count(), 3u);
+
+    old_group_guard.reset();
+    cm.submit(*cg);
+    // Waits for a compaction that runs.
+    cm.disable_compaction(*cg).get();
+    BOOST_REQUIRE_EQUAL(cg->logstor_segments().segment_count(), 3u);
+
+    new_group_guard.reset();
+    cm.submit(*cg);
+    cm.disable_compaction(*cg).get();
+    BOOST_REQUIRE_LT(cg->logstor_segments().segment_count(), 3u);
+}
+
 // Checks that a compaction whose index updates fail returns its buffer to the pool. This failure
 // surfaces only after the output segment was written, so it lands after flush() handed the pending
 // updates to when_all_succeed() - which moves them out of the vector. That is the path where a
