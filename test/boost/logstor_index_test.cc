@@ -402,6 +402,32 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_find_guarded_holds_a_read_gu
     guards_released.get();
 }
 
+// insert() replaces an entry with the same timestamp, and insert_unless_tied() changes nothing and
+// reports the tie, because only the content of the two records shows which one to keep.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_insert_unless_tied_reports_an_equal_timestamp) {
+    auto schema = make_logstor_schema();
+    primary_index index(noop_space_accounting, nullptr, false);
+
+    const auto key = make_primary_index_key(*schema, "pk0");
+    const auto stored = make_index_entry(1, 0, 10, 1);
+    const auto tied = make_index_entry(2, 0, 12, 1);
+    const auto newer = make_index_entry(3, 0, 14, 2);
+
+    BOOST_REQUIRE(index.insert_unless_tied(key, stored).inserted());
+
+    const auto outcome = index.insert_unless_tied(key, tied);
+    BOOST_REQUIRE(outcome.result == primary_index::insert_result::tied);
+    BOOST_REQUIRE(outcome.previous_entry == stored);
+    BOOST_REQUIRE(index.find(key) == stored);
+
+    BOOST_REQUIRE(index.insert(key, tied).inserted());
+    BOOST_REQUIRE(index.find(key) == tied);
+
+    BOOST_REQUIRE(index.insert_unless_tied(key, newer).inserted());
+    BOOST_REQUIRE(index.insert_unless_tied(key, tied).result == primary_index::insert_result::superseded);
+    BOOST_REQUIRE(index.find(key) == newer);
+}
+
 // Checks that range erase and clear() account for freed log locations correctly.
 SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_range_erase_and_clear_space_accounting) {
     auto schema = make_logstor_schema();

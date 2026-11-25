@@ -296,6 +296,9 @@ public:
         inserted,
         // The index already holds a newer entry for this key; nothing changed.
         superseded,
+        // The index already holds an entry for this key with the same timestamp; nothing changed.
+        // Only insert_unless_tied() returns it.
+        tied,
     };
 
     struct insert_outcome {
@@ -329,42 +332,14 @@ public:
     // The caller must not hold the lock of the index, because the section needs the region unlocked.
     template <typename EntryCmp = default_entry_cmp>
     insert_outcome insert(const primary_index_key& key, index_entry new_entry, const EntryCmp& cmp = {}) {
-        assert_unlocked();
-        tree_type::bound_hint hint;
-        iterator i;
-        uint64_t reclaim_counter;
-        {
-            logalloc::reclaim_lock lock(_region);
-            i = _entries.lower_bound(key, primary_index_key_cmp{}, hint);
-            if (hint.match) {
-                // On equal timestamps the later write wins here, while recovery prefers the record in
-                // the higher-sequence segment; the two can disagree, see
-                // test_logstor_recovery_loses_an_equal_timestamp_overwrite.
-                if (cmp(i->_e, new_entry) > 0) {
-                    return {insert_result::superseded, std::make_optional(i->_e)};
-                }
-                // Overwriting with newer data: evict the stale cached partition.
-                evict_cached_partition(*i);
-                auto old_entry = std::exchange(i->_e, new_entry);
-                space_accounting_on_record_freed(old_entry.location);
-                space_accounting_on_record_added(new_entry.location);
-                return {insert_result::inserted, std::make_optional(old_entry)};
-            }
-            reclaim_counter = _region.reclaim_counter();
-        }
+        return do_insert(key, new_entry, cmp, tie_rule::replace);
+    }
 
-        // The key is new, so the tree gets a new entry.
-        _insert_section(_region, [&] {
-            with_allocator(_region.allocator(), [&] {
-                if (_region.reclaim_counter() != reclaim_counter) {
-                    i = _entries.lower_bound(key, primary_index_key_cmp{}, hint);
-                }
-                _entries.emplace_before(i, key.raw_token().value, hint, key, new_entry);
-            });
-        });
-        ++_key_count;
-        space_accounting_on_record_added(new_entry.location);
-        return {insert_result::inserted, std::nullopt};
+    // Inserts the entry of a key as insert() does, but changes nothing when the index holds an entry
+    // with the same timestamp for the key, and returns insert_result::tied. The timestamps alone do
+    // not show which of the two records to keep, so the caller compares the content of the records.
+    insert_outcome insert_unless_tied(const primary_index_key& key, index_entry new_entry) {
+        return do_insert(key, new_entry, default_entry_cmp{}, tie_rule::report);
     }
 
     // Replaces the index value of `key` with `new_entry` only if the index still holds `expected` for
@@ -738,6 +713,55 @@ public:
     }
 
 private:
+    enum class tie_rule {
+        // An entry that `cmp` orders as equal to the stored entry replaces it.
+        replace,
+        // An entry that `cmp` orders as equal to the stored entry changes nothing, and the result
+        // is insert_result::tied.
+        report,
+    };
+
+    template <typename EntryCmp>
+    insert_outcome do_insert(const primary_index_key& key, index_entry new_entry, const EntryCmp& cmp, tie_rule on_tie) {
+        assert_unlocked();
+        tree_type::bound_hint hint;
+        iterator i;
+        uint64_t reclaim_counter;
+        {
+            logalloc::reclaim_lock lock(_region);
+            i = _entries.lower_bound(key, primary_index_key_cmp{}, hint);
+            if (hint.match) {
+                const std::strong_ordering order = cmp(i->_e, new_entry);
+                if (order > 0) {
+                    return {insert_result::superseded, std::make_optional(i->_e)};
+                }
+                if (order == 0 && on_tie == tie_rule::report) {
+                    return {insert_result::tied, std::make_optional(i->_e)};
+                }
+                // Overwriting with newer data: evict the stale cached partition.
+                evict_cached_partition(*i);
+                auto old_entry = std::exchange(i->_e, new_entry);
+                space_accounting_on_record_freed(old_entry.location);
+                space_accounting_on_record_added(new_entry.location);
+                return {insert_result::inserted, std::make_optional(old_entry)};
+            }
+            reclaim_counter = _region.reclaim_counter();
+        }
+
+        // The key is new, so the tree gets a new entry.
+        _insert_section(_region, [&] {
+            with_allocator(_region.allocator(), [&] {
+                if (_region.reclaim_counter() != reclaim_counter) {
+                    i = _entries.lower_bound(key, primary_index_key_cmp{}, hint);
+                }
+                _entries.emplace_before(i, key.raw_token().value, hint, key, new_entry);
+            });
+        });
+        ++_key_count;
+        space_accounting_on_record_added(new_entry.location);
+        return {insert_result::inserted, std::nullopt};
+    }
+
     void evict_cached_partition(const primary_index_entry& e) noexcept {
         if (e._cached_entry) {
             _cache_tracker->evict(e);
