@@ -78,6 +78,10 @@ public:
 
     size_t get_memory_usage() const;
 
+    uint64_t write_failures() const noexcept {
+        return _stats.write_failures;
+    }
+
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;
 
@@ -95,6 +99,8 @@ public:
     // group.
     future<> flush_to_separator();
 
+    // Each overload takes what it needs of its arguments before it returns, so an argument may be a
+    // temporary of the calling expression.
     future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Writes a frozen mutation without unfreezing it. s must be the schema version that the
@@ -125,7 +131,7 @@ public:
     // Erases every record of `table` in `range` that is written before the call.
     // The erase finds the groups of the table in the range itself.
     // `stopped_group` is a stopped group of the range, which is no longer registered.
-    // The caller must allow no write to the range until the erase ends.
+    // Writes to the range wait until the erase ends, see segment_manager::erase().
     future<> erase(table_id table, primary_index& index, dht::token_range range, logstor_group* stopped_group = nullptr);
 
 private:

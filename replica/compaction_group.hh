@@ -359,6 +359,7 @@ public:
     }
 
     // Erases the logstor records of the group.
+    // Writes to the range of the group wait until the erase ends.
     future<> erase_logstor();
 
     // Flushes the separator buffers of the group. The table must use logstor.
