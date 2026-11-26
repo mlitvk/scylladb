@@ -180,6 +180,10 @@ public:
 
     size_t get_memory_usage() const;
 
+    uint64_t write_failures() const noexcept {
+        return _stats.write_failures;
+    }
+
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;
 
@@ -205,6 +209,8 @@ public:
     // the table are removed and no write, stream or read of the table is left.
     void drop_table_state(table_id table) noexcept;
 
+    // Each overload takes what it needs of its arguments before it returns, so an argument may be a
+    // temporary of the calling expression.
     future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Writes a frozen mutation without unfreezing it. s must be the schema version that the
@@ -235,7 +241,7 @@ public:
     // Erases every record of `table` in `range` that is written before the call.
     // The erase finds the groups of the table in the range itself.
     // `stopped_group` is a stopped group of the range, which is no longer registered.
-    // The caller must allow no write to the range until the erase ends.
+    // Writes to the range wait until the erase ends, see segment_manager::erase().
     // The caller must empty the separator buffers of each group that the range covers only in
     // part, and must allow no write to such a group until the erase ends.
     future<> erase(table_id table, primary_index& index, dht::token_range range, logstor_group* stopped_group = nullptr);
@@ -254,8 +260,8 @@ private:
     // So the value of a key does not depend on the order in which records with one timestamp
     // arrive.
     // Returns true when the index holds the content of `incoming`. Returns false when the index
-    // stopped holding `stored` during the read or the append, and then the caller must look the key
-    // up again.
+    // stopped holding `stored` during the read or the append, or when an erase fenced the writes of
+    // the key during the read. The caller must then wait for the fence and look the key up again.
     // Returns the critical_disk_utilization_exception of the space check as an error, not as a
     // failed future, because write_failures does not count the writes that the space level rejects.
     // Fails when the merge is larger than the maximum record size.
