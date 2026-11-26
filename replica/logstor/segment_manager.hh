@@ -229,8 +229,7 @@ public:
     // `stopped_group` is a stopped group of the range, which is no longer registered, so the erase
     // cannot find it.
     // The caller must pass a range that holds a token.
-    // The caller must allow no write to the range until the erase ends, and must drain the write
-    // path first.
+    // The caller must hold a write fence over `range` and must drain the write path first.
     // The range must cover in full each group that has records in its separator buffers.
     future<> erase(table_id, primary_index&, dht::token_range, logstor_group* stopped_group = nullptr);
 
