@@ -30,6 +30,8 @@
 #include <seastar/core/seastar.hh>
 #include <seastar/util/closeable.hh>
 #include <seastar/core/semaphore.hh>
+#include <seastar/core/sleep.hh>
+#include <seastar/core/timed_out_error.hh>
 #include <seastar/core/format.hh>
 #include <seastar/core/temporary_buffer.hh>
 #include <seastar/core/shard_id.hh>
@@ -7187,11 +7189,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_after_an_erase_skips_a_running_switc
         }
     }
 
-    // The test calls segment_manager::erase() directly, because logstor::erase() drains the write
-    // path, and the drain waits for the held write.
+    // The test calls segment_manager::erase() directly with its own fence, because logstor::erase()
+    // drains the write path, and the drain waits for the held write.
     // The sequence of the erase is above the sequence of the held switch, and the erase ends while
     // the switch is still held.
+    std::optional<primary_index::write_fence> fence = cg.logstor_index().fence_writes(dht::token_range());
     ls.get_segment_manager().erase(cg.logstor_index(), dht::token_range(), list_of({&cg})).get();
+    fence.reset();
     BOOST_REQUIRE_EQUAL(injector.waiters(hold_switch), 1u);
 
     injector.receive_message(hold_switch);
@@ -7204,8 +7208,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_after_an_erase_skips_a_running_switc
 }
 
 // An erase that fails after its erased range is durable still raises the floor of the active
-// segment before it returns. Otherwise the next write lands in the active segment, at or below the
-// sequence of the erase, and the next recovery drops it.
+// segment before the caller releases the fence. Otherwise the next write lands in the active
+// segment, at or below the sequence of the erase, and the next recovery drops it.
 SEASTAR_THREAD_TEST_CASE(test_logstor_write_after_a_failed_erase_lands_above_its_sequence) {
     auto schema = make_kv_schema();
     auto other_schema = make_kv_schema();
@@ -7732,6 +7736,301 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_erase_takes_no_step_for_a_group_that_joins
     write_and_flush_segment(ls, joined, make_kv_mutation(schema, "pk1", "v1"));
     BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, 1u);
     require_recovery_matches(ls, schema, cg.logstor_index());
+}
+#endif
+
+#ifdef SCYLLA_ENABLE_ERROR_INJECTION
+// A write to the range of a running erase waits for the erase. An injection holds the erase after
+// the save, and the write must wait, then land in a segment above the sequence of the erase, which
+// the recovery check confirms.
+SEASTAR_THREAD_TEST_CASE(test_logstor_erase_fences_writes_to_the_range) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)));
+    write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk1", "v0", api::timestamp_type(2)));
+
+    auto& injector = utils::get_local_injector();
+    const auto hold = "logstor_erase_after_save";
+    injector.enable(hold, true);
+    auto erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    wait_for_waiter(hold);
+    BOOST_REQUIRE(cg.logstor_index().writes_fenced(dht::token_range()));
+
+    // The write is older than the erased version of the key, so it stays only if the erased version
+    // is dead.
+    auto during = make_kv_mutation(schema, "pk0", "v1", api::timestamp_type(1));
+    auto write = ls.write(during, cg.target(), db::no_timeout);
+    seastar::sleep(std::chrono::milliseconds(100)).get();
+    BOOST_REQUIRE(!write.available());
+
+    injector.receive_message(hold);
+    erase.get();
+    BOOST_REQUIRE(!cg.logstor_index().writes_fenced(dht::token_range()));
+    write.get();
+    ls.flush_to_separator().get();
+
+    BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, 1u);
+    require_stored(ls, cg, during);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+// A write that waits on the fence fails with timed_out_error at its own timeout, and the erase is
+// not affected.
+SEASTAR_THREAD_TEST_CASE(test_logstor_fenced_write_times_out) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
+
+    auto& injector = utils::get_local_injector();
+    const auto hold = "logstor_erase_after_save";
+    injector.enable(hold, true);
+    auto erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    wait_for_waiter(hold);
+
+    const auto failures_before = ls.write_failures();
+    auto during = make_kv_mutation(schema, "pk0", "v1", api::timestamp_type(2));
+    auto write = ls.write(during, cg.target(), db::timeout_clock::now() + std::chrono::milliseconds(100));
+    BOOST_REQUIRE_THROW(write.get(), seastar::timed_out_error);
+    BOOST_REQUIRE_EQUAL(ls.write_failures(), failures_before + 1);
+    BOOST_REQUIRE(cg.logstor_index().writes_fenced(dht::token_range()));
+
+    injector.receive_message(hold);
+    erase.get();
+    BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, 0u);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+// A write that waited for one erase checks the fence again before it continues, because a second
+// erase can take its fence while the write wakes. Without the second check the write lands in the active
+// segment at or below the sequence of the second erase, and the next recovery drops it.
+SEASTAR_THREAD_TEST_CASE(test_logstor_woken_write_checks_the_fence_again) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    auto& injector = utils::get_local_injector();
+    const auto hold_erase = "logstor_erase_after_save";
+    const auto hold_woken_write = "logstor_write_wait_after_unfenced";
+
+    // The write waits for the first erase, and is held when it wakes.
+    injector.enable(hold_erase, true);
+    auto first_erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    wait_for_waiter(hold_erase);
+    injector.enable(hold_woken_write, true);
+    auto during = make_kv_mutation(schema, "pk0", "v0");
+    auto write = ls.write(during, cg.target(), db::no_timeout);
+    injector.receive_message(hold_erase);
+    first_erase.get();
+    wait_for_waiter(hold_woken_write);
+
+    // The second erase takes its fence, and an injection holds the second erase after its save.
+    injector.enable(hold_erase, true);
+    auto second_erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    wait_for_waiter(hold_erase);
+
+    injector.receive_message(hold_woken_write);
+    seastar::sleep(std::chrono::milliseconds(100)).get();
+    BOOST_REQUIRE(!write.available());
+
+    injector.receive_message(hold_erase);
+    second_erase.get();
+    write.get();
+    ls.flush_to_separator().get();
+
+    require_stored(ls, cg, during);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+// An erase can take its fence while a write reads the stored record of its timestamp. The write
+// checks the fence again before it appends its record, waits for the erase, and then lands as a new
+// write above the sequence of the erase. Without the check, the record lands in the active segment
+// at or below this sequence, and the erase removes it although the write succeeds.
+// The stored record is erased, so the write leaves only its own content and not a merge.
+SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_waits_for_an_erase_that_starts_during_its_read) {
+    auto schema = make_two_column_schema();
+    const auto ts = api::timestamp_type(1);
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    const auto only_v = make_row_mutation(schema, ts, {{"v", "a"}});
+    const auto only_w = make_row_mutation(schema, ts, {{"w", "b"}});
+    write_and_flush_segment(ls, cg, only_v);
+
+    auto& injector = utils::get_local_injector();
+    const auto hold_read = "logstor_write_wait_in_tie_read";
+    injector.enable(hold_read, true);
+    auto write = ls.write(only_w, cg.target(), db::no_timeout);
+    wait_for_waiter(hold_read);
+
+    // The erase is held before it erases the index, so the write still finds the stored record in
+    // the index after its read.
+    const auto hold_erase = "logstor_erase_after_save";
+    injector.enable(hold_erase, true);
+    auto erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    wait_for_waiter(hold_erase);
+
+    injector.receive_message(hold_read);
+    seastar::sleep(std::chrono::milliseconds(100)).get();
+    BOOST_REQUIRE(!write.available());
+
+    injector.receive_message(hold_erase);
+    erase.get();
+    write.get();
+    ls.flush_to_separator().get();
+
+    BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, 1u);
+    require_stored(ls, cg, only_w);
+    require_tied_writes(1, 0, 0);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+// The fence covers the range of the erase and nothing else. While the erase is held, a write
+// outside the range continues, and a write inside the range waits.
+SEASTAR_THREAD_TEST_CASE(test_logstor_erase_fences_only_its_range) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    const auto range = dht::token_range::make_ending_with({dht::token::from_int64(0), true});
+    auto mutation_where = [&] (bool in_range) {
+        for (int i = 0;; ++i) {
+            auto m = make_kv_mutation(schema, fmt::format("pk{}", i), "v0");
+            if (range.contains(m.decorated_key().token(), dht::token_comparator()) == in_range) {
+                return m;
+            }
+        }
+    };
+    const auto inside = mutation_where(true);
+    const auto outside = mutation_where(false);
+
+    auto& injector = utils::get_local_injector();
+    const auto hold = "logstor_erase_after_save";
+    injector.enable(hold, true);
+    auto erase = ls.erase(cg.logstor_index(), range, list_of({&cg}));
+    wait_for_waiter(hold);
+
+    ls.write(outside, cg.target(), db::no_timeout).get();
+    auto inside_write = ls.write(inside, cg.target(), db::no_timeout);
+    seastar::sleep(std::chrono::milliseconds(100)).get();
+    BOOST_REQUIRE(!inside_write.available());
+
+    injector.receive_message(hold);
+    erase.get();
+    inside_write.get();
+    ls.flush_to_separator().get();
+
+    BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, 2u);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+enum class erase_result {
+    success,
+    failed_save,
+    failure_after_the_save,
+};
+
+// Checks a write that waits for the fence of an erase, while the separator buffers of the group hold
+// records of the range: one in the buffer of a flush that keeps failing, and one in the active buffer.
+// The write must land above the sequence of the erase for each result of the erase. When the erase
+// fails, the group must also flush the records in its buffers, and recovery must then find them.
+void check_fenced_write_with_records_in_the_separator_buffers(erase_result result) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+
+    test_logstor_group cg(schema, ls);
+
+    auto& injector = utils::get_local_injector();
+    constexpr std::string_view flush_failure = "fail_flush_separator_buffer";
+    injector.enable(flush_failure);
+    auto disable = seastar::defer([&injector, flush_failure] noexcept { injector.disable(flush_failure); });
+
+    auto write_to_separator_buffer = [&] (const mutation& m) {
+        ls.write(m, cg.target(), db::no_timeout).get();
+        ls.flush_to_separator().get();
+    };
+    write_to_separator_buffer(make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)));
+    auto flush = cg.flush_separator();
+    BOOST_REQUIRE(eventually_true([&] { return injector.enter_count(flush_failure) > 0; }));
+    write_to_separator_buffer(make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(2)));
+
+    constexpr std::string_view after_save = "logstor_erase_after_save";
+    switch (result) {
+    case erase_result::success:
+        injector.enable(after_save, true);
+        break;
+    case erase_result::failed_save:
+        injector.enable("logstor_erased_ranges_save_fail", true);
+        break;
+    case erase_result::failure_after_the_save:
+        injector.enable(after_save, true, {{"action", "fail"}});
+        break;
+    }
+
+    auto erase = ls.erase(cg.logstor_index(), dht::token_range(), list_of({&cg}));
+    const auto during = make_kv_mutation(schema, "pk2", "during", api::timestamp_type(1));
+    auto write = ls.write(during, cg.target(), db::no_timeout);
+    if (result == erase_result::success) {
+        wait_for_waiter(after_save);
+        // A failed check does not stop the test, because the erase and the write use the group.
+        BOOST_CHECK(!write.available());
+        BOOST_CHECK(cg.separator_has_data());
+        injector.receive_message(after_save);
+        erase.get();
+    } else {
+        BOOST_CHECK_THROW(erase.get(), std::runtime_error);
+        BOOST_CHECK(cg.separator_has_data());
+    }
+    write.get();
+    ls.flush_to_separator().get();
+    // The check comes before the flush of the separator buffers, because the flush copies the record of
+    // the write above the sequence of the erase also when the write landed below it.
+    // It looks only for the record of the write, because recovery drops the other records after a
+    // failure that follows the save.
+    {
+        null_space_accounting accounting;
+        auto recovered = rebuild_index_from_disk(ls, schema, accounting);
+        BOOST_REQUIRE(recovered->find(make_index_key(*schema, during.decorated_key())));
+    }
+
+    injector.disable(flush_failure);
+    flush.get();
+    cg.flush_separator().get();
+    BOOST_REQUIRE_EQUAL(cg.logstor_index().get_usage().key_count, result == erase_result::success ? 1u : 3u);
+    require_stored(ls, cg, during);
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("kept_segments"), 0);
+    require_recovery_matches(ls, schema, cg.logstor_index());
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_fenced_write_with_records_in_the_separator_buffers) {
+    check_fenced_write_with_records_in_the_separator_buffers(erase_result::success);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_fenced_write_with_records_in_the_separator_buffers_after_a_failed_save) {
+    check_fenced_write_with_records_in_the_separator_buffers(erase_result::failed_save);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_fenced_write_with_records_in_the_separator_buffers_after_a_failure_that_follows_the_save) {
+    check_fenced_write_with_records_in_the_separator_buffers(erase_result::failure_after_the_save);
 }
 #endif
 

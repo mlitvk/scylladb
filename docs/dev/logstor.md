@@ -117,6 +117,9 @@ table, the token range of the erase and `S`, the last segment sequence that the 
 
 The table gives the groups that hold a record of the range: the registered groups that overlap the
 range, and the stopped groups that still hold segments. The erase does this work:
+- It fences the writes to the range on the index of the table (`primary_index::fence_writes()`), so
+  the writes wait during the erase. The fence is on the index, so it holds the writes to every
+  group of the table in the range.
 - It drains the write path into the separator buffers. Then it takes the erase semaphore of the
   index, takes the list of the groups and reads which of them are registered. The removal of a
   group from the compaction manager holds the semaphore until the separator of the group is closed
@@ -150,26 +153,14 @@ range, and the stopped groups that still hold segments. The erase does this work
   sequence above `S`. The erase does not stop the active segment and does not wait for a new one.
   The next write switches from an active segment at or below the floor.
 
-The erase does not hold the writes to the range, so its caller must allow no write to the range
-until the erase ends. The callers are in these cases:
-- A tablet cleanup stops the groups first, so no write reaches the range.
-- A drop removes the table and waits for its writes before the erase.
-- A truncate does not stop the writes to the table, which is a known limit (SCYLLADB-5484). A
-  write that runs during the truncate can get a wrong result at the next restart:
-  - When the truncate kept the write, reads return it until the restart, and the restart loses it,
-    because the write is in the active segment at a sequence of at most `S`.
-  - When the truncate erased the write, the restart brings it back when the copy of the write
-    reached its separator buffer after the erase discarded the buffers, because the separator
-    writes the copy to a segment above `S`.
-
-The table must also keep each group of the erase alive, and must merge none of them into another
+The table must keep each group of the erase alive, and must merge none of them into another
 group, until the erase ends. The table holds its sstable list permit during the erase, and a tablet
 merge moves the segments of a group under the same permit.
 
 A group of the table that is not in the last list needs no step of the erase, for example a child
 of a tablet split that starts after the last list. Such a group holds no record of the range that is
 older than the erase, because a group gets a record only in these ways:
-- From a write to the group or from a stream into the group. The caller allows no write to the
+- From a write to the group or from a stream into the group. The fence holds the writes to the
   range, and no tablet migrates into the range during the erase: the topology coordinator runs a
   truncate only when no tablet transition runs, and a cleanup is a stage of the transition of its
   tablet.

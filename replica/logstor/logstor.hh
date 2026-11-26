@@ -109,6 +109,10 @@ public:
     // index, so the database computes the total over its tables and updates it here.
     void update_total_memory_usage(size_t total) noexcept;
 
+    uint64_t write_failures() const noexcept {
+        return _stats.write_failures;
+    }
+
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;
 
@@ -142,6 +146,8 @@ public:
     // not start, so the call fails only when the table of the group stopped or logstor stops.
     future<> flush_group(logstor_group& group) noexcept;
 
+    // Each overload takes what it needs of its arguments before it returns, so an argument may be a
+    // temporary of the calling expression.
     future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Writes a frozen mutation without unfreezing it. s must be the schema version that the
@@ -175,7 +181,7 @@ public:
     // hold segments. The erase can call it more than one time.
     // The caller must keep each group that `list_groups` returned alive, and must merge no group of
     // the table, until the erase ends.
-    // The caller must allow no write to the range until the erase ends.
+    // Writes to the range wait until the erase ends, see segment_manager::erase().
     // The caller must empty the separator buffers of each group that the range covers only in
     // part, and must allow no write to such a group until the erase ends.
     // Erases nothing when the wait for the writes in flight fails.
@@ -195,8 +201,8 @@ private:
     // So the value of a key does not depend on the order in which records with one timestamp
     // arrive.
     // Returns true when the index holds the content of `incoming`. Returns false when the index
-    // stopped holding `stored` during the read or the append, and then the caller must look the key
-    // up again.
+    // stopped holding `stored` during the read or the append, or when an erase fenced the writes of
+    // the key during the read. The caller must then wait for the fence and look the key up again.
     // Returns the critical_disk_utilization_exception of the write admission as an error, not as a
     // failed future, because write_failures does not count the writes that a critical level rejects.
     // Fails when the merge is larger than the maximum record size.

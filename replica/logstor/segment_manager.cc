@@ -1644,9 +1644,14 @@ static bool covers(const dht::token_range& range, const logstor_group& group) {
 //
 // The erased range is exact when no copy of a record of the range is above S, and no write that
 // follows the erase is at or below S.
-// The caller must allow no write to the range from before the call until the erase returns. A
-// write that lands before the index erase is erased with the rest, and a write that lands in the
-// active segment after the index erase is at or below S, so the next restart loses it.
+// The caller must fence the writes to the range with primary_index::fence_writes() from before the
+// call until the erase returns. Without the fence, a write during the erase could get a wrong
+// result in these cases:
+// - A write that lands in the active segment after the index erase is at or below S, so the next
+//   restart would lose it.
+// - A write that the index erase removes can have a copy that reached a separator buffer after step
+//   4 discarded the buffers. The separator writes that copy above S, so the next restart would bring
+//   the write back.
 // The caller must also drain the write path into the separator first. The append of a
 // drained write has updated the index too, because a write holds the gate of its write buffer until
 // it updates the index, and the flush of the buffer closes the gate.
@@ -1671,8 +1676,8 @@ static bool covers(const dht::token_range& range, const logstor_group& group) {
 //    free the segments of the groups that have no live record.
 // 6. Raise the floor of the active segment to S, so that the next write to the range lands above
 //    S. The erase does not wait for a new active segment, and the next write takes it. This step
-//    runs also when a step after step 2 fails, because writes to the range can start again when
-//    the erase returns.
+//    runs also when a step after step 2 fails, because the caller releases the fence when the
+//    erase returns.
 //
 // `range` must cover in full each registered group that has records in its separator buffers,
 // because the discard drops a whole buffer.
@@ -1682,7 +1687,7 @@ static bool covers(const dht::token_range& range, const logstor_group& group) {
 // a tablet split that joins the registry after that list. Such a group holds no record of the range
 // that is older than the erase, so its separator and its compaction copy no such record above S.
 // A group gets a record in one of these ways:
-// - From a write to the group or from a stream into the group. The caller allows no write to the
+// - From a write to the group or from a stream into the group. The fence holds the writes to the
 //   range, and no tablet migrates into the range during its erase (docs/dev/logstor.md), so the
 //   group gets no record of the range in this way.
 // - From its own compaction, which copies only the records that the group holds.
@@ -1693,6 +1698,9 @@ static bool covers(const dht::token_range& range, const logstor_group& group) {
 future<> segment_manager_impl::erase(primary_index& index, dht::token_range range, erase_group_lister list_groups) {
     auto holder = _async_gate.hold();
     const auto table = index.table_schema()->id();
+    if (!index.writes_fenced(range)) {
+        on_internal_error(logstor_logger, fmt::format("Erasing table {} range {} with writes to the range not fenced", table, range));
+    }
 
     auto units = co_await get_units(index.erase_semaphore(), 1);
 
@@ -1752,8 +1760,8 @@ future<> segment_manager_impl::erase(primary_index& index, dht::token_range rang
     auto separator_holds = co_await hold_separators(range, registered_groups);
 
     // Step 3. Every sequence issued so far is below _next_segment_seq, and from here on nothing
-    // issues a sequence for a copy of a record of the range, because the caller allows no write to
-    // the range, the separator flushes of the groups are held, and compaction does not run.
+    // issues a sequence for a copy of a record of the range, because the writes are fenced, the
+    // separator flushes of the groups are held, and compaction does not run.
     //
     // An erased range that is not durable does not erase anything, so the erase fails.
     // When only the sync of the directory failed, the file can still hold the erased range until
@@ -1843,11 +1851,12 @@ future<> segment_manager_impl::erase_index_and_segments(table_id table, primary_
 
     co_await index.erase(range);
     if (index.has_keys_in(range)) {
-        // A write that lands in the range during the erase leaves a key in the range, so this is a
-        // warning and not an error. Such a write can be at or below S, where the erased range covers
-        // it (SCYLLADB-5484).
-        logstor_logger.warn("Erase of table {} range {} left keys that writes added during the erase, and the next restart can lose them",
-                table, range);
+        // Nothing adds a key to the range during the erase:
+        // - The fence holds the writes.
+        // - The topology coordinator drains the tablet streams before a truncate and before the
+        //   cleanup of a pending replica, and a leaving replica receives no stream of its tablet.
+        // - A drop waits for the record stream sinks of the table before its erase.
+        on_internal_error(logstor_logger, fmt::format("Erase of table {} range {} left keys in the range", table, range));
     }
     // A reader that took a location of the range before the index erase can still read it, so the
     // readers must finish before the segments are freed.

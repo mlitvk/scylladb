@@ -7,6 +7,8 @@
  */
 #include "replica/logstor/logstor.hh"
 #include <seastar/core/coroutine.hh>
+#include <seastar/coroutine/as_future.hh>
+#include <seastar/coroutine/exception.hh>
 #include <seastar/coroutine/try_future.hh>
 #include <seastar/util/defer.hh>
 #include <seastar/util/log.hh>
@@ -22,6 +24,7 @@
 #include "replica/logstor/types.hh"
 #include "replica/exceptions.hh"
 #include "utils/error_injection.hh"
+#include "utils/exceptions.hh"
 #include "utils/managed_bytes.hh"
 #include <random>
 
@@ -182,12 +185,15 @@ future<> logstor::do_flush_to_separator() {
 
 future<> logstor::erase(primary_index& index, dht::token_range range, erase_group_lister list_groups) {
     auto gate_holder = _async_gate.hold();
+    // The fence stays until the erase returns, which is after the floor of the active segment rose,
+    // so a write that waited lands above the sequence of the erase.
+    auto fence = index.fence_writes(range);
     if (!raw_token_bounds::of(range)) {
         // The range holds no token, so the erase has nothing to do. The early return also skips the
         // flush below, which seals the mixed buffer of the shard.
         co_return;
     }
-    // The flush puts every write that entered the write buffer before the erase into a separator
+    // The flush puts every write that entered the write buffer before the fence into a separator
     // buffer.
     // The flush seals the mixed buffer of the whole shard, so the erase skips it when no group is
     // registered. The stop of a group removes the group only after its gate closed, and the gate
@@ -220,17 +226,35 @@ future<> logstor::write(const frozen_mutation& m, const schema& s, write_target 
     }
 }
 
+future<> primary_index::wait_for_writes_unfenced(dht::token token, db::timeout_clock::time_point timeout) {
+    auto waited = co_await coroutine::as_future(_writes_unfenced.wait(timeout, [this, token] { return !writes_fenced(token); }));
+    if (waited.failed()) {
+        auto ep = waited.get_exception();
+        if (try_catch<seastar::condition_variable_timed_out>(ep)) {
+            co_await coroutine::return_exception(seastar::timed_out_error());
+        }
+        co_await coroutine::return_exception_ptr(std::move(ep));
+    }
+    // Holds a write that found no fence, before it goes on, so that a test can take a fence again.
+    co_await utils::get_local_injector().inject("logstor_write_wait_after_unfenced", utils::wait_for_message(std::chrono::seconds{60}));
+}
+
 future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
         write_target target, db::timeout_clock::time_point timeout) {
-    // Every exit before the index insert is a failed write: a closed gate, a failure to buffer or
-    // persist the record, an allocation failure. A rejection by the space level or the memory level
-    // is not a failed write, because writes_rejected_space or writes_rejected_memory counts it.
+    // Every exit before the index insert is a failed write: a closed gate, a fence timeout, a
+    // failure to buffer or persist the record, an allocation failure. A rejection by the space
+    // level or the memory level is not a failed write, because writes_rejected_space or
+    // writes_rejected_memory counts it.
     // The write() overloads count a failure that happens before this coroutine starts.
     auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
     auto gate_holder = _async_gate.hold();
 
     auto& index = target.cg->logstor_index();
     const primary_index_key key(dk);
+    const auto token = dk.token();
+
+    // The code uses `s` only before the first suspension, because the caller can pass a temporary
+    // to write().
     const auto& mapping = _segment_manager.column_mappings().add(s);
     log_record record{
         .header = {
@@ -242,15 +266,34 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         .value = std::move(value),
     };
 
-    auto admitted = _admission.admit(index, key, ts, ondisk::padded_frame_size(ondisk::record_frame_size(record)));
-    if (!admitted) [[unlikely]] {
-        count_failure.cancel();
-        co_await coroutine::return_exception_ptr(std::move(admitted.error()));
-    }
-    std::optional<write_admission::pending_frame> pending(std::move(*admitted));
-
+    std::optional<write_admission::pending_frame> pending;
     bool tie_counted = false;
     while (true) {
+        // This loop waits for the write fence of an erase, see logstor::erase(). Nothing between the
+        // last check and the write buffer yields, so a write that passed the check before the fence
+        // was taken is in the write buffer when the erase drains it.
+        // Each round of the write checks the fence, because an erase can take its fence while the
+        // write reads a record. The check runs again after each wait, because another erase can take
+        // its fence while the write wakes.
+        // The waiting write holds the gate of logstor, so a stop() during a long erase also waits for
+        // the erase.
+        while (index.writes_fenced(token)) [[unlikely]] {
+            // The erase can remove the record of the key that the admission found, so the admission
+            // runs again after the wait.
+            pending.reset();
+            co_await coroutine::try_future(index.wait_for_writes_unfenced(token, timeout));
+        }
+
+        // The admission runs after the last fence check, and it does not yield.
+        if (!pending) {
+            auto admitted = _admission.admit(index, key, ts, ondisk::padded_frame_size(ondisk::record_frame_size(record)));
+            if (!admitted) [[unlikely]] {
+                count_failure.cancel();
+                co_await coroutine::return_exception_ptr(std::move(admitted.error()));
+            }
+            pending.emplace(std::move(*admitted));
+        }
+
         const auto stored = index.find(key);
         if (stored && stored->timestamp > ts) {
             // The stored record is on disk, and both the index and recovery keep it, because its
@@ -361,6 +404,13 @@ future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const lo
     }
 
     co_await utils::get_local_injector().inject("logstor_write_wait_before_append", utils::wait_for_message(std::chrono::seconds(60)));
+
+    // An erase can take its fence during the read of the stored record, and its drain does not wait
+    // for this write, because the write is not in the write buffer. So the write waits for the erase
+    // and decides again. Nothing between this check and the write buffer yields.
+    if (index.writes_fenced(incoming.header.key.token())) [[unlikely]] {
+        co_return false;
+    }
 
     // The write installs its record only in the continuation that gets its location, with `op`
     // held. When the install fails, the record stays on disk with no index entry, as the record of

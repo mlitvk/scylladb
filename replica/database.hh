@@ -1265,6 +1265,7 @@ public:
     future<> clear(); // discards memtable(s) without flushing them to disk.
     future<db::replay_position> discard_sstables(db_clock::time_point);
     // Erases all logstor records of the table on this shard.
+    // Writes to the table wait until the erase ends.
     // The caller must check that the table uses logstor.
     future<> truncate_logstor();
 
