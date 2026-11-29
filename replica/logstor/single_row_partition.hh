@@ -55,6 +55,10 @@ void check_partition_shape(const mutation_partition&, const schema&, const parti
 // moved out of it, no cell is copied.
 single_row_partition to_single_row_partition(mutation_partition&&, const schema& s, const partition_key& key);
 
+// The partition of a mutation_partition of the schema `s`, whose key is `key`, as a copy in the
+// current allocator.
+single_row_partition to_single_row_partition(const mutation_partition&, const schema& s, const partition_key& key);
+
 // The mutation that a single_row_partition describes.
 mutation to_mutation(schema_ptr, dht::decorated_key, single_row_partition&&);
 

@@ -3555,6 +3555,33 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_serves_a_hit_from_the_ca
     }
 }
 
+// A write of a key that the cache holds replaces the cached partition, so that the next read is a
+// hit with the written value. A write of a key that the cache does not hold does not admit the key.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_replaces_a_cached_partition) {
+    reader_test_env env(true);
+    auto keys = make_token_ordered_keys(env.schema, 2);
+    auto cached = make_kv_mutation(env.schema, keys[0], "v0", 1);
+    auto not_cached = make_kv_mutation(env.schema, keys[1], "v1", 1);
+    env.populate(std::vector{cached, not_cached});
+    assert_that(env.make_reader(singular_range(cached))).produces(cached).produces_end_of_stream();
+
+    const auto& stats = env.cache_stats();
+    const auto merges = stats.partition_merges;
+    const auto insertions = stats.partition_insertions;
+    auto overwrite = make_kv_mutation(env.schema, keys[0], "v0-new", 2);
+    auto overwrite_not_cached = make_kv_mutation(env.schema, keys[1], "v1-new", 2);
+    env.populate(std::vector{overwrite, overwrite_not_cached});
+    BOOST_REQUIRE_EQUAL(stats.partition_merges, merges + 1);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, insertions);
+
+    const auto hits = stats.partition_hits;
+    const auto misses = stats.partition_misses;
+    assert_that(env.make_reader(singular_range(overwrite))).produces(overwrite).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, hits + 1);
+    assert_that(env.make_reader(singular_range(overwrite_not_cached))).produces(overwrite_not_cached).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_misses, misses + 1);
+}
+
 // A hit honors the buffer bound like any other read: with the smallest bound each fill_buffer()
 // delivers one fragment, and the fragments not delivered yet wait for the next call. The row is
 // charged to the permit while it waits, and the charge is released when the row is pushed.

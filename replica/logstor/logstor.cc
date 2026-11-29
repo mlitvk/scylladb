@@ -140,10 +140,43 @@ future<> logstor::do_flush_to_separator() {
     co_await _segment_manager.await_pending_writes();
 }
 
+namespace {
+
+// Returns the partition of a write, which `make_partition` makes, only if the cache holds the key of
+// the write, so that the index can replace the cached partition when it inserts the record.
+// If the cache admits the key during the write, the index evicts the partition at the insert, and if
+// the cache evicts the key, the partition is not used.
+// Returns no partition when `make_partition` fails to allocate, so that the failure of the copy for
+// the cache does not fail the write, and the insert evicts the cached partition.
+template <std::invocable MakePartition>
+std::optional<written_partition> partition_for_cache(const write_target& target, const primary_index_key& key,
+        MakePartition&& make_partition) {
+    if (!target.cg->logstor_index().has_cached_partition(key)) {
+        return std::nullopt;
+    }
+    try {
+        return make_partition();
+    } catch (const std::bad_alloc&) {
+        logstor_logger.debug("Cannot copy the partition of a write for the cache, the write evicts it: {}",
+                std::current_exception());
+        return std::nullopt;
+    }
+}
+
+}
+
 future<> logstor::write(const mutation& m, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
-        return do_write(*m.schema(), m.decorated_key(), record_timestamp(m), encode_record_value(m),
-                std::move(target), timeout);
+        primary_index_key key(m.decorated_key());
+        auto written = partition_for_cache(target, key, [&] {
+            return written_partition{
+                .schema = m.schema(),
+                .key = m.key(),
+                .partition = to_single_row_partition(m.partition(), *m.schema(), m.key()),
+            };
+        });
+        return do_write(*m.schema(), m.decorated_key(), key, record_timestamp(m), encode_record_value(m),
+                std::move(written), std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
@@ -152,20 +185,30 @@ future<> logstor::write(const mutation& m, write_target target, db::timeout_cloc
 future<> logstor::write(const frozen_mutation& m, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
         check_schema_version(m.schema_version(), s);
-        return do_write(s, m.decorated_key(s), record_timestamp(m), encode_record_value(m),
-                std::move(target), timeout);
+        auto dk = m.decorated_key(s);
+        primary_index_key key(dk);
+        auto written = partition_for_cache(target, key, [&] {
+            auto unfrozen = m.unfreeze(s.shared_from_this());
+            auto partition = to_single_row_partition(std::move(unfrozen.partition()), s, unfrozen.key());
+            return written_partition{
+                .schema = unfrozen.schema(),
+                .key = unfrozen.key(),
+                .partition = std::move(partition),
+            };
+        });
+        return do_write(s, std::move(dk), key, record_timestamp(m), encode_record_value(m),
+                std::move(written), std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
 }
 
-future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
-        write_target target, db::timeout_clock::time_point timeout) {
+future<> logstor::do_write(const schema& s, dht::decorated_key dk, primary_index_key key, api::timestamp_type ts,
+        record_value value, std::optional<written_partition> written, write_target target, db::timeout_clock::time_point timeout) {
     auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
     auto gate_holder = _async_gate.hold();
 
     auto& cg = *target.cg;
-    primary_index_key key(dk);
     auto writer = log_record_writer(log_record{
         .header = {
             .key = std::move(dk),
@@ -182,7 +225,7 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
     cg.logstor_index().insert(key, index_entry{
         .location = location,
         .timestamp = ts,
-    });
+    }, written ? &*written : nullptr);
     count_failure.cancel();
 }
 
