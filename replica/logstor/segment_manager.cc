@@ -2414,7 +2414,7 @@ future<> segment_manager_impl::index_segment_records(log_segment_id segment_id, 
         const auto& header = record.header;
         logstor_logger.trace("Recovery: read record at {} key {} ts {}", record.location, header.key, header.timestamp);
         if (auto* index = resolve(header)) {
-            index->insert(header.index_key(), index_entry{.location = record.location, .timestamp = header.timestamp}, cmp);
+            index->insert(header.index_key(), index_entry{.location = record.location, .timestamp = header.timestamp}, nullptr, cmp);
         }
         return make_ready_future<>();
     });

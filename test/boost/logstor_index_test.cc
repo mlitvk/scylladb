@@ -106,6 +106,14 @@ bool lookup_exists(primary_index& index, const primary_index_key& key, schema_pt
     return std::holds_alternative<keyed_single_row_partition>(*result);
 }
 
+written_partition make_written_partition(const mutation& m) {
+    return written_partition{
+        .schema = m.schema(),
+        .key = m.key(),
+        .partition = to_single_row_partition(mutation(m)),
+    };
+}
+
 bool evict_one(shared_logstor_cache& cache) {
     return cache.shared_tracker.region().evict_some() == seastar::memory::reclaiming_result::reclaimed_something;
 }
@@ -560,6 +568,97 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_cache_invalidation_and_evict
 
     index.clear().get();
     BOOST_REQUIRE_EQUAL(index.get_usage().key_count, 0u);
+}
+
+// Checks that an overwrite of a cached key replaces the cached partition with the written partition
+// and keeps the key cached, and that each case that must not keep the old partition evicts it.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_overwrite_replaces_cached_partition) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+    const auto& stats = cache.shared_tracker.get_stats();
+
+    auto key0 = make_primary_index_key(*schema, "pk0");
+    auto key1 = make_primary_index_key(*schema, "pk1");
+    auto key2 = make_primary_index_key(*schema, "pk2");
+    BOOST_REQUIRE(!index.insert(key0, make_index_entry(1, 0, 10, 1)).previous_entry);
+    BOOST_REQUIRE(!index.insert(key1, make_index_entry(1, 10, 10, 1)).previous_entry);
+    BOOST_REQUIRE(!index.has_cached_partition(key0));
+    populate(index, key0, make_mutation(schema, "pk0", "v0"));
+    populate(index, key1, make_mutation(schema, "pk1", "v1"));
+    BOOST_REQUIRE(index.has_cached_partition(key0));
+    BOOST_REQUIRE(!index.has_cached_partition(key2));
+
+    // An overwrite with the written partition keeps the key cached, with the new value.
+    auto new0 = make_mutation(schema, "pk0", "v0-new");
+    auto written0 = make_written_partition(new0);
+    auto insertions_before = stats.partition_insertions;
+    auto merges_before = stats.partition_merges;
+    BOOST_REQUIRE(index.insert(key0, make_index_entry(2, 0, 12, 2), &written0).inserted());
+    BOOST_REQUIRE_EQUAL(stats.partition_merges, merges_before + 1);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, insertions_before);
+    assert_that(lookup_mutation(index, key0, schema)).is_equal_to(new0);
+
+    // An overwrite with a tombstone keeps the tombstone and no row.
+    mutation tombstone1(schema, make_decorated_key(*schema, "pk1"));
+    tombstone1.partition().apply(tombstone(api::timestamp_type(2), gc_clock::now()));
+    auto written1 = make_written_partition(tombstone1);
+    BOOST_REQUIRE(index.insert(key1, make_index_entry(2, 10, 12, 2), &written1).inserted());
+    assert_that(lookup_mutation(index, key1, schema)).is_equal_to(tombstone1);
+
+    // A superseded insert does not change the cached partition.
+    auto old0 = make_written_partition(make_mutation(schema, "pk0", "v0-old"));
+    merges_before = stats.partition_merges;
+    BOOST_REQUIRE(index.insert(key0, make_index_entry(3, 0, 12, 1), &old0).result == primary_index::insert_result::superseded);
+    BOOST_REQUIRE_EQUAL(stats.partition_merges, merges_before);
+    assert_that(lookup_mutation(index, key0, schema)).is_equal_to(new0);
+
+    // A written partition of another partition key evicts the cached partition.
+    auto other_key = make_written_partition(make_mutation(schema, "pk-other", "x"));
+    BOOST_REQUIRE(index.insert(key0, make_index_entry(4, 0, 12, 3), &other_key).inserted());
+    BOOST_REQUIRE(!lookup_exists(index, key0, schema));
+
+    // A write does not admit a key that is not cached, neither a new key nor an existing one.
+    auto written2 = make_written_partition(make_mutation(schema, "pk2", "v2"));
+    BOOST_REQUIRE(index.insert(key2, make_index_entry(5, 0, 12, 1), &written2).inserted());
+    BOOST_REQUIRE(!lookup_exists(index, key2, schema));
+    BOOST_REQUIRE(index.insert(key2, make_index_entry(5, 20, 12, 2), &written2).inserted());
+    BOOST_REQUIRE(!lookup_exists(index, key2, schema));
+
+    // With the cache disabled, an overwrite evicts the cached partition.
+    index.set_cache_enabled(false);
+    BOOST_REQUIRE(!index.has_cached_partition(key1));
+    auto new1 = make_written_partition(make_mutation(schema, "pk1", "v1-new"));
+    BOOST_REQUIRE(index.insert(key1, make_index_entry(6, 0, 12, 3), &new1).inserted());
+    index.set_cache_enabled(true);
+    BOOST_REQUIRE(!index.has_cached_partition(key1));
+    BOOST_REQUIRE(!lookup_exists(index, key1, schema));
+
+    index.clear().get();
+}
+
+// Checks that a written partition of an older schema version replaces the cached partition, and
+// that a read under the newer schema gets the written partition upgraded to that schema.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_overwrite_with_older_schema_version) {
+    auto schema = make_logstor_schema();
+    auto new_schema = schema_builder(schema).with_column("v2", utf8_type).build();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key = make_primary_index_key(*schema, "pk0");
+    BOOST_REQUIRE(!index.insert(key, make_index_entry(1, 0, 10, 1)).previous_entry);
+    auto original = make_mutation(schema, "pk0", "v0");
+    original.upgrade(new_schema);
+    populate(index, key, original);
+
+    auto written_mutation = make_mutation(schema, "pk0", "v0-new");
+    auto written = make_written_partition(written_mutation);
+    BOOST_REQUIRE(index.insert(key, make_index_entry(2, 0, 12, 2), &written).inserted());
+
+    auto expected = written_mutation;
+    expected.upgrade(new_schema);
+    assert_that(lookup_mutation(index, key, new_schema)).is_equal_to(expected);
+    index.drain_cache().get();
 }
 
 SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_drain_cache_preserves_index_entries) {
@@ -1030,6 +1129,47 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_insert_survives_allocation_f
     }
     BOOST_TEST_MESSAGE(fmt::format("The most allocations of one insert: {}", max_allocations));
     BOOST_REQUIRE_GE(max_allocations, 2u);
+}
+
+// Checks the overwrite of a cached key at each allocation: after a failure the cache holds the
+// written partition or nothing, never the partition of the older record, and the index holds the
+// new location.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_overwrite_cached_key_allocation_failures) {
+    auto schema = make_logstor_schema();
+    auto& injector = memory::local_failure_injector();
+    auto key = make_primary_index_key(*schema, "pk0");
+    auto old_mutation = make_mutation(schema, "pk0", "v0");
+    auto new_mutation = make_mutation(schema, "pk0", "v0-new");
+    auto new_entry = make_index_entry(2, 0, 12, 2);
+
+    uint64_t evicted = 0;
+    for (uint64_t fail_at = 0; ; ++fail_at) {
+        shared_logstor_cache cache;
+        primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+        index.insert(key, make_index_entry(1, 0, 10, 1));
+        populate(index, key, old_mutation);
+        auto written = make_written_partition(new_mutation);
+
+        // Only the insert runs with the injector armed, because the checks below can allocate.
+        injector.fail_after(fail_at);
+        auto outcome = index.insert(key, new_entry, &written);
+        injector.cancel();
+        BOOST_REQUIRE(outcome.inserted());
+
+        auto location = lookup_location(index, key, *schema);
+        BOOST_REQUIRE(location && *location == new_entry.location);
+        if (lookup_exists(index, key, schema)) {
+            assert_that(lookup_mutation(index, key, schema)).is_equal_to(new_mutation);
+        } else {
+            ++evicted;
+        }
+        index.clear().get();
+
+        if (!injector.failed()) {
+            break;
+        }
+    }
+    BOOST_TEST_MESSAGE(fmt::format("Overwrites that evicted the cached partition: {}", evicted));
 }
 #endif
 

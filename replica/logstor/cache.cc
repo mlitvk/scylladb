@@ -34,6 +34,14 @@ void cached_partition_entry::upgrade(schema_ptr schema) {
     _schema = std::move(schema);
 }
 
+void cached_partition_entry::replace(schema_ptr schema, const single_row_partition& partition) {
+    // Built beside the old partition and moved in, so that a failed allocation leaves the entry as
+    // it was.
+    auto copy = partition.copy(*schema);
+    _partition = std::move(copy);
+    _schema = std::move(schema);
+}
+
 void cached_partition_entry::on_evicted() noexcept {
     if (auto* ct = get_current_cache_tracker()) {
         ct->on_partition_eviction();
@@ -122,6 +130,25 @@ void cache_tracker::populate(const primary_index_entry& pie, const schema_ptr& s
             auto* e = current_allocator().construct<cached_partition_entry>(schema, key, partition, pie._cached_entry);
             get_lru().add(*e);
             _shared_tracker.on_partition_insert();
+        });
+    });
+}
+
+void cache_tracker::replace(const primary_index_entry& pie, const written_partition& written) {
+    _populate_section(region(), [&] {
+        with_allocator(allocator(), [&] {
+            // The reserve step of the section can evict the cache entry, so the check runs inside
+            // the section.
+            if (!pie._cached_entry) {
+                return;
+            }
+            auto& e = *pie._cached_entry;
+            if (!e.key().equal(*e.schema(), written.key)) {
+                evict(pie);
+                return;
+            }
+            e.replace(written.schema, written.partition);
+            _shared_tracker.on_partition_merge();
         });
     });
 }

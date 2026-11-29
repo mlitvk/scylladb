@@ -26,6 +26,14 @@ class cached_entry_slot;
 // LSA compaction moves a cached entry with a constructor that must not throw.
 static_assert(std::is_nothrow_move_constructible_v<single_row_partition>);
 
+// The partition that a write stores, in the form that the cache holds, with its key and the schema
+// of the write.
+struct written_partition {
+    schema_ptr schema;
+    partition_key key;
+    single_row_partition partition;
+};
+
 // An evictable node holding the cached partition of one primary_index_entry, as a
 // single_row_partition. The cache admits a single_row_partition, so the shape comes with the type.
 //
@@ -80,6 +88,11 @@ public:
     // with_allocator() for the cache region, because the new row is allocated in that region.
     void upgrade(schema_ptr schema);
 
+    // Replaces the cached partition with a copy of `partition`, under `schema`. Call it inside
+    // with_allocator() for the cache region, because the copy is allocated in that region.
+    // Throws if the copy fails, and the entry then stays as it was.
+    void replace(schema_ptr schema, const single_row_partition& partition);
+
     // Called by lru under memory pressure.
     void on_evicted() noexcept override;
 
@@ -125,6 +138,14 @@ public:
     // Admits a copy of `partition`, of the key `key` under `schema`, unless the entry holds a
     // partition already.
     void populate(const primary_index_entry&, const schema_ptr& schema, const partition_key& key, const single_row_partition& partition);
+
+    // Replaces the partition of the cache entry of the index entry with a copy of `written`, and
+    // keeps the place of the cache entry in the LRU, so that only the reads decide what the cache
+    // keeps. Does nothing if the index entry has no cache entry.
+    // Evicts the cache entry if it holds another partition key, because the index key holds only a
+    // hash of the partition key.
+    // Throws if the copy fails, and the cache entry then stays as it was.
+    void replace(const primary_index_entry&, const written_partition& written);
 
     // The hit path of a read: touches the LRU, counts a hit or a miss, upgrades the entry in place,
     // and hands out the partition with its key. A reader turns the partition into fragments without
