@@ -197,6 +197,11 @@ public:
     bytes_view seal(segment_sequence segment_seq);
     bytes_view seal(segment_sequence segment_seq, table_id table);
 
+    // Returns the size of the chunk header and the record frames, without the zero padding that
+    // finish() adds. A record stream sends a chunk in this size.
+    // The caller must call finish() first.
+    size_t unpadded_size() const;
+
     template <log_record_writer_concept Writer>
     bool fits(const Writer& writer) const noexcept {
         return fits_frame(record_frame_size(writer));
