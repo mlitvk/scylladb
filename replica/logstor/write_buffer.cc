@@ -186,9 +186,8 @@ future<> write_buffer::complete_writes(segment_position chunk_position) {
 }
 
 future<> write_buffer::close() {
-    if (!_write_gate.is_closed()) {
-        co_await _write_gate.close();
-    }
+    // Not a coroutine, so that the close needs no allocation and does not fail.
+    return _write_gate.is_closed() ? make_ready_future<>() : _write_gate.close();
 }
 
 bool write_buffer::is_closed() const noexcept {
