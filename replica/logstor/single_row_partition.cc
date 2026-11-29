@@ -49,6 +49,16 @@ single_row_partition to_single_row_partition(mutation_partition&& p, const schem
     return partition;
 }
 
+single_row_partition to_single_row_partition(const mutation_partition& p, const schema& s, const partition_key& key) {
+    check_partition_shape(p, s, key);
+    single_row_partition partition{.partition_tombstone = p.partition_tombstone()};
+    const auto& rows = p.clustered_rows();
+    if (!rows.empty()) {
+        partition.row.emplace(s, rows.begin()->row());
+    }
+    return partition;
+}
+
 mutation to_mutation(schema_ptr s, dht::decorated_key dk, single_row_partition&& partition) {
     mutation m(std::move(s), std::move(dk));
     m.partition().apply(partition.partition_tombstone);

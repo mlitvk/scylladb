@@ -125,8 +125,9 @@ public:
 private:
     future<> do_flush_to_separator();
 
-    future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
-            write_target target, db::timeout_clock::time_point timeout);
+    // Writes the record and inserts it into the index of the group, with `written` for the cache.
+    future<> do_write(const schema&, dht::decorated_key, primary_index_key, api::timestamp_type, record_value,
+            std::optional<written_partition> written, write_target target, db::timeout_clock::time_point timeout);
 };
 
 } // namespace logstor

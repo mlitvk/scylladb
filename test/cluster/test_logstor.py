@@ -1474,14 +1474,26 @@ async def test_cache(manager: ScyllaClusterManager):
         )
 
         # ------------------------------------------------------------------ #
-        # Phase 3: overwrite invalidates cache.  The overwritten keys should  #
-        # be misses on the next read; the untouched keys should still be hits. #
+        # Phase 3: an overwrite of a cached key replaces the cached partition, #
+        # so all keys are still hits, and the overwritten keys give the new   #
+        # value.                                                              #
         # ------------------------------------------------------------------ #
+        async def cache_partition_merges():
+            m = await manager.metrics.query(servers[0].ip_addr)
+            return m.get("scylla_cache_partition_merges") or 0
+
         overwrite_pks = [0, 3, 7]
+        merges3_before = await cache_partition_merges()
         for pk in overwrite_pks:
             await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({pk}, {pk * 100})")
+        merges3 = await cache_partition_merges()
 
-        hits3_before, misses3_before, insertions3_before, _ = await cache_metrics()
+        assert merges3 - merges3_before >= len(overwrite_pks), (
+            f"expected at least {len(overwrite_pks)} cache merges for the overwrites, "
+            f"got {merges3 - merges3_before}"
+        )
+
+        hits3_before, _, _, _ = await cache_metrics()
 
         for i in range(num_keys):
             rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk = {i}")
@@ -1490,25 +1502,16 @@ async def test_cache(manager: ScyllaClusterManager):
             else:
                 assert rows[0].v == i * 10, f"pk={i}: unexpected value after overwrite"
 
-        hits3, misses3, insertions3, _ = await cache_metrics()
+        hits3, _, _, _ = await cache_metrics()
 
-        # Overwritten keys were invalidated → misses; others → hits.
-        assert misses3 - misses3_before >= len(overwrite_pks), (
-            f"expected at least {len(overwrite_pks)} misses after overwrite, "
-            f"got {misses3 - misses3_before}"
-        )
-        assert hits3 - hits3_before >= num_keys - len(overwrite_pks), (
-            f"expected at least {num_keys - len(overwrite_pks)} hits for untouched keys, "
+        assert hits3 - hits3_before >= num_keys, (
+            f"expected at least {num_keys} hits after the overwrites, "
             f"got {hits3 - hits3_before}"
-        )
-        assert insertions3 - insertions3_before >= len(overwrite_pks), (
-            f"expected at least {len(overwrite_pks)} new insertions after overwrite, "
-            f"got {insertions3 - insertions3_before}"
         )
 
         # ------------------------------------------------------------------ #
         # Phase 4: range read — scans all keys through the cache.             #
-        # After Phase 3 every key is cached, so a full-table scan should      #
+        # Every key is cached, so a full-table scan should                    #
         # produce all hits and no new misses/insertions.                      #
         # ------------------------------------------------------------------ #
         hits4_before, misses4_before, insertions4_before, _ = await cache_metrics()
