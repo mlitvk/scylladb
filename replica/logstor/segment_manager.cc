@@ -2453,7 +2453,7 @@ future<segment_manager_impl::segment_schema_versions> segment_manager_impl::inde
             const auto& header = record.header;
             logstor_logger.trace("Recovery: read record at {} key {} ts {}", record.location, header.key, header.timestamp);
             if (auto* index = resolve(header)) {
-                index->insert(header.index_key(), index_entry{.location = record.location, .timestamp = header.timestamp}, cmp);
+                index->insert(header.index_key(), index_entry{.location = record.location, .timestamp = header.timestamp}, nullptr, cmp);
             }
             co_await coroutine::maybe_yield();
         }

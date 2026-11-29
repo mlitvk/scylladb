@@ -220,11 +220,13 @@ class primary_index final {
 
     // Non-owning pointer to the cache tracker, which is null when the cache is not set up.
     cache_tracker* _cache_tracker = nullptr;
-    // The caching option of the table, which controls only lookups and populates. Evicts depend
-    // only on `_cache_tracker`, so a partition that stays cached while this is false stays correct.
+    // The caching option of the table, which controls the lookups, the populates and the replaces
+    // of a cached partition at an overwrite. Evicts depend only on `_cache_tracker`, so a partition
+    // that stays cached while this is false stays correct.
     bool _cache_enabled = false;
     // Set by the first populate, so that drain_cache() does not scan an index that never had a
-    // cached partition. When it is true, `_cache_tracker` is set.
+    // cached partition, and has_cached_partition() does not search it. When it is true,
+    // `_cache_tracker` is set.
     mutable bool _cache_used = false;
 
     // Gets the record added, record freed and record moved events of the index. The segment
@@ -320,15 +322,21 @@ public:
 
     // Inserts the entry of a key, or overwrites the entry that the index holds for the key when
     // `cmp` does not find the new entry older. insert_result::inserted covers both cases.
+    // An overwrite replaces the cached partition of the key with `written`, the partition of the new
+    // record. It evicts the cached partition when `written` is null or the replace fails, so that the
+    // cache never holds the partition of an older record. The insert of a new key does not admit
+    // `written` to the cache.
     //
-    // An overwrite allocates nothing, so it runs under the lock alone, and it cannot fail. The insert
-    // of a new key runs in the allocating section, which can compact the region before it runs its
-    // function, and again before a retry after an allocation failure. So the function reuses the
-    // position that the first seek found only when the reclaim counter of the region did not change
-    // after that seek, and seeks the key again when it did.
+    // An overwrite allocates nothing in the index region, so it runs under the lock alone, and it
+    // cannot fail: the replace allocates in the cache region, and a failure there becomes an evict.
+    // The insert of a new key runs in the allocating section, which can compact the region before it
+    // runs its function, and again before a retry after an allocation failure. So the function
+    // reuses the position that the first seek found only when the reclaim counter of the region did
+    // not change after that seek, and seeks the key again when it did.
     // The caller must not hold the lock of the index, because the section needs the region unlocked.
     template <typename EntryCmp = default_entry_cmp>
-    insert_outcome insert(const primary_index_key& key, index_entry new_entry, const EntryCmp& cmp = {}) {
+    insert_outcome insert(const primary_index_key& key, index_entry new_entry, const written_partition* written = nullptr,
+            const EntryCmp& cmp = {}) {
         assert_unlocked();
         tree_type::bound_hint hint;
         iterator i;
@@ -340,11 +348,10 @@ public:
                 if (cmp(i->_e, new_entry) > 0) {
                     return {insert_result::superseded, std::make_optional(i->_e)};
                 }
-                // Overwriting with newer data: evict the stale cached partition.
-                evict_cached_partition(*i);
                 auto old_entry = std::exchange(i->_e, new_entry);
                 space_accounting_on_record_freed(old_entry.location);
                 space_accounting_on_record_added(new_entry.location);
+                replace_cached_partition(*i, written);
                 return {insert_result::inserted, std::make_optional(old_entry)};
             }
             reclaim_counter = _region.reclaim_counter();
@@ -471,6 +478,16 @@ public:
                 .cached_mutation = _cache_tracker ? _cache_tracker->peek(e, std::move(target_schema)) : std::nullopt,
             };
         });
+    }
+
+    // Returns true if the index reads the cache and the cache holds the partition of the key.
+    bool has_cached_partition(const primary_index_key& key) const {
+        if (!reads_cache() || !_cache_used) {
+            return false;
+        }
+        logalloc::reclaim_lock lock(_region);
+        auto e = find_entry(key);
+        return e && bool(e->_cached_entry);
     }
 
     bool is_record_live(const primary_index_key& key, record_location location) const {
@@ -688,6 +705,23 @@ private:
         if (e._cached_entry) {
             _cache_tracker->evict(e);
         }
+    }
+
+    // Replaces the cached partition of an entry that an overwrite changed with `written`. Evicts it
+    // when `written` is null, when the index does not read the cache, or when the replace fails.
+    void replace_cached_partition(const primary_index_entry& e, const written_partition* written) noexcept {
+        if (!e._cached_entry) {
+            return;
+        }
+        if (written && reads_cache()) {
+            try {
+                _cache_tracker->replace(e, *written);
+                return;
+            } catch (...) {
+                logstor_logger.debug("Cannot replace a cached partition, evicting it: {}", std::current_exception());
+            }
+        }
+        _cache_tracker->evict(e);
     }
 
     void space_accounting_on_record_added(record_location location) noexcept {
