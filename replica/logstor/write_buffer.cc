@@ -467,12 +467,13 @@ write_buffer_ring::write_buffer_ring(write_buffer_ring_config cfg, seastar::nonc
         : _flush_sg(cfg.flush_sg)
         , _buffer_size(cfg.buffer_size)
         , _ring_size(cfg.ring_size)
-        , _sync_period(cfg.sync_period)
+        , _sync_period_in_us(std::move(cfg.sync_period_in_us))
         , _flush_func(std::move(flush_func))
         , _ring()
         , _in_flight(cfg.ring_size)
         , _queued_writes(on_queued_write_expiry{this})
-        , _head_flush_timer([this] { on_head_flush_timer(); }) {
+        , _head_flush_timer([this] { on_head_flush_timer(); })
+        , _sync_period_observer(_sync_period_in_us.observe([this] (uint32_t) { on_sync_period_changed(); })) {
 
     if (_ring_size < 2) {
         on_internal_error(logstor_logger, fmt::format("Write buffer ring needs at least 2 buffers, got {}", _ring_size));
@@ -500,11 +501,13 @@ void write_buffer_ring::arm_head_flush_timer() {
     if (_head_deadline_expired || _head_flush_timer.armed()) {
         return;
     }
-    if (_sync_period <= std::chrono::milliseconds(0)) {
+    auto period = sync_period();
+    if (period == std::chrono::microseconds(0)) {
         on_head_flush_timer();
         return;
     }
-    _head_flush_timer.arm(db::timeout_clock::now() + _sync_period);
+    _head_first_write_time = seastar::steady_clock_type::now();
+    _head_flush_timer.arm(_head_first_write_time + period);
 }
 
 void write_buffer_ring::on_head_flush_timer() noexcept {
@@ -515,6 +518,19 @@ void write_buffer_ring::on_head_flush_timer() noexcept {
 void write_buffer_ring::cancel_head_flush_timer() noexcept {
     _head_flush_timer.cancel();
     _head_deadline_expired = false;
+}
+
+void write_buffer_ring::on_sync_period_changed() noexcept {
+    if (!_head_flush_timer.armed()) {
+        return;
+    }
+    auto deadline = _head_first_write_time + sync_period();
+    if (deadline <= seastar::steady_clock_type::now()) {
+        _head_flush_timer.cancel();
+        on_head_flush_timer();
+    } else {
+        _head_flush_timer.rearm(deadline);
+    }
 }
 
 void write_buffer_ring::on_queued_writes_changed() noexcept {

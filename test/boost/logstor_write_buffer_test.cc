@@ -49,13 +49,18 @@ db::timeout_clock::time_point test_timeout() {
     return db::timeout_clock::now() + std::chrono::minutes(1);
 }
 
-write_buffer_ring_config make_write_buffer_ring_config(size_t buffer_size, size_t ring_size, std::chrono::milliseconds sync_period = std::chrono::milliseconds(0)) {
+write_buffer_ring_config make_write_buffer_ring_config(size_t buffer_size, size_t ring_size,
+        utils::updateable_value<uint32_t> sync_period_in_us = utils::updateable_value<uint32_t>(0)) {
     return write_buffer_ring_config{
         .buffer_size = buffer_size,
         .flush_sg = seastar::default_scheduling_group(),
         .ring_size = ring_size,
-        .sync_period = sync_period,
+        .sync_period_in_us = std::move(sync_period_in_us),
     };
+}
+
+write_buffer_ring_config make_write_buffer_ring_config(size_t buffer_size, size_t ring_size, std::chrono::microseconds sync_period) {
+    return make_write_buffer_ring_config(buffer_size, ring_size, utils::updateable_value<uint32_t>(sync_period.count()));
 }
 
 sstring make_single_buffer_value(schema_ptr schema, size_t buffer_size) {
@@ -763,6 +768,49 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_flushes_partial_buffer_w
         auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(locations[i].segment), locations[i]);
         assert_log_record_matches(schema, read_back, expected[i]);
     }
+}
+
+// Checks that a change of the sync period applies to the head buffer that already waits for its sync
+// deadline. A period of one hour that drops to half an hour keeps the buffer, and a drop to 0 then
+// flushes the buffer without a call to flush().
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_sync_period_live_update) {
+    auto schema = make_kv_schema();
+    constexpr size_t buffer_size = 4 * 1024;
+    constexpr uint32_t one_hour_in_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::hours(1)).count();
+    utils::updateable_value_source<uint32_t> sync_period_in_us(one_hour_in_us);
+
+    test_flush_controller flush_ctl;
+    write_buffer_ring ring(make_write_buffer_ring_config(buffer_size, 3, utils::updateable_value<uint32_t>(sync_period_in_us)),
+            [&flush_ctl] (mixed_write_buffer& wb) {
+        return flush_ctl(wb);
+    });
+
+    ring.start().get();
+    auto stop = defer([&ring] noexcept {
+        ring.stop().get();
+    });
+
+    auto record = make_write_buffer_ring_record(schema, 0, sstring("value0"), api::timestamp_type(200));
+    auto accepted = ring.write_to_buffer(make_writer(record), test_timeout()).get();
+
+    // Gives the consumer a chance to flush the buffer, which it must not do before the deadline.
+    auto require_no_flush = [&flush_ctl] {
+        for (int i = 0; i < 10; ++i) {
+            seastar::thread::yield();
+        }
+        BOOST_REQUIRE_EQUAL(flush_ctl.started_count, 0u);
+    };
+    require_no_flush();
+
+    sync_period_in_us.set(one_hour_in_us / 2);
+    require_no_flush();
+
+    sync_period_in_us.set(0);
+    auto location = wait_for_persisted(accepted.persisted);
+
+    BOOST_REQUIRE_EQUAL(flush_ctl.flushed_buffers.size(), 1u);
+    auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(location.segment), location);
+    assert_log_record_matches(schema, read_back, record);
 }
 
 // Checks that a paused tail flush can fill the ring, queue later writes, and then drain them without losing order.

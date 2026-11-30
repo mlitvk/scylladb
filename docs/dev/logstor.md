@@ -39,6 +39,8 @@ The `chunk_builder` builds one chunk in memory: it serializes the records and th
 
 The `write_buffer_ring` manages multiple write buffers for user writes, an active buffer and multiple flushing ones, to batch writes and manage backpressure.
 
+The option `logstor_write_buffer_ring_size` sets the number of buffers in the ring at startup, so at most this number minus 1 flushes are in flight. The live-updatable option `logstor_write_buffer_sync_period_in_us` sets the time that the active buffer waits for more records after its first record, before the ring flushes the buffer when it is not full.
+
 #### Column Mapping Registry
 
 The `column_mapping_registry` keeps in memory the column mapping of each schema version that records on disk were written under. There is one registry per shard.
