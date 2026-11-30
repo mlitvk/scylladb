@@ -173,6 +173,15 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
 
     auto& index = target.cg->logstor_index();
     const primary_index_key key(dk);
+
+    const auto stored = index.find(key);
+    if (stored && stored->timestamp > ts) {
+        // The stored record is on disk, and both the index and recovery keep it, because its
+        // timestamp is higher. So a record of this write would be dead from its append.
+        count_failure.cancel();
+        co_return;
+    }
+
     log_record record{
         .header = {
             .key = std::move(dk),
@@ -182,7 +191,7 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         .value = std::move(value),
     };
 
-    if (const auto stored = index.find(key); !stored || stored->timestamp != ts) [[likely]] {
+    if (!stored || stored->timestamp < ts) [[likely]] {
         // The write keeps a copy of `target`, because a tie at the insert needs the group after the
         // write buffer dropped its own copy.
         auto [location, op] = co_await coroutine::try_future(
