@@ -192,6 +192,10 @@ inline replica::logstor::logstor_config make_test_logstor_config(const std::file
         .critical_disk_utilization_level = params.critical_disk_utilization_level,
         .available_memory = params.available_memory,
         .critical_memory_utilization_level = params.critical_memory_utilization_level,
+        // The defaults of the logstor_write_buffer_ring_size and
+        // logstor_write_buffer_sync_period_in_us options.
+        .write_buffer_ring_size = 5,
+        .write_buffer_sync_period_in_us = utils::updateable_value<uint32_t>(0),
     };
 }
 
