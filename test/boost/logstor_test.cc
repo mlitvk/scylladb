@@ -4564,6 +4564,25 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_of_stored_content_appends_nothi
     require_stored(ls, cg, m);
 }
 
+// A write with a lower timestamp than the stored record of its key appends nothing, and the store
+// counts it as a write and not as a failure.
+SEASTAR_THREAD_TEST_CASE(test_logstor_superseded_write_appends_nothing) {
+    auto schema = make_kv_schema();
+    started_logstor store;
+    auto& ls = store.ls();
+    test_logstor_group cg(schema, ls);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    const auto stored = make_kv_mutation(schema, "pk0", "v1", api::timestamp_type(2));
+    write_and_wait(ls, cg, stored);
+
+    const auto bytes_written = segment_manager_metric("bytes_written");
+    write_and_wait(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
+    BOOST_REQUIRE_EQUAL(segment_manager_metric("bytes_written"), bytes_written);
+    BOOST_REQUIRE_EQUAL(store_metric("write_failures"), 0u);
+    require_stored(ls, cg, stored);
+}
+
 // Of two values of one column with one timestamp, the larger value stays, and not the value of the
 // later write. This is the rule that a read at QUORUM applies when it merges the answers of two
 // replicas, so a replica gives the same value as such a read.

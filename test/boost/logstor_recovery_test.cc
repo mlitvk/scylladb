@@ -21,6 +21,7 @@
 #include <seastar/core/on_internal_error.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/shard_id.hh>
+#include <seastar/core/when_all.hh>
 #include <seastar/testing/thread_test_case.hh>
 #include <seastar/util/defer.hh>
 
@@ -724,6 +725,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_loses_an_equal_timestamp_overwrit
 
 // A fixed pseudo-random mix of writes and overwrites, with timestamps that do not follow the write
 // order so that writes lose to earlier ones, interleaved with separator flushes and compactions.
+// The test starts the writes 8 at a time and waits for the 8 writes together, so each of them finds
+// the index as it was before them. A write that loses to one of the other 7 writes then appends its
+// record, and recovery finds that record on disk. A write that loses to a record in the index
+// appends nothing.
 //
 // No two writes have the same timestamp, because recovery of records with the same timestamp is not
 // fully implemented yet. Currently recovery does not use the same rules as the live index for such
@@ -750,10 +755,17 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_reproduces_index_under_mixed_work
     std::iota(timestamps.begin(), timestamps.end(), api::timestamp_type(1));
     std::ranges::shuffle(timestamps, rng);
 
+    constexpr size_t writes_in_flight = 8;
+    static_assert(write_count % writes_in_flight == 0);
+    std::vector<seastar::future<>> writes;
     for (size_t i = 0; i < write_count; ++i) {
         const auto key = rng() % key_count;
         const auto ts = timestamps[i];
-        ls.write(make_kv_mutation(schema, seastar::format("pk{}", key), seastar::format("v{}-{}", i, filler), ts), write_target(&cg, {}), db::no_timeout).get();
+        writes.push_back(ls.write(make_kv_mutation(schema, seastar::format("pk{}", key), seastar::format("v{}-{}", i, filler), ts), write_target(&cg, {}), db::no_timeout));
+        if (writes.size() == writes_in_flight) {
+            seastar::when_all_succeed(writes.begin(), writes.end()).get();
+            writes.clear();
+        }
         if (i % 40 == 39) {
             ls.flush_to_separator().get();
             cg.flush_separator().get();

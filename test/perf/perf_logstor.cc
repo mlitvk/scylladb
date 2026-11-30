@@ -146,14 +146,16 @@
 //                    starts from a key
 //   write            a whole write, up to and including the flush of the buffer its record went into
 //   write-frozen     a whole write of a frozen mutation, which is how a write reaches a replica. Its
-//                    partition is copied into the record value, and no mutation is built. Draws from
-//                    a pool of frozen mutations of up to 1024 keys, which is frozen before the test
-//                    starts, so the freeze, which the coordinator pays, is not in the number. The
-//                    pool has a timestamp older than the dataset, so the index keeps its records
+//                    partition is copied into the record value, and the write does not unfreeze it.
+//                    Each operation builds and freezes a mutation with a new timestamp, so the number
+//                    includes the build and the freeze, which the coordinator pays. A pool of frozen
+//                    mutations cannot give this number, because a second write of a frozen mutation
+//                    appends nothing
 //   write-replay     a write of a frozen mutation whose content is already stored with its
 //                    timestamp, as a hint or a retry that arrives a second time. The write reads the
-//                    stored record, compares the two, and appends nothing. Draws from a pool as
-//                    write-frozen does, and the first write of each key of the pool stores it
+//                    stored record, compares the two, and appends nothing. Draws from a pool of
+//                    frozen mutations of up to 1024 keys, which is frozen before the test starts, and
+//                    the first write of each key of the pool stores it
 //
 // Everything above `raw-read` touches no disk - the two cache tests touch the cache, the rest touch
 // neither it nor the disk. They run `cpu_test_batch` operations per invocation of the measurement
@@ -582,7 +584,7 @@ class logstor_bench {
     // A writer of that record, whose value is already encoded, for the append test, which is about
     // what the copy into the buffer costs and not about what encoding the value costs.
     std::optional<log_record_writer> _record_writer;
-    // The frozen mutations the write-frozen test draws from, see freeze_write_pool().
+    // The frozen mutations the write-replay test draws from, see freeze_write_pool().
     std::vector<frozen_mutation> _frozen_pool;
     // A copy of the dataset's index for index-insert and cache-populate, freed after each.
     std::unique_ptr<primary_index> _private_index;
@@ -668,27 +670,26 @@ public:
     }
 
     future<> do_write_frozen() {
+        const auto fm = freeze(make_mutation(random_key()));
+        co_await _logstor->write(fm, *_schema, write_target{.cg = _group.get()}, db::no_timeout);
+    }
+
+    future<> do_write_replay() {
         const auto& fm = _frozen_pool[tests::random::get_int<size_t>(_frozen_pool.size() - 1)];
         return _logstor->write(fm, *_schema, write_target{.cg = _group.get()}, db::no_timeout);
     }
 
-    // Freezes the mutations of up to 1024 keys, spread over the dataset, for the write-frozen and
-    // write-replay tests. A frozen mutation keeps its timestamp, so each key of the pool is written
-    // many times with one timestamp, and `timestamp` decides what such a write does:
-    // - With a timestamp older than the records of the dataset, each write appends its record, and
-    //   the index keeps the record that it has. This is the whole write that write-frozen measures.
-    //   A write cannot replace the entry of its key each time, as the write test does, because that
-    //   needs a new timestamp and so a new freeze for each write.
-    // - With a new timestamp, the first write of a key replaces the entry of the key, and each
-    //   later write finds its own content stored with its timestamp. It reads the stored record and
-    //   appends nothing, which write-replay measures.
-    void freeze_write_pool(api::timestamp_type timestamp) {
+    // Freezes the mutations of up to 1024 keys, spread over the dataset, for the write-replay test.
+    // A frozen mutation keeps its timestamp, which is newer than the records of the dataset. So the
+    // first write of a key replaces the entry of the key, and each later write finds its own content
+    // stored with its timestamp.
+    void freeze_write_pool() {
         constexpr size_t max_pool_size = 1024;
         const auto pool_size = std::min(max_pool_size, _keys.size());
         _frozen_pool.clear();
         _frozen_pool.reserve(pool_size);
         for (size_t i = 0; i < pool_size; ++i) {
-            _frozen_pool.push_back(freeze(make_mutation(_keys[i * _keys.size() / pool_size], timestamp)));
+            _frozen_pool.push_back(freeze(make_mutation(_keys[i * _keys.size() / pool_size])));
         }
     }
 
@@ -983,7 +984,8 @@ private:
         };
     }
 
-    mutation make_mutation(const dht::decorated_key& key, api::timestamp_type ts = api::new_timestamp()) const {
+    mutation make_mutation(const dht::decorated_key& key) const {
+        const auto ts = api::new_timestamp();
         mutation m(_schema, key);
         auto& row = m.partition().clustered_row(*_schema, clustering_key::make_empty());
         row.apply(row_marker(ts));
@@ -1121,12 +1123,10 @@ std::vector<perf_result_with_io> run_test(sharded<logstor_bench>& bench, test_ki
     case test_kind::write:
         return io_test(&logstor_bench::do_write);
     case test_kind::write_frozen:
-        // The records of the dataset have the time of their write as their timestamp.
-        bench.invoke_on_all(&logstor_bench::freeze_write_pool, api::timestamp_type(1)).get();
         return io_test(&logstor_bench::do_write_frozen);
     case test_kind::write_replay:
-        bench.invoke_on_all(&logstor_bench::freeze_write_pool, api::new_timestamp()).get();
-        return io_test(&logstor_bench::do_write_frozen);
+        bench.invoke_on_all(&logstor_bench::freeze_write_pool).get();
+        return io_test(&logstor_bench::do_write_replay);
     }
     on_internal_error(logstor_logger, "unknown test kind");
 }

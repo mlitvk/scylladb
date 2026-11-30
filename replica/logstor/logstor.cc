@@ -303,7 +303,15 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
     }
     auto count_failure = defer([this] noexcept { ++_stats.write_failures; });
 
-    if (const auto stored = index.find(key); !stored || stored->timestamp != ts) [[likely]] {
+    const auto stored = index.find(key);
+    if (stored && stored->timestamp > ts) {
+        // The stored record is on disk, and both the index and recovery keep it, because its
+        // timestamp is higher. So a record of this write would be dead from its append.
+        count_failure.cancel();
+        co_return;
+    }
+
+    if (!stored || stored->timestamp < ts) [[likely]] {
         // The write keeps a copy of `target`, because a tie at the insert needs the group after the
         // write buffer dropped its own copy.
         auto [location, op] = co_await coroutine::try_future(

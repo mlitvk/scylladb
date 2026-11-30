@@ -51,6 +51,8 @@ The `write_buffer_ring` manages multiple write buffers for user writes, an activ
 
 Only step 4 writes to the disk - all other steps only update in-memory metadata.
 
+Before step 3, the write looks its key up in the index. When the index has a record of the key with a higher timestamp, the write appends nothing and succeeds, because that record is on disk and both the index and recovery keep it. A record with a higher timestamp that gets into the index during the append leaves the record of the write on disk with no index entry.
+
 **Writes With Equal Timestamps:**
 
 The index keeps the record with the highest timestamp of each key. When a write has the same timestamp as the stored record of its key, the content of the two records decides what the index keeps. The records are compared and merged by the rules that reconcile two versions of a partition in the rest of ScyllaDB (`mutation::apply()`). The comparison and the merge use the compacted form of each record (`mutation::compacted()`), which drops the data that a tombstone covers, so the merge holds only the data that a read returns and is equal to the record that a repair writes:
@@ -63,7 +65,7 @@ The index keeps the record with the highest timestamp of each key. When a write 
 
 So the value of a key does not depend on the order in which writes with one timestamp arrive, and the replicas converge on such writes without repair. A hint or a retry that arrives again after a repair writes nothing, so it does not undo the repair. The result is not "the later write wins": of two values of one column with one timestamp the larger value stays, and a deletion wins against a row and stays without it, as in a read that merges the answers of two replicas.
 
-A write looks its key up in the index before it appends its record, which is how it finds a stored record with its timestamp. Such a write reads the stored record from the disk to compare the two. Two writes of one key that are in flight together can both find no stored record. The second one then finds the other record when it updates the index, after its own record is on disk. That record stays on disk with no index entry, as the record of an older write does, and the write continues as the table says.
+The lookup before the append is how a write finds a stored record with its timestamp. Such a write reads the stored record from the disk to compare the two. Two writes of one key that are in flight together can both find no stored record. The second one then finds the other record when it updates the index, after its own record is on disk. That record stays on disk with no index entry, and the write continues as the table says.
 
 Known limits:
 - Recovery does not apply this rule. It orders the records of one key with one timestamp by segment sequence and offset. So after a restart, a key with such records can have the value of one of them and not their merge.
