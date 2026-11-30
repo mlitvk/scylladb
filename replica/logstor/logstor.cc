@@ -58,6 +58,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
     , _write_buffer(write_buffer_ring_config{
             .buffer_size = _segment_manager.get_segment_size(),
             .flush_sg = config.flush_sg,
+            .ring_size = config.write_buffer_ring_size,
+            .sync_period_in_us = std::move(config.write_buffer_sync_period_in_us),
         }, [&sm = _segment_manager] (user_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker) {
 

@@ -1048,6 +1048,13 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "at a lower write amplification than logstor_compaction_utilization_threshold. A value at or above logstor_compaction_utilization_threshold keeps that threshold also when more of the disk is free.")
     , logstor_compaction_max_shares(this, "logstor_compaction_max_shares", liveness::LiveUpdate, value_status::Used, 2000,
         "Maximum CPU shares of the logstor compaction scheduling group, reached at logstor_compaction_space_floor. As the free space falls from twice the space floor to the space floor, the shares increase linearly from 50.")
+    , logstor_write_buffer_ring_size(this, "logstor_write_buffer_ring_size", value_status::Used, 5,
+        "The number of buffers in the logstor write buffer ring of each shard, which allows at most this number minus 1 buffer flushes in flight. Each buffer takes the memory of one logstor segment. The minimum is 2. "
+        "A larger ring adds no throughput when logstor_write_buffer_sync_period_in_us is 0, because records then collect in a buffer only while all the flushes are in flight.")
+    , logstor_write_buffer_sync_period_in_us(this, "logstor_write_buffer_sync_period_in_us", liveness::LiveUpdate, value_status::Used, 0,
+        "The time in microseconds that a logstor write buffer that is not full waits for more records after its first record, before the buffer is flushed. "
+        "A longer period writes fewer and larger chunks at low load, but each write then waits up to the period. With 0, records still collect in a buffer while all the flushes are in flight, so the chunks are not small under load. "
+        "A change applies also to the buffer that waits at the time of the change.")
     , file_cache_size_in_mb(this, "file_cache_size_in_mb", value_status::Unused, 512,
         "Total memory to use for SSTable-reading buffers.")
     , memtable_flush_queue_size(this, "memtable_flush_queue_size", value_status::Unused, 4,

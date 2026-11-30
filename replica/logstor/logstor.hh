@@ -36,6 +36,8 @@ extern seastar::logger logstor_logger;
 struct logstor_config {
     segment_manager_config segment_manager_cfg;
     seastar::scheduling_group flush_sg;
+    size_t write_buffer_ring_size{default_write_buffer_ring_size};
+    utils::updateable_value<uint32_t> write_buffer_sync_period_in_us{0};
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.
