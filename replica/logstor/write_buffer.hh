@@ -26,6 +26,7 @@
 
 #include "replica/logstor/ondisk.hh"
 #include "timeout_config.hh"
+#include "utils/updateable_value.hh"
 
 namespace replica {
 
@@ -482,14 +483,15 @@ struct write_buffer_ring_config {
     // The number of buffers in the ring, which allows at most `ring_size - 1` flushes in flight.
     // With a sync period of 0, records collect in a buffer only while all flushes are in flight, so
     // a larger ring writes more and smaller chunks, each padded to a block, and adds no throughput.
-    // The default allows four flushes in flight, which are sufficient to overlap the disk write with
-    // the index and separator work.
-    size_t ring_size{5};
-    // The time that the ring waits after the first record of a head buffer that is not full, before
-    // the head advances past the buffer. A longer period writes fewer and larger chunks at low load,
-    // but each write then waits up to the period. With the default of 0, records still collect in a
-    // buffer while all flushes are in flight, so the chunks are not small under load.
-    std::chrono::milliseconds sync_period{0};
+    // A ring of 5 buffers allows four flushes in flight, which are sufficient to overlap the disk
+    // write with the index and separator work.
+    size_t ring_size;
+    // Sets the time in microseconds that the ring waits after the first record of a head buffer that
+    // is not full, before the head advances past the buffer. A longer period writes fewer and larger
+    // chunks at low load, but each write then waits up to the period. With a period of 0, records
+    // still collect in a buffer while all flushes are in flight, so the chunks are not small under load.
+    // A change of the period applies also to the head buffer that waits at the time of the change.
+    utils::updateable_value<uint32_t> sync_period_in_us;
 };
 
 // Manages a circular ring of mixed write buffers.
@@ -502,7 +504,7 @@ class write_buffer_ring {
     seastar::scheduling_group _flush_sg;
     size_t _buffer_size;
     size_t _ring_size;
-    std::chrono::milliseconds _sync_period;
+    utils::updateable_value<uint32_t> _sync_period_in_us;
     seastar::noncopyable_function<future<>(mixed_write_buffer&)> _flush_func;
 
     // The ring of buffers, indexed modulo _ring_size.
@@ -595,8 +597,14 @@ class write_buffer_ring {
     size_t _queued_write_bytes{0};
     uint64_t _total_queued_writes{0};
 
-    seastar::timer<db::timeout_clock> _head_flush_timer;
+    // The timer uses the high-resolution clock, because db::timeout_clock has the granularity of the
+    // task quota, and a sync period can be shorter.
+    seastar::timer<> _head_flush_timer;
     bool _head_deadline_expired = false;
+    // Holds the time of the first record of the head buffer while the timer is armed, so that a change
+    // of the sync period can move the deadline of the timer to this time plus the new period.
+    seastar::steady_clock_type::time_point _head_first_write_time;
+    utils::observer<uint32_t> _sync_period_observer;
 
     // Monotonically increasing id assigned to queued writes. flush() snapshots
     // this counter and waits until all queued writes with lower ids are gone.
@@ -639,9 +647,11 @@ class write_buffer_ring {
     void fail_queued_write(queued_write&, std::exception_ptr) noexcept;
     void on_queued_writes_changed() noexcept;
 
+    std::chrono::microseconds sync_period() const noexcept { return std::chrono::microseconds(_sync_period_in_us()); }
     void arm_head_flush_timer();
     void on_head_flush_timer() noexcept;
     void cancel_head_flush_timer() noexcept;
+    void on_sync_period_changed() noexcept;
 
     future<> consumer_loop();
 
