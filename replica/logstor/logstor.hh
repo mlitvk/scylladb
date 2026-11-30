@@ -43,6 +43,8 @@ struct logstor_config {
     // a write that adds to the live records fails with critical_disk_utilization_exception. The
     // value must be in (0, 1], and 1 disables the check.
     utils::updateable_value<double> critical_disk_utilization_level{1.0};
+    size_t write_buffer_ring_size;
+    utils::updateable_value<uint32_t> write_buffer_sync_period_in_us;
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.

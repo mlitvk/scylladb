@@ -1170,6 +1170,8 @@ database::init_logstor() {
         },
         .flush_sg = _dbcfg.commitlog_scheduling_group,
         .critical_disk_utilization_level = _cfg.logstor_critical_disk_utilization_level,
+        .write_buffer_ring_size = _cfg.logstor_write_buffer_ring_size(),
+        .write_buffer_sync_period_in_us = _cfg.logstor_write_buffer_sync_period_in_us,
     };
     _logstor = std::make_unique<logstor::logstor>(std::move(cfg), _row_cache_tracker);
     _logstor_catalog = std::make_unique<database_logstor_catalog>(*this);
