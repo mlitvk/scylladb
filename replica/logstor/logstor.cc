@@ -20,6 +20,7 @@
 #include "replica/logstor/types.hh"
 #include "utils/managed_bytes.hh"
 #include <random>
+#include <stdexcept>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Warray-bounds"
@@ -55,12 +56,24 @@ primary_index_key::primary_index_key(const dht::decorated_key& dk)
     : primary_index_key(dht::raw_token(dk.token()), compute_key_hash(dk.key())) {
 }
 
+// Checks the configuration of the write buffer ring and returns the configuration.
+// Throws std::invalid_argument for a ring size below 2, because the ring size comes from the
+// logstor_write_buffer_ring_size option.
+static write_buffer_ring_config checked_write_buffer_ring_config(write_buffer_ring_config cfg) {
+    if (cfg.ring_size < 2) {
+        throw std::invalid_argument(fmt::format("logstor_write_buffer_ring_size must be at least 2, got {}", cfg.ring_size));
+    }
+    return cfg;
+}
+
 logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
     : _segment_manager(config.segment_manager_cfg)
-    , _write_buffer(write_buffer_ring_config{
+    , _write_buffer(checked_write_buffer_ring_config(write_buffer_ring_config{
             .buffer_size = _segment_manager.get_segment_size(),
             .flush_sg = config.flush_sg,
-        }, [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
+            .ring_size = config.write_buffer_ring_size,
+            .sync_period_in_us = std::move(config.write_buffer_sync_period_in_us),
+        }), [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
     , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level)) {
 
