@@ -475,7 +475,6 @@ record_sizes measure_record(const schema& s, const mutation& m) {
     const record_header header {
         .key = m.decorated_key(),
         .timestamp = api::new_timestamp(),
-        .table = s.id(),
         .schema_version = s.version(),
     };
     record_sizes sizes {
@@ -962,7 +961,6 @@ private:
         return record_header{
             .key = key,
             .timestamp = api::new_timestamp(),
-            .table = _schema->id(),
             .schema_version = _schema->version(),
         };
     }
