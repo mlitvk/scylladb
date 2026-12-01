@@ -184,7 +184,7 @@ class logstor_single_key_reader : public logstor_reader_base {
         // The permit awaits only while the record is read from the disk, and not while it is
         // decoded and put in the cache, so that the semaphore does not admit readers for CPU work.
         std::optional<reader_permit::awaits_guard> awaits(std::in_place, _permit);
-        auto record = co_await _segment_manager.read(where.guard, where.location);
+        auto record = co_await _segment_manager.read(where.guard, where.location, _table_schema->id());
         awaits.reset();
         if (record.header.key.key() != _dk.key()) [[unlikely]] {
             co_await coroutine::return_exception(key_mismatch_error(_dk.key(), record.header.key.key(), where.location));
@@ -346,7 +346,7 @@ class logstor_range_reader : public logstor_reader_base {
                 if (slot.partition) {
                     continue;
                 }
-                reads.push_back(_segment_manager.read(batch.guard, slot.location).then([&slot] (log_record record) {
+                reads.push_back(_segment_manager.read(batch.guard, slot.location, _table_schema->id()).then([&slot] (log_record record) {
                     slot.record = std::move(record);
                 }));
             }

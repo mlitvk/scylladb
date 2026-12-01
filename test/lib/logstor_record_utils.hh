@@ -100,13 +100,13 @@ inline temporary_buffer<char> copy_chunk(bytes_view chunk) {
     return temporary_buffer<char>(reinterpret_cast<const char*>(chunk.data()), chunk.size());
 }
 
-inline replica::logstor::log_record read_record_at_location(const temporary_buffer<char>& segment, replica::logstor::record_location loc) {
+inline replica::logstor::log_record read_record_at_location(const temporary_buffer<char>& segment, replica::logstor::record_location loc, table_id table) {
     BOOST_REQUIRE_EQUAL(loc.offset + loc.size <= segment.size(), true);
 
     temporary_buffer<char> buf(loc.size);
     std::copy_n(segment.get() + loc.offset, loc.size, buf.get_write());
     auto frame = simple_memory_input_stream(buf.begin(), buf.size());
-    return replica::logstor::ondisk::read_record_frame(frame);
+    return replica::logstor::ondisk::read_record_frame(frame, table);
 }
 
 inline replica::logstor::ondisk::chunk_header_common read_chunk_header_common(const temporary_buffer<char>& buf) {

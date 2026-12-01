@@ -167,9 +167,10 @@ public:
 
     future<> write(mixed_write_buffer& wb);
 
-    // Reads the record at a location from the index. Keep the guard of the location until the
-    // read is complete, so that the segment stays allocated.
-    future<log_record> read(const index_read_guard&, record_location location) noexcept;
+    // Reads the record of `table` at a location from the index. Keep the guard of the location until
+    // the read is complete, so that the segment stays allocated.
+    // The record header on disk does not hold the table, so the read does not check `table`.
+    future<log_record> read(const index_read_guard&, record_location location, table_id table) noexcept;
 
     // Returns the column mappings of the schema versions in the segments of this shard.
     column_mapping_registry& column_mappings() noexcept;

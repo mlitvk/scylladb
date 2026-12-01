@@ -465,7 +465,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_chunk_builder_bytes_writer_writes_the_same
     const auto original_bytes = original.frame_bytes(original_frame);
 
     seastar::simple_memory_input_stream in(reinterpret_cast<const char*>(original_bytes.data()), original_bytes.size());
-    auto parsed = ondisk::try_read_record_frame(in);
+    auto parsed = ondisk::try_read_record_frame(in, [&] (table_schema_version) { return schema->id(); });
     BOOST_REQUIRE(parsed);
     BOOST_REQUIRE_EQUAL(in.size(), 0u);
 
@@ -713,7 +713,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_basic_flushes_records) {
 
     BOOST_REQUIRE_EQUAL(locations.size(), expected.size());
     for (size_t i = 0; i < locations.size(); ++i) {
-        auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(locations[i].segment), locations[i]);
+        auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(locations[i].segment), locations[i], schema->id());
         assert_log_record_matches(schema, read_back, expected[i]);
     }
 }
@@ -763,7 +763,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_flushes_partial_buffer_w
 
     BOOST_REQUIRE_EQUAL(locations.size(), expected.size());
     for (size_t i = 0; i < locations.size(); ++i) {
-        auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(locations[i].segment), locations[i]);
+        auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(locations[i].segment), locations[i], schema->id());
         assert_log_record_matches(schema, read_back, expected[i]);
     }
 }

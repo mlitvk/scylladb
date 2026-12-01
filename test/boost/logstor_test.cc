@@ -348,8 +348,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
         ondisk::write_record_header(out, header);
         BOOST_REQUIRE_EQUAL(out.size(), 0);
         BOOST_REQUIRE_EQUAL(to_hex(bytes_view(reinterpret_cast<const int8_t*>(buf.data()), buf.size())),
-                "1132547698badcfe" "08090a0b0c0d0e0f" "8877665544332211" "00ffeeddccbbaa99"
-                "9887766554433221" "100ffeeddccbbaa9" "706b");
+                "1132547698badcfe" "08090a0b0c0d0e0f" "9887766554433221" "100ffeeddccbbaa9" "706b");
     }
 
     // The CRC covers the fields of chunk_header_common before `crc`, and chunk_header_full_part in a
@@ -439,7 +438,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_round_trip) {
 
         // Read it back and compare.
         seastar::simple_memory_input_stream in(frame.data(), frame.size());
-        auto read_back = ondisk::read_record_frame(in);
+        auto read_back = ondisk::read_record_frame(in, record.header.table);
         BOOST_REQUIRE_EQUAL(in.size(), 0u);
         BOOST_REQUIRE(read_back.header == record.header);
         BOOST_REQUIRE(read_back.header.key.equal(*schema, record.header.key));
@@ -480,7 +479,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_invalid_header) {
         seastar::simple_memory_output_stream out(corrupt.data(), ondisk::record_frame_header_size);
         ser::serializer<ondisk::record_frame_header>::write(out, h);
         seastar::simple_memory_input_stream in(corrupt.data(), corrupt.size());
-        return ondisk::read_record_frame(in);
+        return ondisk::read_record_frame(in, record.header.table);
     };
 
     BOOST_REQUIRE(read_with_header(good).value == record.value);
@@ -515,7 +514,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_parse_record_frame) {
     BOOST_REQUIRE(bytes);
     BOOST_REQUIRE_EQUAL(in.size(), ondisk::record_alignment);
     BOOST_REQUIRE_EQUAL(ondisk::record_frame_size(bytes->header.size(), bytes->value.size()), frame_size);
-    BOOST_REQUIRE(ondisk::read_record_header(bytes->header) == record.header);
+    BOOST_REQUIRE(ondisk::read_record_header(bytes->header, record.header.table) == record.header);
     BOOST_REQUIRE(record_value(bytes->value) == record.value);
 
     seastar::simple_memory_input_stream short_in(frame.data(), frame_size - 1);
@@ -579,12 +578,12 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_header_round_trip) {
     BOOST_REQUIRE_EQUAL(out.size(), 0u);
 
     const bytes_view header_bytes(reinterpret_cast<const int8_t*>(buf.data()), buf.size());
-    auto read_back = ondisk::read_record_header(header_bytes);
+    auto read_back = ondisk::read_record_header(header_bytes, header.table);
     BOOST_REQUIRE(read_back == header);
     BOOST_REQUIRE(read_back.key.equal(*schema, header.key));
     BOOST_REQUIRE(read_back.index_key() == header.index_key());
 
-    BOOST_REQUIRE_THROW(ondisk::read_record_header(header_bytes.substr(0, ondisk::record_header_fixed_size - 1)), std::out_of_range);
+    BOOST_REQUIRE_THROW(ondisk::read_record_header(header_bytes.substr(0, ondisk::record_header_fixed_size - 1), header.table), std::out_of_range);
 }
 
 namespace {
@@ -678,14 +677,18 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_value_decodes_under_another_schema_
     BOOST_REQUIRE_THROW(decode_to_mutation(value, with_added, header, without_mapping), std::runtime_error);
     assert_that(decode_to_mutation(value, schema, header, without_mapping)).is_equal_to(m);
 
-    // A mapping of the version that is registered under another table is not used either.
+    // A mapping of the version that is registered under another table is not used either, because
+    // the record is then a record of that table.
     column_mapping_registry other_table;
     other_table.add(table_id::create_random_id(), header.schema_version, test_registry().find(header.schema_version)->serialized);
-    BOOST_REQUIRE_THROW(decode_to_mutation(value, with_added, header, other_table), std::runtime_error);
+    BOOST_REQUIRE_EXCEPTION(decode_to_mutation(value, with_added, header, other_table), std::runtime_error, [] (const std::runtime_error& e) {
+        return std::string_view(e.what()).contains("decoded with the schema of table");
+    });
 }
 
-// Checks that a value is not decoded with the schema of another table: the table id comes from the
-// header, and the check that used to be inside the canonical_mutation has to hold there.
+// Checks that a value is not decoded with the schema of another table. The record header on disk
+// does not hold the table, so the registry entry of the record's version gives the table, and the
+// check that used to be inside the canonical_mutation has to hold there.
 SEASTAR_THREAD_TEST_CASE(test_logstor_record_value_rejects_the_schema_of_another_table) {
     auto schema = make_multi_column_schema();
     auto other = make_kv_schema();
@@ -693,10 +696,15 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_value_rejects_the_schema_of_another
 
     auto m = make_multi_column_mutation(schema, "pk0", ts);
     auto value = encode_record_value(m);
+    test_registry().add(*schema);
+    // A read of `other` gives the table of `other` to the header.
     auto header = make_header(m, ts);
+    header.table = other->id();
 
     BOOST_REQUIRE(other->id() != schema->id());
-    BOOST_REQUIRE_THROW(decode_to_mutation(value, other, header, test_registry()), std::runtime_error);
+    BOOST_REQUIRE_EXCEPTION(decode_to_mutation(value, other, header, test_registry()), std::runtime_error, [] (const std::runtime_error& e) {
+        return std::string_view(e.what()).contains("decoded with the schema of table");
+    });
     assert_that(decode_to_mutation(value, schema, header, test_registry())).is_equal_to(m);
 }
 
@@ -1164,10 +1172,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_mixed_chunks_report_readable_
     BOOST_REQUIRE(seen_headers[3].key.equal(*schema, expected3.decorated_key()));
 
     BOOST_REQUIRE_EQUAL(seen_locations.size(), 4u);
-    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[0]), schema, test_registry())).is_equal_to(expected0);
-    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[1]), schema, test_registry())).is_equal_to(expected1);
-    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[2]), schema, test_registry())).is_equal_to(expected2);
-    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[3]), schema, test_registry())).is_equal_to(expected3);
+    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[0], schema->id()), schema, test_registry())).is_equal_to(expected0);
+    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[1], schema->id()), schema, test_registry())).is_equal_to(expected1);
+    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[2], schema->id()), schema, test_registry())).is_equal_to(expected2);
+    assert_that(to_mutation(read_record_at_location(segment_copy, seen_locations[3], schema->id()), schema, test_registry())).is_equal_to(expected3);
 
     auto maybe_header = read_chunk_info_from_bytes(segment_copy);
     BOOST_REQUIRE(maybe_header);
@@ -1247,7 +1255,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_a_record_with_an_unk
 }
 
 // Checks that the segment scan fails at a record whose schema version the schema table of its chunk
-// does not list for the record's table.
+// does not list.
 SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_record_of_unlisted_schema_version) {
     auto schema = make_kv_schema();
 
@@ -1255,12 +1263,11 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_record_of_unlisted_s
     wb.append(make_writer(make_log_record(schema, "pk0", "value0", api::timestamp_type(41))));
     wb.append(make_writer(make_log_record(schema, "pk1", "value1", api::timestamp_type(42))));
     const auto sealed = wb.seal(segment_sequence{39});
-    // The second record starts at `second_record`. Its table id follows its token and timestamp,
-    // and its schema version follows the table id.
+    // The second record starts at `second_record`. Its schema version follows its token and
+    // timestamp.
     const auto first_frame_size = ondisk::record_frame_header_size + make_writer(make_log_record(schema, "pk0", "value0", api::timestamp_type(41))).record_size();
     const auto second_record = ondisk::chunk_header_size(segment_kind::mixed) + align_up(first_frame_size, ondisk::record_alignment);
-    const auto table_offset = second_record + ondisk::record_frame_header_size + 2 * sizeof(int64_t);
-    const auto version_offset = table_offset + 2 * sizeof(int64_t);
+    const auto version_offset = second_record + ondisk::record_frame_header_size + 2 * sizeof(int64_t);
 
     auto scan_with_flipped_byte = [&] (size_t offset) {
         auto serialized = copy_chunk(sealed);
@@ -1286,8 +1293,26 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_record_of_unlisted_s
     const auto expected = std::vector<api::timestamp_type>{41};
     // The second record names a version that the table does not list.
     BOOST_REQUIRE(scan_with_flipped_byte(version_offset) == expected);
-    // The second record names a version that the table lists, but for another table.
-    BOOST_REQUIRE(scan_with_flipped_byte(table_offset) == expected);
+}
+
+// Checks that the segment scan gives each record of a mixed chunk with records of two tables the
+// table that the schema table entry of the record's version gives.
+SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_takes_the_table_from_the_schema_table) {
+    auto schema = make_kv_schema();
+    auto other = make_multi_column_schema();
+    BOOST_REQUIRE(other->id() != schema->id());
+
+    chunk_builder wb(64 * 1024, segment_kind::mixed);
+    wb.append(make_writer(make_log_record(schema, "pk0", "value0", api::timestamp_type(71))));
+    wb.append(make_writer(make_log_record(other, "pk1", "value1", api::timestamp_type(72))));
+    wb.append(make_writer(make_log_record(schema, "pk2", "value2", api::timestamp_type(73))));
+    const auto sealed = wb.seal(segment_sequence{69});
+
+    const auto records = scan_buffer_records(copy_chunk(sealed), log_segment_id{9});
+    BOOST_REQUIRE_EQUAL(records.size(), 3u);
+    BOOST_REQUIRE_EQUAL(records[0].record.header.table, schema->id());
+    BOOST_REQUIRE_EQUAL(records[1].record.header.table, other->id());
+    BOOST_REQUIRE_EQUAL(records[2].record.header.table, schema->id());
 }
 
 // Checks that the scan fails, before it gives the chunk, if the schema table does not parse.

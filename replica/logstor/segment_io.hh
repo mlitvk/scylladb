@@ -91,8 +91,7 @@ class scanned_chunk;
 // record frame that does not fit in the rest of the body, which only a corrupt chunk whose CRC
 // matches can hold. The iterator logs a warning at such a frame.
 // An increment of the iterator throws std::runtime_error at a record with an unknown flag, as
-// parse_record_frame() does, or at a record whose schema version the chunk does not list for the
-// record's table.
+// parse_record_frame() does, or at a record whose schema version the chunk does not list.
 class chunk_records {
 public:
     class iterator {

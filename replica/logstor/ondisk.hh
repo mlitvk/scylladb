@@ -211,21 +211,21 @@ struct record_frame_header : fixed_layout {
 static_assert(max_key_size == std::numeric_limits<decltype(record_frame_header::key_size)>::max(),
         "record_frame_header::key_size must hold every key size up to max_key_size");
 
-// A record header starts with the token, the timestamp, the table id and the schema version, as six
-// little-endian 64-bit words. The partition key follows them, in key_size bytes of its internal
-// representation:
+// A record header starts with the token, the timestamp and the schema version, as four little-endian
+// 64-bit words. The partition key follows them, in key_size bytes of its internal representation:
 //
-//   0         8             16           32                 48                 48 + key_size
-//   +---------+-------------+------------+------------------+-------------------+
-//   |  token  |  timestamp  |  table id  |  schema version  |   partition key   |
-//   +---------+-------------+------------+------------------+-------------------+
+//   0         8             16                 32                 32 + key_size
+//   +---------+-------------+------------------+-------------------+
+//   |  token  |  timestamp  |  schema version  |   partition key   |
+//   +---------+-------------+------------------+-------------------+
 //
 // The fixed fields come first so that they are at constant offsets. The key is the only variable
 // part, and the record_frame_header before the record header holds the key size.
+// The record header does not hold the table of the record, because a schema version belongs to one
+// table, and the schema table of the chunk gives the table of each version.
 struct record_header_fixed : fixed_layout {
     dht::token token;
     api::timestamp_type timestamp;
-    table_id table;
     table_schema_version schema_version;
 };
 
@@ -398,7 +398,6 @@ void write_record_header(Output& out, const record_header& h) {
     ser::serializer<record_header_fixed>::write(out, record_header_fixed {
         .token = h.key.token(),
         .timestamp = h.timestamp,
-        .table = h.table,
         .schema_version = h.schema_version,
     });
     for (bytes_view frag : fragment_range(managed_bytes_view(h.key.key().representation()))) {
@@ -407,16 +406,23 @@ void write_record_header(Output& out, const record_header& h) {
 }
 
 // Reads the record header that fills all of `header`, which holds the fixed part and then the
-// partition key. Throws std::out_of_range if `header` is shorter than the fixed part.
-inline record_header read_record_header(bytes_view header) {
+// partition key. The table of the record is `table_of(schema_version)`.
+// Throws std::out_of_range if `header` is shorter than the fixed part, and whatever `table_of` throws.
+template <std::invocable<table_schema_version> TableOf>
+record_header read_record_header(bytes_view header, TableOf&& table_of) {
     seastar::simple_memory_input_stream in(reinterpret_cast<const char*>(header.data()), header.size());
     auto fixed = ser::serializer<record_header_fixed>::read(in);
     return record_header{
         .key = dht::decorated_key(fixed.token, partition_key::from_bytes(header.substr(record_header_fixed_size))),
         .timestamp = fixed.timestamp,
-        .table = fixed.table,
+        .table = table_of(fixed.schema_version),
         .schema_version = fixed.schema_version,
     };
+}
+
+// Reads the record header that fills all of `header`, as a record of `table`.
+inline record_header read_record_header(bytes_view header, table_id table) {
+    return read_record_header(header, [table] (table_schema_version) { return table; });
 }
 
 // A record frame, as write_record_frame() writes it and parse_record_frame() reads it:
@@ -505,9 +511,9 @@ inline std::optional<log_record_bytes_view> parse_record_frame(seastar::simple_m
     };
 }
 
-// Reads a record frame that fills all of `in`, as a record_location gives it. Throws, and leaves
-// `in` as it was, if the frame is invalid or does not fill all of `in`.
-inline log_record read_record_frame(seastar::simple_memory_input_stream& in) {
+// Reads a record frame of `table` that fills all of `in`, as a record_location gives it. Throws, and
+// leaves `in` as it was, if the frame is invalid or does not fill all of `in`.
+inline log_record read_record_frame(seastar::simple_memory_input_stream& in, table_id table) {
     auto rest = in;
     auto bytes = parse_record_frame(rest);
     if (!bytes || rest.size() != 0) [[unlikely]] {
@@ -515,7 +521,7 @@ inline log_record read_record_frame(seastar::simple_memory_input_stream& in) {
     }
     in = rest;
     return log_record {
-        .header = read_record_header(bytes->header),
+        .header = read_record_header(bytes->header, table),
         .value = record_value(bytes->value),
     };
 }
@@ -528,12 +534,13 @@ struct parsed_record_frame {
 };
 
 // Reads the record frame at the start of `in` as parse_record_frame() does, and also reads the
-// record header in the frame. `in` can hold more bytes after the frame, such as the next frames of
-// a chunk body.
-inline std::optional<parsed_record_frame> try_read_record_frame(seastar::simple_memory_input_stream& in) {
-    return parse_record_frame(in).transform([] (const log_record_bytes_view& bytes) {
+// record header in the frame as read_record_header() does with `table_of`. `in` can hold more bytes
+// after the frame, such as the next frames of a chunk body.
+template <std::invocable<table_schema_version> TableOf>
+std::optional<parsed_record_frame> try_read_record_frame(seastar::simple_memory_input_stream& in, TableOf&& table_of) {
+    return parse_record_frame(in).transform([&table_of] (const log_record_bytes_view& bytes) {
         return parsed_record_frame{
-            .header = read_record_header(bytes.header),
+            .header = read_record_header(bytes.header, table_of),
             .bytes = bytes,
         };
     });
@@ -562,8 +569,8 @@ inline std::optional<parsed_record_frame> try_read_record_frame(seastar::simple_
 // The column mapping is a column_mapping in the IDL serialization of idl/mutation.idl.hh. The
 // table holds `count` entries and no bytes after them.
 //
-// Each record of a chunk has a schema version that the schema table lists, with the table id of the
-// record, and a scan checks that.
+// Each record of a chunk has a schema version that the schema table lists, and a scan checks that.
+// The schema table entry of the version gives the table of the record.
 struct schema_table_entry {
     table_id table;
     table_schema_version schema_version;

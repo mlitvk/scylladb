@@ -278,8 +278,9 @@ chunk whose header is durable but whose body was only partly written.
 A record frame holds one record and has these parts, in this order:
 
 - the **frame header**, which gives the sizes of the parts that follow and the flags of the record.
-- the **record header**, which holds the token, the timestamp, the table, the schema version and the
-  partition key.
+- the **record header**, which holds the token, the timestamp, the schema version and the partition
+  key. It does not hold the table, because a schema version belongs to one table (see
+  [Schema Table](#schema-table)).
 - the **record value**, which is the encoded partition.
 - zero padding to a multiple of `ondisk::record_alignment`.
 
@@ -313,6 +314,12 @@ the records of the chunk were written under, once per version, so that a record 
 older version can be decoded (see [Column Mapping Registry](#column-mapping-registry)). The mappings
 are on disk because the schema history in the system tables keeps superseded versions only for a
 while.
+
+Each entry of the table also holds the table of its version, and the record header does not, so a
+segment scan takes the table of each record from the entry of the record's version. A read takes
+the table from its schema. If the record has another schema version, the registry entry of that
+version gives the table, and the read fails if that table is not the table of the schema. The
+registry adds a version under one table only.
 
 The body CRC covers the table. If the table of a chunk that passes the CRC check does not parse,
 lists a mapping that does not parse, or does not list the version of a record of the chunk, the
