@@ -153,8 +153,9 @@ public:
     // the segments that recovery could not give whole to a compaction group.
     future<recovery_summary> do_recovery(recovery_catalog&);
 
-    // The index a record found on disk goes into, or nullptr to drop the record.
-    using index_resolver = std::function<primary_index*(const record_header&)>;
+    // Returns the index that a record found on disk goes into, or nullptr to drop the record. The
+    // arguments are the table and the header of the record.
+    using index_resolver = std::function<primary_index*(table_id, const record_header&)>;
 
     // Rebuilds indexes from the records on disk the way that recovery does. The rebuild scans every
     // segment of the allocated files and offers each record to the index that the resolver names,
