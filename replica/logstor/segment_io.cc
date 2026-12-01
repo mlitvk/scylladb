@@ -141,9 +141,19 @@ void chunk_records::iterator::read_next() {
     const size_t records_size = _chunk->record_bytes().size();
     const size_t record_offset = _chunk->_body_position + (records_size - _records.size());
     const auto segment_id = _chunk->_segment_id;
+    // The schema table entry of the record's version gives the table of the record. Compaction and
+    // the separator take the mapping of the version from the registry, which has the versions that the
+    // schema table lists, so a version that the schema table does not list fails the scan.
+    auto table_of = [&] (table_schema_version schema_version) {
+        auto it = std::ranges::find(_chunk->_schema_table, schema_version, &ondisk::schema_table_entry::schema_version);
+        if (it == _chunk->_schema_table.end()) [[unlikely]] {
+            throw std::runtime_error(fmt::format("The record has schema version {}, which the schema table of its chunk does not list", schema_version));
+        }
+        return it->table;
+    };
     std::optional<ondisk::parsed_record_frame> record;
     try {
-        record = ondisk::try_read_record_frame(_records);
+        record = ondisk::try_read_record_frame(_records, table_of);
     } catch (const std::runtime_error&) {
         std::throw_with_nested(std::runtime_error(fmt::format("Cannot read the record at offset {} of {}", record_offset, segment_id)));
     }
@@ -151,17 +161,6 @@ void chunk_records::iterator::read_next() {
         logstor_logger.warn("Skipped the rest of a chunk of {}: the record frame at offset {} does not fit in the chunk body, which matches its CRC. "
                 "The segment is corrupt; the records from this offset to the end of the chunk are lost.", segment_id, record_offset);
         return;
-    }
-
-    // Compaction and the separator take the mapping of the record's version from the registry, which
-    // has the versions that the schema table lists.
-    const auto& header = record->header;
-    const bool listed = std::ranges::any_of(_chunk->_schema_table, [&] (const ondisk::schema_table_entry& e) {
-        return e.schema_version == header.schema_version && e.table == header.table;
-    });
-    if (!listed) [[unlikely]] {
-        throw std::runtime_error(fmt::format("The record at {} in {} of table {} has schema version {}, which the schema table of its chunk does not list",
-                record_offset, segment_id, header.table, header.schema_version));
     }
 
     logstor_logger.trace("Found record of size {} bytes in {}",

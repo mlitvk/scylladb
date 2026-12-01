@@ -528,7 +528,7 @@ public:
     future<> write(mixed_write_buffer&);
     future<> write_full_segment(full_write_buffer&, logstor_group&, write_source, abort_source* = nullptr);
 
-    future<log_record> read(record_location) noexcept;
+    future<log_record> read(record_location, table_id) noexcept;
 
     column_mapping_registry& column_mappings() noexcept { return _column_mappings; }
     const column_mapping_registry& column_mappings() const noexcept { return _column_mappings; }
@@ -1327,7 +1327,7 @@ void segment_manager_impl::on_move_record(record_location from, record_location 
     _stats.live_record_bytes -= from.size;
 }
 
-future<log_record> segment_manager_impl::read(record_location location) noexcept {
+future<log_record> segment_manager_impl::read(record_location location, table_id table) noexcept {
   try {
     auto holder = _async_gate.hold();
 
@@ -1349,7 +1349,7 @@ future<log_record> segment_manager_impl::read(record_location location) noexcept
     auto buf = temporary_buffer<char>::aligned(file.memory_dma_alignment(), aligned_size);
     auto read = file.dma_read(aligned_offset, buf.get_write(), aligned_size);
 
-    auto parse_record = [this, location] (const temporary_buffer<char>& buf) {
+    auto parse_record = [this, location, table] (const temporary_buffer<char>& buf) {
         if (buf.size() < location.size) [[unlikely]] {
             return make_exception_future<log_record>(std::runtime_error(fmt::format(
                 "Short read of segment {}: got {} bytes of the {} asked for at offset {}",
@@ -1357,7 +1357,7 @@ future<log_record> segment_manager_impl::read(record_location location) noexcept
         }
         _stats.data_bytes_read += location.size;
         auto frame = simple_memory_input_stream(buf.begin(), location.size);
-        return make_ready_future<log_record>(ondisk::read_record_frame(frame));
+        return make_ready_future<log_record>(ondisk::read_record_frame(frame, table));
     };
 
     return read.then([this, location, offset, front, parse_record, file = std::move(file), buf = std::move(buf),
@@ -2708,8 +2708,8 @@ future<> segment_manager::write(mixed_write_buffer& wb) {
     return _impl->write(wb);
 }
 
-future<log_record> segment_manager::read(const index_read_guard&, record_location location) noexcept {
-    return _impl->read(location);
+future<log_record> segment_manager::read(const index_read_guard&, record_location location, table_id table) noexcept {
+    return _impl->read(location, table);
 }
 
 column_mapping_registry& segment_manager::column_mappings() noexcept {

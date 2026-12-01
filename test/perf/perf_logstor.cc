@@ -705,7 +705,7 @@ public:
             on_internal_error(logstor_logger, "key of the dataset is missing from the index");
         }
         auto& where = std::get<primary_index::guarded_location>(*result);
-        co_await _logstor->get_segment_manager().read(where.guard, where.location);
+        co_await _logstor->get_segment_manager().read(where.guard, where.location, _schema->id());
     }
 
     // One DMA read of the size of a record, issued straight to the data file: what a read of a
@@ -871,7 +871,7 @@ public:
     void do_deserialize(unsigned count) {
         for (unsigned i = 0; i < count; ++i) {
             auto in = simple_memory_input_stream(_serialized_record.begin(), _serialized_record.size());
-            ondisk::read_record_frame(in);
+            ondisk::read_record_frame(in, _schema->id());
         }
     }
 
