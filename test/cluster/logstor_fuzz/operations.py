@@ -19,8 +19,10 @@ These operations keep the data of each replica:
   * a tablet migration and a decommission, because they stream the logstor
     segments from the leaving replica.
 
-A removenode rebuilds a replica from one other replica and then repairs it, so
-it needs logstor repair, and a known issue disables it until then.
+A removenode does not keep the data of the removed node.  It rebuilds each
+tablet replica of the removed node on another node, from one other replica that
+can miss an acknowledged write, and then it repairs the new replica.  So the
+repair restores the write quorum of each acknowledged write.
 
 An operation that can make a client request fail runs inside a disruption
 window of each workload (see ``RegisterWorkload.disruption_window``), and the

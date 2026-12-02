@@ -27,8 +27,7 @@ of the node that gets the query.  The checks run in this order:
      not a replica does not hold the key, and that the cache of a node holds
      the same row as its log.
   3. A repair of each table, and a dump that requires all replicas of each key
-     to be equal.  Logstor has no repair yet, so the known issue
-     ``logstor-repair`` skips this step, and the replicas of a key can differ.
+     to be equal.
   4. A restart of all nodes, a dump that requires each replica to hold the
      same state as before the restart, and a second scan at CL=ALL.  A
      difference on one replica is a loss in the recovery of logstor.
