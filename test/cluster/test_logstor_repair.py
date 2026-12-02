@@ -1533,6 +1533,10 @@ async def test_read_repair_converges_divergent_replicas(manager: ScyllaClusterMa
                                        {1: {'v': 'a'}, 2: {'v': 'new'}, 3: Deleted(2000)})
         assert records[1].marker_timestamp == 2000
         assert records[2].marker_timestamp == 2000
+        # Read repair sends the compacted partition, so the row that the deletion covers
+        # is not stored on either node.
+        assert records[3].marker_timestamp is None and records[3].cell_timestamps() == {}, \
+            f"pk 3 keeps the row that its tombstone covers: {records[3]}"
 
         # For pk 1 and pk 2 the reconciled partition equals what node1 already
         # stores, so read repair must not have written to node1 at all.

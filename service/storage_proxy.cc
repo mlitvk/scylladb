@@ -5696,7 +5696,15 @@ public:
 
         // Сalculate differences: iterate over the versions from all the nodes and calculate the difference with the reconciled result.
         for (auto z : std::views::zip(versions, reconciled_partitions)) {
-            const mutation& m = std::get<1>(z).mut;
+            // A logstor replica stores the partition that read repair sends as it is, so the
+            // partition must not keep the data that a tombstone covers. The reconciled partition
+            // keeps such data when the tombstone was merged before the data, and then the records
+            // of the replicas differ although a read gives the same result from each of them.
+            std::optional<mutation> compacted;
+            if (whole_partition_repair) {
+                compacted = std::get<1>(z).mut.compacted();
+            }
+            const mutation& m = compacted ? *compacted : std::get<1>(z).mut;
             size_t replica = 0;
             for (const version& v : std::get<0>(z)) {
                 const auto replica_index = replica++;
