@@ -13,6 +13,7 @@ other way around.
 
 import pytest
 
+from test.cluster.logstor_fuzz import gating
 from test.cluster.logstor_fuzz.gating import base_signatures, case_of, classify, gating_plan, junit_failures
 from test.cluster.logstor_fuzz.known_issues import KnownIssue, KnownIssues
 from test.cluster.logstor_fuzz.results import RunResult, node_log_failure, signature
@@ -63,7 +64,7 @@ def test_tolerate_entry_and_its_validation():
                                        remove_when="w"),))
 
 
-def test_gating_cases():
+def test_gating_cases(monkeypatch):
     assert gating_plan({}) == ([], [])
     cases, _ = gating_plan({"LOGSTOR_FUZZ_GATING": "full"})
     ids = [c.id for c in cases]
@@ -74,8 +75,12 @@ def test_gating_cases():
     # Each pytest worker must make the same cases.
     assert gating_plan(explore) == gating_plan(explore)
     assert len(gating_plan(explore)[0]) == len(gating_plan({"LOGSTOR_FUZZ_GATING": "quick"})[0]) + 3
-    _, uncovered = gating_plan({"LOGSTOR_FUZZ_GATING": "quick", "LOGSTOR_FUZZ_INCLUDE_KNOWN": "logstor-repair"})
-    assert "op:replace_node (logstor-repair)" in uncovered
+    # An item of an unskipped issue that no profile does is uncovered.
+    issue = KnownIssue(id="x", kind="missing-feature", trackers=("SCYLLADB-1",), summary="s",
+                       disables=("op:remove_node", "op:no_such_op"), remove_when="fixed")
+    monkeypatch.setattr(gating, "KnownIssues", lambda include: KnownIssues(include, issues=(issue,)))
+    _, uncovered = gating_plan({"LOGSTOR_FUZZ_GATING": "quick", "LOGSTOR_FUZZ_INCLUDE_KNOWN": "x"})
+    assert uncovered == ["op:no_such_op (x)"]
     only, _ = gating_plan({"LOGSTOR_FUZZ_GATING": "full", "LOGSTOR_FUZZ_GATING_ONLY": "operations-s3-dev"})
     assert [c.id for c in only] == ["operations-s3-dev"]
     # A case that is not in the plan, as on a rerun on the base.
