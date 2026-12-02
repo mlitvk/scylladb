@@ -198,9 +198,11 @@ def test_known_issues_include():
 
 
 def test_profile_include_known():
-    profile = load_profile("workload_only", {"LOGSTOR_FUZZ_INCLUDE_KNOWN": "logstor-repair"})
-    assert profile.include_known == ("logstor-repair",)
-    assert KnownIssues(profile.include_known).enabled("check:repair_and_compare_replicas")
+    issue = KnownIssue(id="x", kind="missing-feature", trackers=("SCYLLADB-1",), summary="s",
+                       disables=("check:repair_and_compare_replicas",), remove_when="fixed")
+    profile = load_profile("workload_only", {"LOGSTOR_FUZZ_INCLUDE_KNOWN": "x"})
+    assert profile.include_known == ("x",)
+    assert KnownIssues(profile.include_known, issues=(issue,)).enabled("check:repair_and_compare_replicas")
 
 
 def test_schedule_is_stable_for_a_seed():
@@ -218,11 +220,13 @@ def test_known_issues_filter_operations():
     from test.cluster.logstor_fuzz.nemesis import enabled_operations
     from test.cluster.logstor_fuzz.operations import FuzzContext
     profile = load_profile("operations", {"LOGSTOR_FUZZ_SEED": "1"})
-    ctx = FuzzContext(manager=None, profile=profile, workloads=[], known=KnownIssues())
+    issue = KnownIssue(id="x", kind="missing-feature", trackers=("SCYLLADB-1",), summary="s",
+                       disables=("op:remove_node", "op:repair"), remove_when="fixed")
+    ctx = FuzzContext(manager=None, profile=profile, workloads=[], known=KnownIssues(issues=(issue,)))
     names = enabled_operations(ctx)
     assert "remove_node" not in names and "repair" not in names
     assert "restart_node" in names
-    ctx = FuzzContext(manager=None, profile=profile, workloads=[], known=KnownIssues(["logstor-repair"]))
+    ctx = FuzzContext(manager=None, profile=profile, workloads=[], known=KnownIssues(["x"], issues=(issue,)))
     assert "remove_node" in enabled_operations(ctx)
     bad = load_profile("operations", {"LOGSTOR_FUZZ_SEED": "1", "LOGSTOR_FUZZ_OPS": "no_such_op"})
     with pytest.raises(ValueError, match="unknown operation"):
@@ -307,9 +311,11 @@ def test_multi_column_items_and_known_issues():
     assert workload_items(profile) == {"schema:multi_column", "workload:column_subset_reads"}
     assert {"schema:multi_column", "workload:column_subset_reads"} <= items_of(profile)
     assert workload_items(load_profile("operations", {"LOGSTOR_FUZZ_SEED": "1"})) == set()
-    # The read-repair issue turns off the subset reads, and keeps the profile.
-    assert apply_known_issues(profile, KnownIssues()).workload.column_subset_read_fraction == 0
-    included = apply_known_issues(profile, KnownIssues(["logstor-read-repair"]))
+    # An issue of the subset reads turns them off, and keeps the profile.
+    subset_issue = KnownIssue(id="x", kind="missing-feature", trackers=("SCYLLADB-1",), summary="s",
+                              disables=("workload:column_subset_reads",), remove_when="fixed")
+    assert apply_known_issues(profile, KnownIssues(issues=(subset_issue,))).workload.column_subset_read_fraction == 0
+    included = apply_known_issues(profile, KnownIssues(["x"], issues=(subset_issue,)))
     assert included.workload.column_subset_read_fraction == profile.workload.column_subset_read_fraction
     schema_issue = KnownIssue(id="x", kind="bug", trackers=("SCYLLADB-1",), summary="s",
                               disables=("schema:multi_column",), remove_when="fixed")
