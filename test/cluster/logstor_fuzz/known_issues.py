@@ -76,28 +76,6 @@ class KnownIssue:
 
 KNOWN_ISSUES: tuple[KnownIssue, ...] = (
     KnownIssue(
-        id="logstor-repair",
-        kind="missing-feature",
-        trackers=("SCYLLADB-2722", "SCYLLADB-3593", "https://github.com/scylladb/scylladb/pull/31126"),
-        summary="Logstor tables have no repair.  A removenode or a replace rebuilds a tablet replica "
-                "from one replica and then repairs it (rebuild_v2), so the new replica can miss "
-                "acknowledged writes, and a quorum can lose a write.  The end check cannot make the "
-                "replicas equal, so it does not require it.",
-        disables=("op:remove_node", "op:replace_node", "op:repair", "check:repair_and_compare_replicas"),
-        remove_when="Full tablet repair of logstor tables is merged (SCYLLADB-2722).",
-    ),
-    KnownIssue(
-        id="logstor-read-repair",
-        kind="missing-feature",
-        trackers=("SCYLLADB-3493",),
-        summary="Read repair sends a diff of the row to a stale replica, and logstor applies only whole "
-                "rows.  Each write of the workload sets all columns with one timestamp, so the diff of a "
-                "read of the whole row is the whole row.  A read of some of the columns gets a whole row "
-                "only because the replica readers return all columns today, which nothing guarantees.",
-        disables=("workload:column_subset_reads",),
-        remove_when="Read repair sends whole rows to logstor replicas (SCYLLADB-3493).",
-    ),
-    KnownIssue(
         id="logstor-full-store-hang",
         kind="bug",
         trackers=("SCYLLADB-6165",),
