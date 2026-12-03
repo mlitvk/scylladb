@@ -5034,7 +5034,7 @@ future<> compaction_group::flush_memtables(std::optional<db::replay_position> po
 }
 
 future<> compaction_group::flush() noexcept {
-    return _logstor_state ? flush_separator() : flush_memtables();
+    return uses_logstor() ? flush_separator() : flush_memtables();
 }
 
 future<> storage_group::flush_memtables() noexcept {
