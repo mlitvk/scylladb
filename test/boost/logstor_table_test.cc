@@ -191,6 +191,32 @@ SEASTAR_TEST_CASE(test_tablet_cleanup_waits_for_a_separator_flush_that_fails) {
     });
 }
 
+// Checks that the stop of a compaction group tries a separator flush again when the flush does not
+// start. The stop discards the separator buffers of the group after the flush, so a stop that goes
+// on after such a flush leaves the record in a kept segment that no group owns. A tablet cleanup
+// stops the compaction groups of the tablet.
+SEASTAR_TEST_CASE(test_tablet_cleanup_tries_a_separator_flush_again_that_does_not_start) {
+    return do_with_cql_env_thread([] (cql_test_env& env) {
+        const auto shard = create_one_tablet_table(env).get();
+        env.execute_cql("INSERT INTO test_ks.tbl (pk, v) VALUES (1, 1)").get();
+        run_on_shard(env, shard, [&env] (replica::database& db) {
+            constexpr std::string_view flush_start_failure = "logstor_fail_separator_flush_start";
+            auto& injector = utils::get_local_injector();
+            auto& table = db.find_column_family("test_ks", "tbl");
+            // The record is in the separator buffer of its group after this wait.
+            table.get_logstor_segment_manager().await_pending_writes().get();
+            // The injection fails one time, so the second attempt of the flush starts.
+            injector.enable(flush_start_failure, true);
+            auto disable = seastar::defer([&injector, flush_start_failure] noexcept { injector.disable(flush_start_failure); });
+
+            table.cleanup_tablet(db, env.get_system_keyspace().local(), locator::tablet_id(0)).get();
+
+            BOOST_REQUIRE_EQUAL(tests::logstor::read_segment_manager_metric("separator_buffer_flushed"), 1);
+            BOOST_REQUIRE_EQUAL(tests::logstor::read_segment_manager_metric("kept_segments"), 0);
+        });
+    }, logstor_test_config());
+}
+
 // Checks that the drop of a table waits for a separator flush that keeps failing. The drop
 // truncates the table before it stops the table, and the truncate flushes the separator.
 SEASTAR_TEST_CASE(test_table_drop_waits_for_a_separator_flush_that_fails) {

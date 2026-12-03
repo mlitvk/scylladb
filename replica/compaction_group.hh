@@ -201,6 +201,8 @@ public:
     // Flushes the memtables of the group. When the table uses logstor, it instead waits until each
     // write that logstor accepted before the call is in a separator buffer, and then it flushes the
     // separator buffers of the group.
+    // The flush of a logstor table tries a failed step again, also a step that does not start, so
+    // it fails only when the table stopped or logstor stops.
     future<> flush() noexcept;
     bool can_flush() const;
     bool needs_flush() const;
@@ -481,6 +483,7 @@ public:
 
     future<> flush_memtables() noexcept;
     // Does what compaction_group::flush() does, for all the compaction groups of the storage group.
+    // Unlike that flush, it fails when a step does not start, so the caller must be able to fail.
     future<> flush() noexcept;
     bool can_flush() const;
     bool needs_flush() const;

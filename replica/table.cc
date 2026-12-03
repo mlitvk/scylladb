@@ -5054,10 +5054,11 @@ future<> compaction_group::flush_memtables(std::optional<db::replay_position> po
 
 future<> compaction_group::flush() noexcept {
     if (uses_logstor()) {
-        co_await flush_to_separator();
-        co_await flush_separator();
+        return get_logstor_compaction_manager().flush_group_separator(as_logstor_group(), [this] {
+            return flush_to_separator();
+        });
     } else {
-        co_await flush_memtables();
+        return flush_memtables();
     }
 }
 

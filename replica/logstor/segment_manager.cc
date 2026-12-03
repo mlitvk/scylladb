@@ -200,6 +200,7 @@ public:
     void notify_segment_wait() noexcept { _driver.notify_segment_wait(); }
 
     future<> flush_separator_buffer(separator_buffer&, logstor_group&) override;
+    future<> flush_group_separator(logstor_group&, noncopyable_function<future<> ()> wait_for_writes) noexcept override;
     future<owned_write_buffer> allocate_separator_buffer() override;
     future<> flush_all_separator_buffers(std::optional<segment_sequence>);
 
@@ -2438,6 +2439,33 @@ future<> compaction_manager_impl::try_write_separator_buffer(separator_buffer& b
     buf.pending_updates.clear();
     if (update_failure) {
         on_internal_error(logstor_logger, fmt::format("Index update of a separator flush of table {} failed: {}", cg.table_id(), update_failure));
+    }
+}
+
+future<> compaction_manager_impl::flush_group_separator(logstor_group& cg, noncopyable_function<future<> ()> wait_for_writes) noexcept {
+    // The retry of flush_separator_buffer() starts only when the flush of a buffer runs. A step of
+    // this function can fail before that, for example at a failed allocation of its coroutine
+    // frame, which futurize_invoke() turns into a failed future.
+    // A flush that the table stop or the logstor stop ended fails here again, and the retry then
+    // reports the stop.
+    separator_flush_retry retry(cg.table_id(), [this, &cg] {
+        return cg.table_stopped() || _sm.stopping();
+    }, _stats.separator_flush_failures);
+
+    while (true) {
+        auto attempt = co_await coroutine::as_future(futurize_invoke(wait_for_writes));
+        if (!attempt.failed()) {
+            attempt = co_await coroutine::as_future(futurize_invoke([&cg] {
+                return cg.flush_separator();
+            }));
+        }
+        if (!attempt.failed()) {
+            co_return;
+        }
+        auto ex = attempt.get_exception();
+        if (!co_await retry.after_failed_step(ex)) {
+            co_await coroutine::return_exception_ptr(std::move(ex));
+        }
     }
 }
 
