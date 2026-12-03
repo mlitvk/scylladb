@@ -1368,6 +1368,10 @@ logstor::compaction_manager& compaction_group_logstor_state::logstor_compaction_
     return _cg->get_logstor_compaction_manager();
 }
 
+future<> compaction_group::flush_to_separator() {
+    return _t._logstor->flush_to_separator();
+}
+
 future<> compaction_group::flush_separator() {
     return _logstor_state->flush_separator();
 }
@@ -1876,11 +1880,9 @@ future<utils::chunked_vector<sstables::shared_sstable>> table::take_sstable_set_
 }
 
 future<utils::chunked_vector<logstor::segment_snapshot>> table::take_logstor_snapshot(dht::token_range tr) {
-    co_await _logstor->flush_to_separator();
-
     utils::chunked_vector<logstor::segment_snapshot> snp;
     for (auto& sg : storage_groups_for_token_range(tr)) {
-        co_await sg->flush_separator();
+        co_await sg->flush();
 
         auto deletion_guard = co_await get_sstable_list_permit();
 
@@ -5034,7 +5036,12 @@ future<> compaction_group::flush_memtables(std::optional<db::replay_position> po
 }
 
 future<> compaction_group::flush() noexcept {
-    return uses_logstor() ? flush_separator() : flush_memtables();
+    if (uses_logstor()) {
+        co_await flush_to_separator();
+        co_await flush_separator();
+    } else {
+        co_await flush_memtables();
+    }
 }
 
 future<> storage_group::flush_memtables() noexcept {
@@ -5043,9 +5050,14 @@ future<> storage_group::flush_memtables() noexcept {
     }
 }
 
-future<> storage_group::flush_separator() noexcept {
-    for (auto& cg : compaction_groups_immediate()) {
-        co_await cg->flush_separator();
+future<> storage_group::flush() noexcept {
+    if (uses_logstor()) {
+        co_await _main_cg->flush_to_separator();
+        for (auto& cg : compaction_groups_immediate()) {
+            co_await cg->flush_separator();
+        }
+    } else {
+        co_await flush_memtables();
     }
 }
 
