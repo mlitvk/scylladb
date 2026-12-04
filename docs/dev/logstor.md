@@ -175,6 +175,58 @@ compaction reclaims them.
 A write counts in the live record bytes of a group only after the separator moves it into a segment
 of the group.
 
+## Space Level
+
+A shard rejects the writes to logstor tables before its store is full, because compaction needs
+free segments to reclaim the space of the dead records. When the store is full, a write waits for a
+segment that compaction cannot free.
+
+**The level.** `logstor_critical_disk_utilization_level` (0.9 by default, live update) is the
+fraction of the usable capacity `C` of a shard that the live records may take. `C` is the
+configured segments less the compaction reserve of the segment pool, times the segment size
+(`segment_manager::usable_capacity()`), because the writes and the separator cannot take the
+reserve. The space utilization is the live record bytes `L` divided by `C`
+(`segment_manager::space_utilization()`). A level of 1 disables the check. A level outside (0, 1]
+fails the start, and a live update to such a level keeps the last level.
+
+**The check.** `logstor::do_write()` rejects a write when its frame would take `L` above
+`level * C`. The write fails with `replica::critical_disk_utilization_exception`, the error of node
+critical disk utilization mode, so the client gets a `WriteFailure` with the reason
+`SCYLLA_CRITICAL_DISK_UTILIZATION`. The check also counts the frames of the writes that passed it
+and are not in the index yet (`_pending_bytes`). Without them, many writes that start together near
+the level could all pass, because `L` grows only at the index insert. An overwrite counts at its
+full frame size and a delete is rejected too, because the check does not look up the old record.
+Every logstor write goes through the check, the writes of a repair too. A stream of a tablet and
+recovery add records without the check.
+
+**Why 0.9.** A compaction of `n` segments whose mean utilization is `u` writes about `n * u`
+segments, so it frees a segment only when `u < 1 - 1/n`. With batches of at most 32 segments, a
+level above about 0.95 leaves compaction nothing to reclaim. Compaction picks the least utilized
+segments of a group, so at a utilization of `U` some group has a batch with a mean of at most `U`.
+At 0.9 a batch of 32 segments writes 29 and frees 32. The level also leaves room for the packing
+loss: a full segment ends when the next frame does not fit, so it can lose up to one frame. With
+frames of size `f` the bound is about `u < (1 - 1/n) * (1 - f/S)`, so the level of 0.9 prevents a
+full store for frames of up to about 9 KiB at the default segment size. With larger frames the
+store can fill under the level.
+
+**Logs and metrics.** The shard logs a warning when it starts to reject writes, and an info line
+when `L` is 1% of `C` under the limit again. The `writes_rejected_space` metric counts the rejected
+writes, and `write_failures` does not count them. A recovery that ends over the level, for example
+after a restart with a lower level, logs a warning, and the shard rejects writes from the first one.
+
+**The cluster.** A shard over the level affects the cluster as a node in critical disk utilization
+mode does:
+
+- A write that reaches its consistency level on the other replicas succeeds, and the coordinator
+  keeps a hint for the replica that rejected it. The hint replays when the shard is under the level
+  again.
+- A write that cannot reach its consistency level without the shard fails with `WriteFailure`.
+- A read that needs a read repair into the shard fails, and so does a repair of a range of the
+  shard.
+
+The shard stays over the level until its live records shrink: a truncate, a drop of a table, or a
+tablet that migrates away.
+
 ## Measuring Performance
 
 Two tests measure the cost of a logstor operation on one node, at two levels.
