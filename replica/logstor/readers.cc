@@ -413,7 +413,7 @@ class logstor_range_reader : public logstor_reader_base {
     std::optional<partition_batch> collect_batch(size_t max_entries) {
         std::vector<batch_slot> slots;
         slots.reserve(max_entries);
-        auto index_batch = _scan.next_batch(max_entries, [&] (const primary_index::scanned_entry& entry) {
+        auto visit = [&] (const primary_index::scanned_entry& entry) {
             batch_slot slot{.location = entry.entry().location};
             if (_use_cache) {
                 if (auto cached = entry.read_cached(*_table_schema)) {
@@ -421,9 +421,18 @@ class logstor_range_reader : public logstor_reader_base {
                 }
             }
             slots.push_back(std::move(slot));
-        });
+        };
+        auto index_batch = _scan.next_batch(max_entries, visit);
         if (!index_batch) {
             return std::nullopt;
+        }
+        // The reader sorts each token run as a whole, so it takes the rest of a run that the batch
+        // ends inside. The batches follow each other with no yield, so the guard of the first batch
+        // keeps the locations of all of them readable.
+        while (index_batch->ends_inside_run) {
+            auto rest = _scan.next_batch(max_entries, visit);
+            index_batch->last_token = rest->last_token;
+            index_batch->ends_inside_run = rest->ends_inside_run;
         }
 
         return partition_batch{
