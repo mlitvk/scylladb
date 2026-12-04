@@ -12,10 +12,12 @@
 
 #include "replica/logstor/logstor.hh"
 #include <algorithm>
+#include <deque>
 #include <queue>
 #include <vector>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/when_all.hh>
+#include <seastar/coroutine/try_future.hh>
 #include "mutation/mutation_fragment.hh"
 #include "query/query-request.hh"
 #include "readers/forwardable.hh"
@@ -23,6 +25,7 @@
 #include "replica/logstor/record_value.hh"
 #include "replica/logstor/segment_manager.hh"
 #include "replica/logstor/single_row_partition.hh"
+#include "utils/overloaded_functor.hh"
 
 namespace replica::logstor {
 
@@ -262,6 +265,17 @@ public:
 };
 
 class logstor_range_reader : public logstor_reader_base {
+    // The entries that one batch takes from the scan, and so the records that the reader reads at
+    // the same time: a scan holds at most this many partitions ahead of its buffer. A token run
+    // that is longer than a batch is a long run, which the reader reads in key passes.
+    static constexpr size_t read_ahead_entries = 10;
+
+    // The most memory that the keys of one key pass of a long run take. Each key pass reads every
+    // record of the run, so the run costs one more pass for each such amount of key memory. The
+    // limit holds the keys of tens of thousands of short partition keys, and it is small next to
+    // the memory of a read semaphore.
+    static constexpr size_t key_pass_memory_limit = 4 * 1024 * 1024;
+
     segment_manager& _segment_manager;
     const primary_index& _index;
     dht::partition_range _pr;
@@ -284,11 +298,40 @@ class logstor_range_reader : public logstor_reader_base {
 
     struct partition_batch {
         std::vector<batch_slot> slots;
-        // Keeps the locations of the slots readable until the batch is read.
-        index_read_guard guard;
+        // Keeps the locations of the slots readable until the batch is read. A batch whose slots
+        // all hold a partition from the cache can have no guard.
+        std::optional<index_read_guard> guard;
         dht::token first_token;
         dht::token last_token;
+        // The batch holds only the first entries of a long run.
+        bool ends_inside_run;
     };
+
+    // A key of a long run, with its index key for the lookup of its record.
+    struct run_key {
+        dht::decorated_key key;
+        primary_index_key index_key;
+    };
+
+    // The read of a long run. The index orders the keys of a token by their hash, and the reader
+    // must give them in ring order, so the reader reads the run in key passes.
+    // A key pass reads every record of the run, and keeps the smallest keys that are in the
+    // partition range, are greater than the keys of the previous passes, and fit in
+    // key_pass_memory_limit. The reader then looks up the records of these keys and reads them,
+    // a batch at a time. A run whose keys fit in the limit takes one key pass.
+    struct long_run {
+        dht::token token;
+        // The keys of the last key pass that the reader did not read yet, in ring order.
+        std::deque<run_key> keys;
+        // The memory of `keys`, and its charge.
+        size_t keys_memory_usage;
+        reader_permit::resource_units keys_memory;
+        // The greatest key of the last key pass. The next key pass keeps only greater keys.
+        std::optional<dht::decorated_key> last_key;
+        // The run has keys after the keys of the last key pass, which need another pass.
+        bool needs_key_pass;
+    };
+    std::optional<long_run> _long_run;
 
     static dht::token_range partition_range_to_token_range(const dht::partition_range& pr) {
         using token_range_bound = dht::token_range::bound;
@@ -318,17 +361,11 @@ class logstor_range_reader : public logstor_reader_base {
         return pending_partition{std::move(key), std::move(partition), std::move(memory)};
     }
 
-    // Reads the records the cache did not have, filling each slot in place so that the batch
-    // keeps the index order the scan produced. A range read does not populate the cache: a
-    // scan would pull a whole table through it and evict what the point reads rely on.
-    // The records are all read first and then decoded, so that the permit awaits only while
-    // the reads are in flight, and not while a record is decoded.
-    future<std::vector<pending_partition>> read_partitions_for_batch(partition_batch& batch) {
-        auto& slots = batch.slots;
-
-        // The records are charged in one call until all of them are decoded, so a record decoded
-        // early stays charged next to its partition until then. The charge can fail, so it is made
-        // before the first read starts: a read in flight must not be abandoned.
+    // Reads the record of each slot that has no partition into the slot, all at the same time.
+    // Returns the charge for the bytes of the records. The charge can fail, so it is made before
+    // the first read starts, because a read in flight must not be abandoned.
+    // The caller must give a guard if a slot has no partition.
+    future<reader_permit::resource_units> read_records(const index_read_guard* guard, std::vector<batch_slot>& slots) {
         size_t record_bytes = 0;
         for (const auto& slot : slots) {
             if (!slot.partition) {
@@ -337,22 +374,30 @@ class logstor_range_reader : public logstor_reader_base {
         }
         auto record_memory = _permit.consume_memory(record_bytes);
 
-        {
-            auto awaits = reader_permit::awaits_guard(_permit);
-            std::vector<future<>> reads;
-            reads.reserve(slots.size());
-
-            for (auto& slot : slots) {
-                if (slot.partition) {
-                    continue;
-                }
-                reads.push_back(_segment_manager.read(batch.guard, slot.location).then([&slot] (log_record record) {
-                    slot.record = std::move(record);
-                }));
+        auto awaits = reader_permit::awaits_guard(_permit);
+        std::vector<future<>> reads;
+        reads.reserve(slots.size());
+        for (auto& slot : slots) {
+            if (slot.partition) {
+                continue;
             }
-
-            co_await when_all_succeed(reads.begin(), reads.end());
+            reads.push_back(_segment_manager.read(*guard, slot.location).then([&slot] (log_record record) {
+                slot.record = std::move(record);
+            }));
         }
+        co_await when_all_succeed(reads.begin(), reads.end());
+        co_return record_memory;
+    }
+
+    // Reads the records the cache did not have, and returns the partitions of the batch in the
+    // order of its slots. A range read does not populate the cache: a scan would pull a whole
+    // table through it and evict what the point reads rely on.
+    // The records are all read first and then decoded, so that the permit awaits only while
+    // the reads are in flight, and not while a record is decoded.
+    future<std::vector<pending_partition>> read_partitions_for_batch(partition_batch& batch) {
+        auto& slots = batch.slots;
+        // A record decoded early stays charged next to its partition until all are decoded.
+        auto record_memory = co_await read_records(batch.guard ? &*batch.guard : nullptr, slots);
 
         std::vector<pending_partition> partitions;
         partitions.reserve(slots.size());
@@ -413,7 +458,7 @@ class logstor_range_reader : public logstor_reader_base {
     std::optional<partition_batch> collect_batch(size_t max_entries) {
         std::vector<batch_slot> slots;
         slots.reserve(max_entries);
-        auto visit = [&] (const primary_index::scanned_entry& entry) {
+        auto index_batch = _scan.next_batch(max_entries, [&] (const primary_index::scanned_entry& entry) {
             batch_slot slot{.location = entry.entry().location};
             if (_use_cache) {
                 if (auto cached = entry.read_cached(*_table_schema)) {
@@ -421,18 +466,9 @@ class logstor_range_reader : public logstor_reader_base {
                 }
             }
             slots.push_back(std::move(slot));
-        };
-        auto index_batch = _scan.next_batch(max_entries, visit);
+        });
         if (!index_batch) {
             return std::nullopt;
-        }
-        // The reader sorts each token run as a whole, so it takes the rest of a run that the batch
-        // ends inside. The batches follow each other with no yield, so the guard of the first batch
-        // keeps the locations of all of them readable.
-        while (index_batch->ends_inside_run) {
-            auto rest = _scan.next_batch(max_entries, visit);
-            index_batch->last_token = rest->last_token;
-            index_batch->ends_inside_run = rest->ends_inside_run;
         }
 
         return partition_batch{
@@ -440,19 +476,26 @@ class logstor_range_reader : public logstor_reader_base {
             .guard = std::move(index_batch->guard),
             .first_token = index_batch->first_token,
             .last_token = index_batch->last_token,
+            .ends_inside_run = index_batch->ends_inside_run,
         };
     }
 
-    // Takes the next batch of entries from the scan, which may span many tokens, and queues their
-    // partitions in ring order. Returns false when the scan has no more entries.
+    // Queues the partitions of the next batch in ring order. Returns false when the scan has no
+    // more entries.
     future<bool> load_next_batch() {
-        // The entries one batch takes from the scan, and so the records read from their segments
-        // concurrently: a scan holds at most this many partitions ahead of its buffer.
-        static constexpr size_t read_ahead_entries = 10;
+        if (_long_run) {
+            co_await coroutine::try_future(load_next_long_run_batch());
+            co_return true;
+        }
 
         auto batch = collect_batch(read_ahead_entries);
         if (!batch) {
             co_return false;
+        }
+        if (batch->ends_inside_run) {
+            // The key passes read the run again from its start, so the batch is not needed.
+            start_long_run(batch->last_token);
+            co_return true;
         }
 
         auto partitions = co_await read_partitions_for_batch(*batch);
@@ -466,6 +509,141 @@ class logstor_range_reader : public logstor_reader_base {
             _pending.push(std::move(p));
         }
         co_return true;
+    }
+
+    // Starts the read of the long run of `token`, and moves the scan to the tokens after it.
+    void start_long_run(dht::token token) {
+        _long_run.emplace(long_run{
+            .token = token,
+            .keys_memory_usage = 0,
+            .keys_memory = _permit.consume_memory(0),
+            .needs_key_pass = true,
+        });
+        const auto range = partition_range_to_token_range(_pr);
+        _scan = _index.scan(dht::token_range(dht::token_range::bound(token, false), range.end()));
+    }
+
+    // Queues the partitions of the next keys of the long run, after a key pass when no key is
+    // left. Ends the long run when the run has no more keys.
+    future<> load_next_long_run_batch() {
+        auto& run = *_long_run;
+        if (run.keys.empty()) {
+            if (!run.needs_key_pass) {
+                _long_run.reset();
+                co_return;
+            }
+            co_await coroutine::try_future(run_key_pass());
+            co_return;
+        }
+
+        auto batch = look_up_run_keys();
+        auto partitions = co_await coroutine::try_future(read_partitions_for_batch(batch));
+        for (auto& p : partitions) {
+            _pending.push(std::move(p));
+        }
+    }
+
+    // Takes the next keys of the long run, at most one batch of them, and returns their slots in
+    // ring order. A key that the index does not hold any more has no slot.
+    // The lookups run with no yield between them, so the guard of the first lookup keeps all the
+    // locations readable.
+    partition_batch look_up_run_keys() {
+        auto& run = *_long_run;
+        partition_batch batch{
+            .first_token = run.token,
+            .last_token = run.token,
+            .ends_inside_run = false,
+        };
+        batch.slots.reserve(read_ahead_entries);
+        for (size_t i = 0; i < read_ahead_entries && !run.keys.empty(); ++i) {
+            auto key = std::move(run.keys.front());
+            run.keys.pop_front();
+            run.keys_memory_usage -= run_key_memory_usage(key.key);
+            auto lookup = _index.lookup_for_read(key.index_key, *_table_schema, _use_cache);
+            if (!lookup) {
+                continue;
+            }
+            std::visit(overloaded_functor{
+                [&] (keyed_single_row_partition& cached) {
+                    batch.slots.push_back(batch_slot{.partition = make_pending(std::move(cached.key), std::move(cached.partition))});
+                },
+                [&] (primary_index::guarded_location& found) {
+                    batch.slots.push_back(batch_slot{.location = found.location});
+                    if (!batch.guard) {
+                        batch.guard = std::move(found.guard);
+                    }
+                },
+            }, *lookup);
+        }
+        run.keys_memory.reset_to(reader_resources::with_memory(run.keys_memory_usage));
+        return batch;
+    }
+
+    // Runs one key pass over the long run, and sets the keys that the reader reads next.
+    future<> run_key_pass() {
+        auto& run = *_long_run;
+        const auto cmp = dht::ring_position_comparator(*_schema);
+        const auto key_less = [&] (const run_key& a, const run_key& b) { return cmp(a.key, b.key) < 0; };
+
+        // A max-heap of the keys that the pass keeps.
+        std::vector<run_key> kept;
+        size_t kept_memory_usage = 0;
+        auto kept_memory = _permit.consume_memory(0);
+        // The smallest key that the pass dropped. All the keys that the pass keeps are smaller.
+        std::optional<dht::decorated_key> dropped;
+        size_t record_count = 0;
+
+        auto scan = _index.scan(dht::token_range::make_singular(run.token));
+        while (true) {
+            std::vector<batch_slot> slots;
+            std::vector<primary_index_key> index_keys;
+            auto batch = scan.next_batch(read_ahead_entries, [&] (const primary_index::scanned_entry& entry) {
+                slots.push_back(batch_slot{.location = entry.entry().location});
+                index_keys.push_back(entry.key());
+            });
+            if (!batch) {
+                break;
+            }
+            auto record_memory = co_await coroutine::try_future(read_records(&batch->guard, slots));
+            record_count += slots.size();
+
+            for (size_t i = 0; i < slots.size(); ++i) {
+                auto& key = slots[i].record->header.key;
+                if ((run.last_key && cmp(key, *run.last_key) <= 0)
+                        || (dropped && cmp(key, *dropped) >= 0)
+                        || !_pr.contains(dht::ring_position(key), cmp)) {
+                    continue;
+                }
+                kept_memory_usage += run_key_memory_usage(key);
+                kept.push_back(run_key{.key = std::move(key), .index_key = index_keys[i]});
+                std::ranges::push_heap(kept, key_less);
+                while (kept_memory_usage > key_pass_memory_limit && kept.size() > 1) {
+                    std::ranges::pop_heap(kept, key_less);
+                    kept_memory_usage -= run_key_memory_usage(kept.back().key);
+                    dropped = std::move(kept.back().key);
+                    kept.pop_back();
+                }
+            }
+            kept_memory.reset_to(reader_resources::with_memory(kept_memory_usage));
+        }
+
+        std::ranges::sort_heap(kept, key_less);
+        if (!kept.empty()) {
+            run.last_key = kept.back().key;
+        }
+        run.needs_key_pass = dropped.has_value();
+        run.keys = std::deque<run_key>(std::make_move_iterator(kept.begin()), std::make_move_iterator(kept.end()));
+        run.keys_memory_usage = kept_memory_usage;
+        run.keys_memory = std::move(kept_memory);
+
+        tracing::trace(_trace_state,
+                "logstor_range_reader: key pass over {} records of the token run of {} kept {} keys",
+                record_count, run.token, run.keys.size());
+    }
+
+    // Returns the memory that a key of a long run takes while the reader keeps it.
+    static size_t run_key_memory_usage(const dht::decorated_key& key) {
+        return sizeof(run_key) + key.key().external_memory_usage();
     }
 
 public:
@@ -513,6 +691,7 @@ public:
         _pr = pr;
         _scan = _index.scan(partition_range_to_token_range(_pr));
         _pending = {};
+        _long_run.reset();
         drop_partition();
         return make_ready_future<>();
     }
