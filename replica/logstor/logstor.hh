@@ -9,6 +9,7 @@
 
 #include <seastar/core/future.hh>
 #include <seastar/core/temporary_buffer.hh>
+#include <limits>
 #include <map>
 #include <seastar/core/scheduling.hh>
 #include "db/cache_tracker.hh"
@@ -24,6 +25,7 @@
 #include "mutation/mutation.hh"
 #include "dht/decorated_key.hh"
 #include "utils/serialized_action.hh"
+#include "utils/updateable_value.hh"
 
 class frozen_mutation;
 
@@ -36,6 +38,10 @@ extern seastar::logger logstor_logger;
 struct logstor_config {
     segment_manager_config segment_manager_cfg;
     seastar::scheduling_group flush_sg;
+    // The fraction of segment_manager::usable_capacity() that the live records may take. Above it,
+    // a write fails with critical_disk_utilization_exception. The value must be in (0, 1], and 1
+    // disables the check.
+    utils::updateable_value<double> critical_disk_utilization_level{1.0};
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.
@@ -52,11 +58,25 @@ class logstor {
 
     struct stats {
         uint64_t write_failures{0};
+        uint64_t writes_rejected_space{0};
     };
 
     segment_manager _segment_manager;
     write_buffer_ring _write_buffer;
     cache_tracker _cache_tracker;
+    // The live record bytes that the space level allows. A write fails when its frame would take
+    // the live records and the pending frames above this limit.
+    uint64_t _space_limit{std::numeric_limits<uint64_t>::max()};
+    // The frame sizes of the writes that passed the space check and are not in the index yet. The
+    // live record bytes do not count these frames, so without them many writes in flight could
+    // pass the check together and take the live records above the limit.
+    uint64_t _pending_bytes{0};
+    // Set when the shard rejects a write for space, and cleared when the live records are 1% of
+    // the usable capacity under the limit, so that a shard at the limit logs one warning, not one
+    // for each write.
+    bool _over_space_level{false};
+    utils::updateable_value<double> _space_level;
+    utils::observer<double> _space_level_observer;
     seastar::metrics::metric_groups _metrics;
     stats _stats;
     seastar::gate _async_gate;
@@ -127,6 +147,19 @@ private:
 
     future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
             write_target target, db::timeout_clock::time_point timeout);
+
+    // Sets the space limit to `level` of the usable capacity.
+    // Returns false and changes nothing when `level` is not in (0, 1].
+    bool set_space_level(double level) noexcept;
+
+    // Counts a write that the space level rejects, and logs a warning when the shard starts to
+    // reject writes.
+    void note_over_space_level() noexcept;
+
+    // Logs that the shard accepts writes again when the live records are under the limit by 1% of
+    // the usable capacity, so that a shard at the limit does not log for each write.
+    // The caller must call it only when the shard rejected a write for space before.
+    void check_under_space_level() noexcept;
 };
 
 } // namespace logstor

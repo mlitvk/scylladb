@@ -46,6 +46,7 @@
 #include "replica/logstor/segment_file.hh"
 #include "replica/logstor/segment_io.hh"
 #include "replica/database.hh"
+#include "replica/exceptions.hh"
 #include "schema/schema_builder.hh"
 #include "schema/schema_registry.hh"
 #include "data_dictionary/user_types_metadata.hh"
@@ -1881,6 +1882,187 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_and_separator_flush) {
     auto actual = read_mutation(ls, schema, cg.logstor_index(), key, schema->full_slice()).get();
     BOOST_REQUIRE(actual);
     assert_that(*actual).is_equal_to(expected);
+}
+
+// A started store of the default test geometry with one group, whose space level the test changes
+// through `level`.
+class space_level_test_store {
+public:
+    schema_ptr schema = make_kv_schema();
+    tmpdir dir;
+    shared_logstor_cache cache;
+    utils::updateable_value_source<double> level;
+    logstor ls;
+    std::optional<test_logstor_group> cg;
+    // The value of each record, so that all records have the same frame size.
+    sstring value = sstring(3900, 'v');
+    int next_key = 0;
+
+    explicit space_level_test_store(double initial_level)
+        : level(initial_level)
+        , ls(make_test_logstor_config(dir.path(), logstor_params{
+                .critical_disk_utilization_level = utils::updateable_value<double>(level),
+            }), cache.shared_tracker) {
+        test_recovery_catalog no_tables;
+        ls.do_recovery(no_tables).get();
+        ls.start().get();
+        cg.emplace(schema, ls);
+    }
+
+    // Moves the records of the group to its own segments before it destroys the group, as the stop
+    // of a table does, because the separator must not write to a destroyed group.
+    ~space_level_test_store() {
+        ls.flush_to_separator().get();
+        cg->flush_separator().get();
+        cg.reset();
+        ls.stop().get();
+    }
+
+    segment_manager& sm() {
+        return ls.get_segment_manager();
+    }
+
+    future<> write(int key, sstring v) {
+        return ls.write(make_kv_mutation(schema, fmt::format("key{:06}", key), std::move(v)), write_target(&*cg, {}), db::no_timeout);
+    }
+
+    future<> write_new_key() {
+        return write(next_key++, value);
+    }
+
+    // Writes new keys until a write fails, and returns the failure.
+    std::exception_ptr write_until_rejected() {
+        for (;;) {
+            BOOST_REQUIRE_LT(next_key, 100000);
+            auto f = write_new_key();
+            f.wait();
+            if (f.failed()) {
+                return std::move(f).get_exception();
+            }
+        }
+    }
+
+    // Writes new keys while the live records take at most `bytes`.
+    void write_while_at_most(uint64_t bytes) {
+        while (sm().live_record_bytes() <= bytes) {
+            write_new_key().get();
+        }
+    }
+
+    // Returns the frame size of each record of the test, from the live records that it wrote.
+    uint64_t frame_size() {
+        BOOST_REQUIRE_GT(next_key, 0);
+        return sm().live_record_bytes() / next_key;
+    }
+};
+
+// Returns the failure of `f`. The future must fail.
+static std::exception_ptr failure_of(future<> f) {
+    f.wait();
+    BOOST_REQUIRE(f.failed());
+    return std::move(f).get_exception();
+}
+
+static bool is_space_rejection(std::exception_ptr ep) {
+    auto* ex = try_catch<replica::critical_disk_utilization_exception>(ep);
+    return ex && std::string_view(ex->what()).find("logstor store at") != std::string_view::npos;
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_usable_capacity_leaves_out_the_compaction_reserve) {
+    space_level_test_store store(1.0);
+    const logstor_params params;
+    const uint64_t segment_count = params.disk_size / params.segment_size;
+    BOOST_REQUIRE_EQUAL(store.sm().usable_capacity(), (segment_count - compaction_segment_reserve) * params.segment_size);
+    BOOST_REQUIRE_EQUAL(store.sm().space_utilization(), 0.0);
+
+    store.write_new_key().get();
+    BOOST_REQUIRE_EQUAL(store.sm().space_utilization(), double(store.sm().live_record_bytes()) / store.sm().usable_capacity());
+}
+
+// Checks that a write that would take the live records above the space level fails with the
+// critical disk utilization error, that an overwrite fails too and leaves the old value, and that
+// a truncate brings the shard back under the level.
+SEASTAR_THREAD_TEST_CASE(test_logstor_rejects_a_write_over_the_space_level) {
+    space_level_test_store store(0.5);
+    const uint64_t limit = store.sm().usable_capacity() / 2;
+
+    auto ep = store.write_until_rejected();
+    BOOST_REQUIRE(is_space_rejection(ep));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 1);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "write_failures"), 0);
+    // The rejected key is not in the index, so the live records are those of the other keys.
+    --store.next_key;
+    BOOST_REQUIRE_LE(store.sm().live_record_bytes(), limit);
+    BOOST_REQUIRE_GT(store.sm().live_record_bytes() + store.frame_size(), limit);
+
+    auto key = make_kv_mutation(store.schema, "key000000", "").decorated_key();
+    BOOST_REQUIRE(is_space_rejection(failure_of(store.write(0, sstring(store.value.size(), 'w')))));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 2);
+    auto old = read_mutation(store.ls, store.schema, store.cg->logstor_index(), key, store.schema->full_slice()).get();
+    BOOST_REQUIRE(old);
+    assert_that(*old).is_equal_to(make_kv_mutation(store.schema, "key000000", store.value));
+
+    store.cg->logstor_index().clear().get();
+    BOOST_REQUIRE_EQUAL(store.sm().live_record_bytes(), 0);
+    store.write(0, sstring(store.value.size(), 'w')).get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 2);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_space_level_applies_a_live_update) {
+    space_level_test_store store(1.0);
+    const uint64_t capacity = store.sm().usable_capacity();
+
+    store.write_while_at_most(capacity / 2);
+    store.level.set(0.5);
+    BOOST_REQUIRE(is_space_rejection(failure_of(store.write_new_key())));
+
+    store.level.set(0.9);
+    store.write_new_key().get();
+
+    // A level outside (0, 1] is ignored, and the level before it stays in effect.
+    store.level.set(0);
+    store.write_new_key().get();
+    store.level.set(1.5);
+    store.write_new_key().get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 1);
+}
+
+SEASTAR_THREAD_TEST_CASE(test_logstor_rejects_a_space_level_outside_the_range_at_start) {
+    for (double level : {0.0, -0.5, 1.5}) {
+        tmpdir dir;
+        shared_logstor_cache cache;
+        BOOST_REQUIRE_THROW(logstor(make_test_logstor_config(dir.path(), logstor_params{
+                .critical_disk_utilization_level = utils::updateable_value<double>(level),
+            }), cache.shared_tracker), exceptions::configuration_exception);
+    }
+}
+
+// Checks that the writes in flight count against the space level: many writes that start together
+// near the level must not take the live records above it, although no write is in the index when
+// the others check the level.
+SEASTAR_THREAD_TEST_CASE(test_logstor_space_level_counts_the_writes_in_flight) {
+    space_level_test_store store(0.5);
+    const uint64_t limit = store.sm().usable_capacity() / 2;
+    const size_t parallel_writes = 64;
+
+    store.write_new_key().get();
+    const uint64_t frame_size = store.frame_size();
+    store.write_while_at_most(limit - parallel_writes / 2 * frame_size);
+
+    std::vector<future<>> writes;
+    for (size_t i = 0; i < parallel_writes; ++i) {
+        writes.push_back(store.write_new_key());
+    }
+    size_t rejected = 0;
+    for (auto& f : when_all(writes.begin(), writes.end()).get()) {
+        if (f.failed()) {
+            BOOST_REQUIRE(is_space_rejection(std::move(f).get_exception()));
+            ++rejected;
+        }
+    }
+    BOOST_REQUIRE_GT(rejected, 0);
+    BOOST_REQUIRE_LT(rejected, parallel_writes);
+    BOOST_REQUIRE_LE(store.sm().live_record_bytes(), limit);
 }
 
 // Checks that a group discarded while the separator still holds unflushed records for it gives up
