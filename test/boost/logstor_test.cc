@@ -3262,15 +3262,17 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_range_reader_scans_across_index_batches) {
 
 // Returns `count` key-value mutations whose keys all have the token `token`, in ring order. The
 // partitioner computes a token from the key, so the function builds each decorated key with the
-// token of the run. Each partition key starts with `prefix` and has at least `key_size` bytes.
-std::vector<mutation> make_same_token_mutations(schema_ptr schema, int64_t token, std::string_view prefix, size_t count, size_t key_size = 0) {
+// token of the run. Each partition key starts with `prefix` and has at least `key_size` bytes, and
+// each value has `value_size` bytes.
+std::vector<mutation> make_same_token_mutations(schema_ptr schema, int64_t token, std::string_view prefix, size_t count,
+        size_t key_size = 0, size_t value_size = 5) {
     std::vector<mutation> ms;
     for (size_t i = 0; i < count; ++i) {
         auto pk = fmt::format("{}-{:06d}", prefix, i);
         if (pk.size() < key_size) {
             pk.resize(key_size, 'k');
         }
-        auto m = make_kv_mutation(schema, sstring(pk), "value", api::timestamp_type(1));
+        auto m = make_kv_mutation(schema, sstring(pk), sstring(value_size, 'v'), api::timestamp_type(1));
         ms.emplace_back(schema, dht::decorated_key(dht::token::from_int64(token), m.key()), std::move(m.partition()));
     }
     std::ranges::sort(ms, [&] (const mutation& a, const mutation& b) {
@@ -3330,6 +3332,89 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_range_reader_reads_a_long_token_run_in_rin
                 .produces(run)
                 .produces_end_of_stream();
     }
+}
+
+// Reads `reader` to its end, and returns the keys of its partitions in order. Sets `peak_memory`
+// to the most memory that the permit of the reader holds after a fill, when the fragments of the
+// fill are gone.
+std::vector<dht::decorated_key> read_partition_keys(mutation_reader reader, ssize_t& peak_memory) {
+    auto close_reader = deferred_close(reader);
+    std::vector<dht::decorated_key> keys;
+    peak_memory = 0;
+    while (!reader.is_end_of_stream()) {
+        reader.fill_buffer().get();
+        while (!reader.is_buffer_empty()) {
+            auto mf = reader.pop_mutation_fragment();
+            if (mf.is_partition_start()) {
+                keys.push_back(mf.as_partition_start().key());
+            }
+        }
+        peak_memory = std::max(peak_memory, reader.permit().consumed_resources().memory);
+    }
+    return keys;
+}
+
+// Returns the record bytes that a point read of each of `ms` reads, which are the bytes that one
+// read of each record costs.
+std::vector<uint64_t> record_bytes_of_point_reads(reader_test_env& env, std::span<const mutation> ms) {
+    std::vector<uint64_t> bytes;
+    for (const auto& m : ms) {
+        const auto before = read_segment_manager_metric("data_bytes_read");
+        assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+        bytes.push_back(read_segment_manager_metric("data_bytes_read") - before);
+    }
+    return bytes;
+}
+
+// The range reader reads a long token run in two steps: a key pass reads every record of the run
+// and keeps the keys, and then the reader reads the records of the keys in ring order, one small
+// batch at a time. So the reader holds a few records of the run at a time and not the whole run,
+// and a full read of the run reads each record twice. A range that starts inside the run still
+// reads every record of the run in the key pass.
+SEASTAR_THREAD_TEST_CASE(test_logstor_range_reader_reads_a_long_token_run_in_bounded_memory) {
+    using bound = dht::partition_range::bound;
+    constexpr int64_t token = 1000;
+    constexpr size_t value_size = 4096;
+    reader_test_env env;
+    const auto run = make_same_token_mutations(env.schema, token, "run", 200, 0, value_size);
+    env.populate(run);
+    const auto run_keys = run | std::views::transform(&mutation::decorated_key) | std::ranges::to<std::vector<dht::decorated_key>>();
+    const auto bytes = record_bytes_of_point_reads(env, run);
+    const auto run_bytes = std::ranges::fold_left(bytes, uint64_t(0), std::plus<>());
+    const auto key_equal = [&] (const dht::decorated_key& a, const dht::decorated_key& b) { return a.equal(*env.schema, b); };
+
+    ssize_t peak_memory = 0;
+    auto bytes_before = read_segment_manager_metric("data_bytes_read");
+    auto keys = read_partition_keys(env.make_reader(query::full_partition_range), peak_memory);
+    BOOST_REQUIRE(std::ranges::equal(keys, run_keys, key_equal));
+    // A batch of records, with room for the keys of the run and the buffer.
+    BOOST_REQUIRE_LT(peak_memory, ssize_t(20 * value_size + 200 * 1024));
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("data_bytes_read") - bytes_before, 2 * run_bytes);
+
+    constexpr size_t start = 120;
+    bytes_before = read_segment_manager_metric("data_bytes_read");
+    keys = read_partition_keys(env.make_reader(dht::partition_range(bound(dht::ring_position(run_keys[start]), false), std::nullopt)), peak_memory);
+    BOOST_REQUIRE(std::ranges::equal(keys, std::span(run_keys).subspan(start + 1), key_equal));
+    const auto tail_bytes = std::ranges::fold_left(std::span(bytes).subspan(start + 1), uint64_t(0), std::plus<>());
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("data_bytes_read") - bytes_before, run_bytes + tail_bytes);
+}
+
+// The keys of a key pass must fit in the memory limit of the pass, so the reader reads a run whose
+// keys do not fit in several key passes, and each key pass reads every record of the run again.
+// The keys of this run take about 6 MB, which takes two key passes.
+SEASTAR_THREAD_TEST_CASE(test_logstor_range_reader_reads_a_token_run_with_large_keys_in_several_key_passes) {
+    constexpr int64_t token = 1000;
+    reader_test_env env;
+    const auto run = make_same_token_mutations(env.schema, token, "run", 100, 60000);
+    env.populate(run);
+    const auto bytes = record_bytes_of_point_reads(env, run);
+    const auto run_bytes = std::ranges::fold_left(bytes, uint64_t(0), std::plus<>());
+
+    const auto bytes_before = read_segment_manager_metric("data_bytes_read");
+    assert_that(env.make_reader(query::full_partition_range))
+            .produces(run)
+            .produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("data_bytes_read") - bytes_before, 3 * run_bytes);
 }
 
 // Checks that a range reader in forwarding mode produces every partition in clustering
