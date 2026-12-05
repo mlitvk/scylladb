@@ -1049,7 +1049,8 @@ db::config::config(std::shared_ptr<db::extensions> exts)
     , logstor_compaction_max_shares(this, "logstor_compaction_max_shares", liveness::LiveUpdate, value_status::Used, 2000,
         "Maximum CPU shares of the logstor compaction scheduling group, reached at logstor_compaction_space_floor. As the free space falls from twice the space floor to the space floor, the shares increase linearly from 50.")
     , logstor_critical_disk_utilization_level(this, "logstor_critical_disk_utilization_level", liveness::LiveUpdate, value_status::Used, 0.9,
-        "Fraction of the usable logstor store of a shard that live data may take. Above it, the shard rejects writes to logstor tables with a critical disk utilization error. "
+        "Fraction of the usable logstor store of a shard that live data may take. Above it, the shard rejects the writes to logstor tables that add live data with a critical disk utilization error. "
+        "A delete or an overwrite of an existing key passes when its record is not larger than the old one, so that the shard can go back under the level. "
         "The usable store is the logstor disk of the shard less the segments that logstor keeps for compaction. "
         "A level above about 0.95 leaves compaction nothing to reclaim, because a compaction of 32 segments frees a segment only when less than 1 - 1/32 of them is live. "
         "The level prevents a full store for records of up to about 9 KiB at the default segment size. The value must be in (0, 1], and 1 disables the check.")

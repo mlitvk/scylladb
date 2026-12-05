@@ -90,17 +90,21 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
         sm::make_counter("writes_rejected_space", [this] { return _stats.writes_rejected_space; },
                        sm::description("Counts the writes that the shard rejected because the live records would take more of the usable logstor store "
                                "than logstor_critical_disk_utilization_level allows. write_failures does not count them.")),
+        sm::make_counter("writes_admitted_over_space_level", [this] { return _stats.writes_admitted_over_space_level; },
+                       sm::description("Counts the writes that the shard accepted over logstor_critical_disk_utilization_level, because they do not add "
+                               "to the live records: deletes and overwrites of existing keys whose record is not larger than the old one.")),
     });
 }
 
 future<recovery_summary> logstor::do_recovery(recovery_catalog& catalog) {
     auto summary = co_await _segment_manager.do_recovery(catalog);
     // Recovery adds the records on disk without the space check, for example after a restart with
-    // a lower level, and the shard then rejects writes from the first one.
+    // a lower level, and the shard then rejects the writes that add to the live records from the
+    // first one.
     if (_segment_manager.live_record_bytes() > _space_limit) {
         _over_space_level = true;
         logstor_logger.warn("Live records take {} bytes after recovery, which is above the {} bytes that the critical disk utilization level allows. "
-                "The shard rejects writes until the live records take less", _segment_manager.live_record_bytes(), _space_limit);
+                "The shard rejects the writes that add live records until the live records take less", _segment_manager.live_record_bytes(), _space_limit);
     }
     co_return summary;
 }
@@ -194,15 +198,18 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         .value = std::move(value),
     });
 
-    // The frame size is what the index insert adds to the live record bytes.
-    // An overwrite counts at its full frame size, because the check does not look up the old record.
+    // The frame size is what the index insert of a new key adds to the live record bytes.
+    // Under the limit the check does not look up the key, so the write path pays for the lookup only
+    // on a shard at its space level.
     const size_t frame_size = record_frame_size(writer);
     if (_segment_manager.live_record_bytes() + _pending_bytes + frame_size > _space_limit) [[unlikely]] {
-        note_over_space_level();
-        co_await coroutine::return_exception(replica::critical_disk_utilization_exception(fmt::format(
-                "rejected write mutation: logstor store at {:.0f}% of its space", _segment_manager.space_utilization() * 100)));
-    }
-    if (_over_space_level) [[unlikely]] {
+        if (adds_live_record_bytes(cg.logstor_index(), key, ts, frame_size)) {
+            note_over_space_level();
+            co_await coroutine::return_exception(replica::critical_disk_utilization_exception(fmt::format(
+                    "rejected write mutation: logstor store at {:.0f}% of its space", _segment_manager.space_utilization() * 100)));
+        }
+        ++_stats.writes_admitted_over_space_level;
+    } else if (_over_space_level) [[unlikely]] {
         check_under_space_level();
     }
     // The frame leaves the pending bytes after the index insert, in the same continuation, so the
@@ -220,6 +227,11 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         .timestamp = ts,
     });
     count_failure.cancel();
+}
+
+bool logstor::adds_live_record_bytes(const primary_index& index, const primary_index_key& key, api::timestamp_type ts, size_t frame_size) {
+    const auto old = index.find(key);
+    return !old || (old->timestamp <= ts && frame_size > old->location.size);
 }
 
 bool logstor::set_space_level(double level) noexcept {

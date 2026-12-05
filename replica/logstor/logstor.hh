@@ -39,8 +39,8 @@ struct logstor_config {
     segment_manager_config segment_manager_cfg;
     seastar::scheduling_group flush_sg;
     // The fraction of segment_manager::usable_capacity() that the live records may take. Above it,
-    // a write fails with critical_disk_utilization_exception. The value must be in (0, 1], and 1
-    // disables the check.
+    // a write that adds to the live records fails with critical_disk_utilization_exception. The
+    // value must be in (0, 1], and 1 disables the check.
     utils::updateable_value<double> critical_disk_utilization_level{1.0};
 };
 
@@ -59,17 +59,19 @@ class logstor {
     struct stats {
         uint64_t write_failures{0};
         uint64_t writes_rejected_space{0};
+        uint64_t writes_admitted_over_space_level{0};
     };
 
     segment_manager _segment_manager;
     write_buffer_ring _write_buffer;
     cache_tracker _cache_tracker;
-    // The live record bytes that the space level allows. A write fails when its frame would take
-    // the live records and the pending frames above this limit.
+    // The live record bytes that the space level allows. A write that adds to the live records fails
+    // when its frame would take the live records and the pending frames above this limit.
     uint64_t _space_limit{std::numeric_limits<uint64_t>::max()};
-    // The frame sizes of the writes that passed the space check and are not in the index yet. The
-    // live record bytes do not count these frames, so without them many writes in flight could
-    // pass the check together and take the live records above the limit.
+    // The frame sizes of the writes that passed the space check and are not in the index yet, the
+    // writes over the limit that add nothing to the live records included. The live record bytes
+    // do not count these frames, so without them many writes in flight could pass the check
+    // together and take the live records above the limit.
     uint64_t _pending_bytes{0};
     // Set when the shard rejects a write for space, and cleared when the live records are 1% of
     // the usable capacity under the limit, so that a shard at the limit logs one warning, not one
@@ -147,6 +149,13 @@ private:
 
     future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
             write_target target, db::timeout_clock::time_point timeout);
+
+    // Returns true when the index insert of a write of `frame_size` to `key` at `ts` would add to the
+    // live record bytes: the write of a key that `index` does not have, or a write that replaces a
+    // record with a smaller frame.
+    // A write older than the record in the index adds nothing, because the index keeps the newer
+    // record.
+    static bool adds_live_record_bytes(const primary_index& index, const primary_index_key& key, api::timestamp_type ts, size_t frame_size);
 
     // Sets the space limit to `level` of the usable capacity.
     // Returns false and changes nothing when `level` is not in (0, 1].
