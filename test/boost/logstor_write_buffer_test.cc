@@ -1106,6 +1106,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_flush_failure_fails_all_
 
     BOOST_REQUIRE_EQUAL(flush_ctl.started_count, 1u);
     BOOST_REQUIRE(flush_ctl.flushed_buffers.empty());
+    BOOST_REQUIRE_EQUAL(ring.flush_count(), 1u);
 
     // The ring takes writes again after the failure, and its buffers are reused, including the one
     // whose flush failed: one write and one flush per buffer of the ring.
@@ -1121,7 +1122,39 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_flush_failure_fails_all_
     }
 
     BOOST_REQUIRE_EQUAL(flush_ctl.started_count, 4u);
+    BOOST_REQUIRE_EQUAL(ring.flush_count(), 4u);
     assert_records_in_order(schema, flush_ctl.all_records(), expected);
+}
+
+// Checks that the ring counts a flush, and adds its time, when the ring reclaims the buffer of the
+// flush and not when the flush starts.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_counts_a_flush_at_its_reclaim) {
+    auto schema = make_kv_schema();
+    constexpr size_t buffer_size = 4 * 1024;
+
+    test_flush_controller flush_ctl{.pause_flushes = true};
+    write_buffer_ring ring(make_write_buffer_ring_config(buffer_size, 3), [&flush_ctl] (mixed_write_buffer& wb) {
+        return flush_ctl(wb);
+    });
+
+    ring.start().get();
+    auto stop = defer([&ring] noexcept {
+        ring.stop().get();
+    });
+
+    const auto record = make_write_buffer_ring_record(schema, 0, "value0", api::timestamp_type(800));
+    auto accepted = ring.write_to_buffer(log_record_writer(record), test_timeout()).get();
+    auto persisted = std::move(accepted.persisted);
+    flush_ctl.wait_for_flush_starts(1);
+    BOOST_REQUIRE_EQUAL(ring.flush_count(), 0u);
+    BOOST_REQUIRE(ring.flush_time() == seastar::steady_clock_type::duration::zero());
+
+    flush_ctl.release_all_flushes();
+    wait_for_persisted(persisted);
+    ring.flush().get();
+
+    BOOST_REQUIRE_EQUAL(ring.flush_count(), 1u);
+    BOOST_REQUIRE(ring.flush_time() > seastar::steady_clock_type::duration::zero());
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -521,6 +522,7 @@ class write_buffer_ring {
 
     struct in_flight_write {
         std::optional<future<>> completion;
+        seastar::steady_clock_type::time_point dispatch_time;
 
         bool idle() const noexcept {
             return !completion;
@@ -530,8 +532,9 @@ class write_buffer_ring {
             return completion && completion->available();
         }
 
-        void start(future<> f) {
+        void start(future<> f, seastar::steady_clock_type::time_point now) {
             completion.emplace(std::move(f));
+            dispatch_time = now;
         }
 
         future<> take_completion() {
@@ -596,6 +599,8 @@ class write_buffer_ring {
     seastar::expiring_fifo<queued_write, on_queued_write_expiry, db::timeout_clock> _queued_writes;
     size_t _queued_write_bytes{0};
     uint64_t _total_queued_writes{0};
+    uint64_t _flush_count{0};
+    seastar::steady_clock_type::duration _flush_time{};
 
     // The timer uses the high-resolution clock, because db::timeout_clock has the granularity of the
     // task quota, and a sync period can be shorter.
@@ -681,6 +686,14 @@ public:
     size_t queued_write_count() const noexcept { return _queued_writes.size(); }
     size_t queued_write_bytes() const noexcept { return _queued_write_bytes; }
     uint64_t total_queued_writes() const noexcept { return _total_queued_writes; }
+
+    // Returns how many flushes ended, the failed flushes included.
+    uint64_t flush_count() const noexcept { return _flush_count; }
+
+    // Returns the sum of the times of the flushes that ended. The time of a flush starts at the
+    // dispatch of its buffer and ends when the ring reclaims the buffer, so the time also holds the
+    // wait for the earlier flushes that the ring reclaims first.
+    seastar::steady_clock_type::duration flush_time() const noexcept { return _flush_time; }
 
     // Returns the memory of the ring buffers. The queued writes are not counted, because the limits
     // on open requests already hold their memory, and their memory is freed when the flushes continue.

@@ -19,6 +19,7 @@
 #include "replica/logstor/segment_manager.hh"
 #include "replica/logstor/types.hh"
 #include "utils/managed_bytes.hh"
+#include <chrono>
 #include <random>
 #include <stdexcept>
 
@@ -94,6 +95,10 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
         sm::make_counter("writes_admitted_over_space_level", [this] { return _space_check.writes_admitted_over_level(); },
                        sm::description("Counts the writes that the shard accepted over logstor_critical_disk_utilization_level, because they do not add "
                                "to the live records: deletes and overwrites of existing keys whose record is not larger than the old one.")),
+        sm::make_counter("write_buffer_flushes", [this] { return _write_buffer.flush_count(); },
+                       sm::description("Counts the flushes of the write buffer ring, the failed flushes included.")),
+        sm::make_counter("write_buffer_flush_time_sec", [this] { return std::chrono::duration<double>(_write_buffer.flush_time()).count(); },
+                       sm::description("Total time in seconds of the flushes of the write buffer ring, each from the dispatch of its buffer until the ring reclaims the buffer.")),
     });
 }
 
