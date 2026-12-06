@@ -1082,8 +1082,9 @@ db::config::config(std::shared_ptr<db::extensions> exts)
         "The number of buffers in the logstor write buffer ring of each shard, which allows at most this number minus 1 buffer flushes in flight. Each buffer takes the memory of one logstor segment. The minimum is 2. "
         "A larger ring adds no throughput when logstor_write_buffer_sync_period_in_us is 0, because records then collect in a buffer only while all the flushes are in flight.")
     , logstor_write_buffer_sync_period_in_us(this, "logstor_write_buffer_sync_period_in_us", liveness::LiveUpdate, value_status::Used, 0,
-        "The time in microseconds that a logstor write buffer that is not full waits for more records after its first record, before the buffer is flushed. "
-        "A longer period writes fewer and larger chunks at low load, but each write then waits up to the period. With 0, records still collect in a buffer while all the flushes are in flight, so the chunks are not small under load. "
+        "The longest time in microseconds that a logstor write buffer that is not full waits for more records after its first record, before the buffer is flushed. "
+        "A buffer waits only when the write rate of the shard adds a few records to the buffer in this time, so a shard with a low write rate does not wait. "
+        "A longer period writes fewer and larger chunks, but each write of a buffer that waits then waits up to the period. With 0, no buffer waits, and records still collect in a buffer while all the flushes are in flight, so the chunks are not small under load. "
         "A change applies also to the buffer that waits at the time of the change.")
     , file_cache_size_in_mb(this, "file_cache_size_in_mb", value_status::Unused, 512,
         "Total memory to use for SSTable-reading buffers.")
