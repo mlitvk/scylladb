@@ -586,10 +586,11 @@ bool write_buffer_ring::try_dispatch_next_buffer() {
         return false;
     }
 
+    const auto now = seastar::steady_clock_type::now();
     try {
-        state.start(run_dispatched_write(idx));
+        state.start(run_dispatched_write(idx), now);
     } catch (...) {
-        state.start(make_exception_future<>(std::current_exception()));
+        state.start(make_exception_future<>(std::current_exception()), now);
     }
     ++_dispatch_tail;
     return true;
@@ -620,6 +621,8 @@ future<bool> write_buffer_ring::reclaim_completed_tails() {
         }
 
         tail_buf().reset();
+        ++_flush_count;
+        _flush_time += seastar::steady_clock_type::now() - state.dispatch_time;
         state.reset();
         ++_tail;
         reclaimed = true;
