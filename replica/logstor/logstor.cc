@@ -63,10 +63,14 @@ primary_index_key::primary_index_key(const dht::decorated_key& dk)
 // start and stop the wait at each buffer.
 // The rate estimate has a time constant of 2 ms. A shorter time lets a few records that arrive
 // together start the wait, and a longer time delays the wait in a burst of writes.
+// A buffer with 16 KiB of record frames does not wait. The io queue charges a write request a fixed
+// cost and a cost for its size, and on NVMe instance stores the two are equal at about 10 KB. So
+// above 16 KiB the size is most of the cost of the chunk, and more records save little.
 static constexpr sync_wait_rule write_buffer_sync_wait{
     .start_records = 3,
     .stop_records = 1.5,
     .rate_time_constant = std::chrono::milliseconds(2),
+    .max_record_bytes = 16 * 1024,
 };
 
 // Checks the configuration of the write buffer ring and returns the configuration.
