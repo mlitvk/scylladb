@@ -23,6 +23,7 @@
 #include "replica/exceptions.hh"
 #include "utils/error_injection.hh"
 #include "utils/managed_bytes.hh"
+#include <chrono>
 #include <random>
 #include <stdexcept>
 
@@ -108,6 +109,10 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
         sm::make_counter("writes_rejected_memory", [this] { return _admission.writes_rejected_memory(); },
                        sm::description("Counts the writes that the shard rejected because they add a key to the index while the logstor memory takes more "
                                "of the shard memory than logstor_critical_memory_utilization_level allows. write_failures does not count them.")),
+        sm::make_counter("write_buffer_flushes", [this] { return _write_buffer.flush_count(); },
+                       sm::description("Counts the flushes of the write buffer ring, the failed flushes included.")),
+        sm::make_counter("write_buffer_flush_time_sec", [this] { return std::chrono::duration<double>(_write_buffer.flush_time()).count(); },
+                       sm::description("Total time in seconds of the flushes of the write buffer ring, each from the dispatch of its buffer until the ring reclaims the buffer.")),
     });
 }
 
