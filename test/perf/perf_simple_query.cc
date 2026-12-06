@@ -529,6 +529,7 @@ int scylla_simple_query_main(int argc, char** argv) {
         ("logstor-file-size-in-mb", bpo::value<unsigned>()->default_value(32), "size of a logstor data file")
         ("logstor-format-on-startup", bpo::value<bool>()->default_value(true), "format the logstor files upfront, so that no write pays for formatting")
         ("logstor-sparse-files", bpo::value<bool>()->default_value(false), "create the logstor data files sparse instead of preallocating them")
+        ("logstor-write-buffer-sync-period-in-us", bpo::value<unsigned>(), "the longest time that a logstor write buffer waits for more records (defaults to the default of the database option)")
         ("auto-compaction", bpo::value<bool>(), "run compaction during the measurement (defaults to on for --logstor, off otherwise)")
         ("strongly-consistent-tables", "use strongly consistent tables")
         ("consistency-level", bpo::value<std::string>()->default_value("QUORUM"), "consistency level used for read and write operations")
@@ -598,6 +599,10 @@ int scylla_simple_query_main(int argc, char** argv) {
                 cfg.db_config->logstor_file_size_in_mb(app.configuration()["logstor-file-size-in-mb"].as<unsigned>());
                 cfg.db_config->logstor_format_on_startup(app.configuration()["logstor-format-on-startup"].as<bool>());
                 cfg.db_config->logstor_sparse_files(app.configuration()["logstor-sparse-files"].as<bool>());
+                if (app.configuration().contains("logstor-write-buffer-sync-period-in-us")) {
+                    cfg.db_config->logstor_write_buffer_sync_period_in_us(app.configuration()["logstor-write-buffer-sync-period-in-us"].as<unsigned>());
+                }
+                std::cout << "logstor-write-buffer-sync-period-in-us=" << cfg.db_config->logstor_write_buffer_sync_period_in_us() << '\n';
                 std::cout << "logstor-disk-size-in-mb=" << cfg.db_config->logstor_disk_size_in_mb() << '\n';
             }
             if (!experimental_features.empty()) {
