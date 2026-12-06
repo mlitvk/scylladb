@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 #include <seastar/core/align.hh>
 #include <seastar/core/aligned_buffer.hh>
@@ -295,6 +296,15 @@ future<> write_buffer_pool::stop() {
     _free.clear();
 }
 
+void write_rate_estimator::add(clock::time_point now, size_t records) noexcept {
+    _rate = rate(now) + records / _time_constant.count();
+    _last = now;
+}
+
+double write_rate_estimator::rate(clock::time_point now) const noexcept {
+    return _rate * std::exp(-(now - _last) / _time_constant);
+}
+
 // write_buffer_ring
 
 write_buffer_ring::write_buffer_ring(write_buffer_ring_config cfg, seastar::noncopyable_function<future<>(user_write_buffer&)> flush_func)
@@ -307,7 +317,9 @@ write_buffer_ring::write_buffer_ring(write_buffer_ring_config cfg, seastar::nonc
         , _in_flight(cfg.ring_size)
         , _queued_writes(on_queued_write_expiry{this})
         , _head_flush_timer([this] { on_head_flush_timer(); })
-        , _sync_period_observer(_sync_period_in_us.observe([this] (uint32_t) { on_sync_period_changed(); })) {
+        , _sync_period_observer(_sync_period_in_us.observe([this] (uint32_t) { on_sync_period_changed(); }))
+        , _sync_wait(cfg.sync_wait)
+        , _write_rate(cfg.sync_wait.rate_time_constant) {
 
     if (_ring_size < 2) {
         on_internal_error(logstor_logger, fmt::format("Write buffer ring needs at least 2 buffers, got {}", _ring_size));
@@ -315,6 +327,10 @@ write_buffer_ring::write_buffer_ring(write_buffer_ring_config cfg, seastar::nonc
 
     if (_buffer_size == 0) {
         on_internal_error(logstor_logger, "Write buffer ring needs a buffer size above 0");
+    }
+
+    if (_sync_wait.rate_time_constant <= std::chrono::microseconds(0)) {
+        on_internal_error(logstor_logger, "Write buffer ring needs a time constant of the rate estimate above 0");
     }
 
     _ring.reserve(_ring_size);
@@ -340,8 +356,21 @@ void write_buffer_ring::arm_head_flush_timer() {
         on_head_flush_timer();
         return;
     }
-    _head_first_write_time = seastar::steady_clock_type::now();
-    _head_flush_timer.arm(_head_first_write_time + period);
+    const auto now = seastar::steady_clock_type::now();
+    if (!update_sync_wait(period, now)) {
+        on_head_flush_timer();
+        return;
+    }
+    ++_sync_wait_count;
+    _head_first_write_time = now;
+    _head_flush_timer.arm(now + period);
+}
+
+bool write_buffer_ring::update_sync_wait(std::chrono::microseconds period, seastar::steady_clock_type::time_point now) noexcept {
+    const double records_in_period = _write_rate.rate(now) * std::chrono::duration<double>(period).count();
+    const double threshold = _waits_for_sync_period ? _sync_wait.stop_records : _sync_wait.start_records;
+    _waits_for_sync_period = records_in_period >= threshold;
+    return _waits_for_sync_period;
 }
 
 void write_buffer_ring::on_head_flush_timer() noexcept {
@@ -387,6 +416,11 @@ void write_buffer_ring::fail_queued_write(queued_write& request, std::exception_
 bool write_buffer_ring::maybe_advance_head() noexcept {
     if (ring_full() || !head_buf().has_data()) {
         return false;
+    }
+    // Only a ring with a sync period above 0 uses the rate estimate, so a ring with a period of 0
+    // reads no clock here.
+    if (sync_period() != std::chrono::microseconds(0)) {
+        _write_rate.add(seastar::steady_clock_type::now(), head_buf().record_count());
     }
     cancel_head_flush_timer();
     ++_head;

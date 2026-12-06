@@ -66,13 +66,22 @@ db::timeout_clock::time_point test_timeout() {
     return db::timeout_clock::now() + std::chrono::minutes(1);
 }
 
+// A sync wait rule with which every head buffer waits for its sync deadline, at any write rate.
+constexpr sync_wait_rule always_wait{
+    .start_records = 0,
+    .stop_records = 0,
+    .rate_time_constant = std::chrono::hours(1),
+};
+
 write_buffer_ring_config make_write_buffer_ring_config(size_t buffer_size, size_t ring_size,
-        utils::updateable_value<uint32_t> sync_period_in_us = utils::updateable_value<uint32_t>(0)) {
+        utils::updateable_value<uint32_t> sync_period_in_us = utils::updateable_value<uint32_t>(0),
+        sync_wait_rule sync_wait = always_wait) {
     return write_buffer_ring_config{
         .buffer_size = buffer_size,
         .flush_sg = seastar::default_scheduling_group(),
         .ring_size = ring_size,
         .sync_period_in_us = std::move(sync_period_in_us),
+        .sync_wait = sync_wait,
     };
 }
 
@@ -880,6 +889,101 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_sync_period_live_update)
     BOOST_REQUIRE_EQUAL(flush_ctl.flushed_buffers.size(), 1u);
     auto read_back = read_record_at_location(flush_ctl.buffer_for_segment(location.segment), location);
     assert_log_record_matches(schema, read_back, record);
+}
+
+// Checks that the rate estimate follows a steady rate of records, rises by the records of one large
+// chunk, and falls to almost 0 when no records come.
+BOOST_AUTO_TEST_CASE(test_logstor_write_rate_estimator) {
+    using namespace std::chrono_literals;
+    write_rate_estimator estimator(2ms);
+    seastar::steady_clock_type::time_point now{1h};
+    BOOST_REQUIRE_EQUAL(estimator.rate(now), 0.0);
+
+    // One record each 100 us is 10,000 records per second.
+    for (int i = 0; i < 400; ++i) {
+        now += 100us;
+        estimator.add(now, 1);
+    }
+    BOOST_REQUIRE_CLOSE(estimator.rate(now), 10000.0, 5.0);
+
+    // 100 records at once add 100 records per time constant.
+    const double before = estimator.rate(now);
+    estimator.add(now, 100);
+    BOOST_REQUIRE_CLOSE(estimator.rate(now), before + 50000.0, 0.001);
+
+    BOOST_REQUIRE_LT(estimator.rate(now + 100ms), 1e-6);
+}
+
+// Checks that a head buffer waits for its sync deadline only when the write rate adds enough
+// records to the buffer in one sync period, and that the wait starts and stops at two different
+// rates.
+// The time constant of the rate estimate is 30 minutes, so the estimate does not fall during the
+// test, and each record that the ring took adds one record per 30 minutes to the estimate. The
+// test changes the sync period to change the number of records that one period adds.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_waits_for_sync_period_by_write_rate) {
+    auto schema = make_kv_schema();
+    primary_index index(noop_space_accounting, nullptr, false);
+    constexpr size_t buffer_size = 4 * 1024;
+    constexpr uint32_t minute_in_us = 60 * 1000 * 1000;
+    utils::updateable_value_source<uint32_t> sync_period_in_us(60 * minute_in_us);
+
+    test_flush_controller flush_ctl;
+    write_buffer_ring ring(make_write_buffer_ring_config(buffer_size, 3, utils::updateable_value<uint32_t>(sync_period_in_us),
+            sync_wait_rule{.start_records = 3, .stop_records = 1.5, .rate_time_constant = std::chrono::minutes(30)}),
+            [&flush_ctl] (user_write_buffer& wb) {
+        return flush_ctl(wb);
+    });
+
+    ring.start().get();
+    auto stop = defer([&ring] noexcept {
+        ring.stop().get();
+    });
+
+    size_t record_count = 0;
+    auto write_one = [&] {
+        auto record = make_write_buffer_ring_record(schema, record_count, "value", api::timestamp_type(300 + record_count));
+        ++record_count;
+        return ring_write(ring, index, record);
+    };
+    // Writes one record to a head buffer that must not wait, so the write completes with no flush().
+    auto write_with_no_wait = [&] {
+        const auto waits = ring.sync_wait_count();
+        write_one().get();
+        BOOST_REQUIRE_EQUAL(ring.sync_wait_count(), waits);
+    };
+    // Writes one record to a head buffer that must wait, and then flushes the buffer.
+    auto write_with_wait = [&] {
+        const auto waits = ring.sync_wait_count();
+        const auto flushes = flush_ctl.started_count;
+        auto persisted = write_one();
+        BOOST_REQUIRE_EQUAL(ring.sync_wait_count(), waits + 1);
+        for (int i = 0; i < 10; ++i) {
+            seastar::thread::yield();
+        }
+        BOOST_REQUIRE_EQUAL(flush_ctl.started_count, flushes);
+        ring.flush().get();
+        persisted.get();
+    };
+
+    // A period of 60 minutes adds 2 records for each record that the ring took: 0 and 2 records are
+    // below the start value of 3, and 4 records are above it.
+    write_with_no_wait();
+    write_with_no_wait();
+    write_with_wait();
+
+    // After 3 records, a period of 20 minutes adds 2 records. The number is between the two values,
+    // and the ring waits already, so the wait goes on.
+    sync_period_in_us.set(20 * minute_in_us);
+    write_with_wait();
+
+    // After 4 records, a period of 5 minutes adds 0.67 records, below the stop value of 1.5.
+    sync_period_in_us.set(5 * minute_in_us);
+    write_with_no_wait();
+
+    // After 5 records, a period of 15 minutes adds 2.5 records. The number is between the two
+    // values, and the ring does not wait, so no wait starts.
+    sync_period_in_us.set(15 * minute_in_us);
+    write_with_no_wait();
 }
 
 // Checks that a paused tail flush can fill the ring, queue later writes, and then drain them without losing order.

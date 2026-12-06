@@ -39,6 +39,8 @@ The `chunk_builder` builds one chunk in memory: it serializes the records and th
 
 The `write_buffer_ring` manages multiple write buffers for user writes, an active buffer and multiple flushing ones, to batch writes and manage backpressure.
 
+The active buffer is flushed when it is full, or when its sync deadline expires and the earlier buffers were dispatched. With the default sync period of 0 the deadline expires at the first record of the buffer, so records collect in a buffer only while the ring cannot dispatch it. With a sync period above 0 (`logstor_write_buffer_sync_period_in_us`), a buffer can wait up to the period for more records. The ring estimates the write rate of the shard, as a count of records that decays with a time constant of 2 ms, and a buffer waits only while the rate adds at least 3 records to the buffer in one period. The wait stops when the rate adds fewer than 1.5 records. So a shard with a low write rate keeps the latency of a period of 0, and a shard with a high write rate writes fewer and larger chunks.
+
 ### Data Flow
 
 **Write Path:**

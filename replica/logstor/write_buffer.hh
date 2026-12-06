@@ -576,6 +576,44 @@ private:
     }
 };
 
+// Estimates the rate of the records that go through the write buffer ring, as a count of records
+// that decays with a time constant. The ring adds the records of a head buffer when the head
+// advances, so the estimate costs one clock read for each chunk and none for each record.
+class write_rate_estimator {
+    using clock = seastar::steady_clock_type;
+
+    std::chrono::duration<double> _time_constant;
+    // Holds the estimate, in records per second, at the time `_last`.
+    double _rate{0};
+    clock::time_point _last;
+
+public:
+    explicit write_rate_estimator(clock::duration time_constant) noexcept
+        : _time_constant(time_constant)
+    {}
+
+    void add(clock::time_point now, size_t records) noexcept;
+
+    // Returns the estimate at `now`, in records per second. The estimate falls while add() is not
+    // called.
+    double rate(clock::time_point now) const noexcept;
+};
+
+// Sets when a head buffer waits for its sync deadline. The ring estimates the rate of the records,
+// and from the rate the number of records that one sync period adds to a buffer. A buffer waits
+// only when this number makes its chunk larger, because a wait that adds no records only delays
+// the write.
+struct sync_wait_rule {
+    // The ring starts the wait when one sync period adds at least `start_records` records, and it
+    // stops the wait when one sync period adds fewer than `stop_records` records. With two values
+    // that are apart, a rate near one of them does not start and stop the wait at each buffer.
+    double start_records;
+    double stop_records;
+    // The time constant of the rate estimate, which must be above 0. A shorter time follows a burst
+    // of writes faster, and a longer time starts the wait later.
+    std::chrono::microseconds rate_time_constant;
+};
+
 // Configuration passed to write_buffer_ring constructor (excluding the flush function).
 struct write_buffer_ring_config {
     size_t buffer_size;
@@ -587,12 +625,14 @@ struct write_buffer_ring_config {
     // A ring of 5 buffers allows four flushes in flight, which are sufficient to overlap the disk
     // write with the index and separator work.
     size_t ring_size;
-    // Sets the time in microseconds that the ring waits after the first record of a head buffer that
-    // is not full, before the head advances past the buffer. A longer period writes fewer and larger
-    // chunks at low load, but each write then waits up to the period. With a period of 0, records
-    // still collect in a buffer while all flushes are in flight, so the chunks are not small under load.
+    // Sets the longest time in microseconds that the ring waits after the first record of a head
+    // buffer that is not full, before the head advances past the buffer. `sync_wait` decides if a
+    // head buffer waits. A longer period writes fewer and larger chunks, but each write of a buffer
+    // that waits then waits up to the period. With a period of 0 no buffer waits, and records still
+    // collect in a buffer while all flushes are in flight, so the chunks are not small under load.
     // A change of the period applies also to the head buffer that waits at the time of the change.
     utils::updateable_value<uint32_t> sync_period_in_us;
+    sync_wait_rule sync_wait;
 };
 
 // Manages a circular ring of mixed write buffers. The ring reports the outcome of each write
@@ -714,6 +754,12 @@ class write_buffer_ring {
     seastar::steady_clock_type::time_point _head_first_write_time;
     utils::observer<uint32_t> _sync_period_observer;
 
+    sync_wait_rule _sync_wait;
+    write_rate_estimator _write_rate;
+    // True while the head buffers wait for their sync deadlines, see sync_wait_rule.
+    bool _waits_for_sync_period = false;
+    uint64_t _sync_wait_count{0};
+
     // Monotonically increasing id assigned to queued writes. flush() snapshots
     // this counter and waits until all queued writes with lower ids are gone.
     uint64_t _next_queued_write_id = 0;
@@ -760,6 +806,9 @@ class write_buffer_ring {
 
     std::chrono::microseconds sync_period() const noexcept { return std::chrono::microseconds(_sync_period_in_us()); }
     void arm_head_flush_timer();
+    // Applies the sync wait rule to the head buffer that gets its first record at `now`. Returns
+    // true when the buffer must wait for its sync deadline.
+    bool update_sync_wait(std::chrono::microseconds period, seastar::steady_clock_type::time_point now) noexcept;
     void on_head_flush_timer() noexcept;
     void cancel_head_flush_timer() noexcept;
     void on_sync_period_changed() noexcept;
@@ -787,6 +836,9 @@ public:
     // Returns how many writes the ring failed: refused, timed out on the queue, or in a buffer whose
     // flush failed.
     uint64_t failed_write_count() const noexcept { return _failed_writes; }
+
+    // Returns how many head buffers waited for their sync deadline.
+    uint64_t sync_wait_count() const noexcept { return _sync_wait_count; }
 
     // Returns how many flushes ended, the failed flushes included.
     uint64_t flush_count() const noexcept { return _flush_count; }
