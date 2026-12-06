@@ -12,6 +12,7 @@
 #include <boost/test/unit_test.hpp>
 #include <algorithm>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <stdexcept>
 #include <vector>
@@ -71,6 +72,7 @@ constexpr sync_wait_rule always_wait{
     .start_records = 0,
     .stop_records = 0,
     .rate_time_constant = std::chrono::hours(1),
+    .max_record_bytes = std::numeric_limits<size_t>::max(),
 };
 
 write_buffer_ring_config make_write_buffer_ring_config(size_t buffer_size, size_t ring_size,
@@ -929,7 +931,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_waits_for_sync_period_by
 
     test_flush_controller flush_ctl;
     write_buffer_ring ring(make_write_buffer_ring_config(buffer_size, 3, utils::updateable_value<uint32_t>(sync_period_in_us),
-            sync_wait_rule{.start_records = 3, .stop_records = 1.5, .rate_time_constant = std::chrono::minutes(30)}),
+            sync_wait_rule{.start_records = 3, .stop_records = 1.5, .rate_time_constant = std::chrono::minutes(30),
+                    .max_record_bytes = std::numeric_limits<size_t>::max()}),
             [&flush_ctl] (user_write_buffer& wb) {
         return flush_ctl(wb);
     });
@@ -984,6 +987,54 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_waits_for_sync_period_by
     // values, and the ring does not wait, so no wait starts.
     sync_period_in_us.set(15 * minute_in_us);
     write_with_no_wait();
+}
+
+// Checks that a head buffer that waits for its sync deadline stops the wait when it holds the
+// largest number of record bytes of the sync wait rule, and that a buffer whose first record
+// already has this size does not wait.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_buffer_ring_stops_the_sync_wait_at_max_record_bytes) {
+    auto schema = make_kv_schema();
+    primary_index index(noop_space_accounting, nullptr, false);
+    constexpr size_t buffer_size = 64 * 1024;
+    constexpr size_t max_record_bytes = 16 * 1024;
+    auto sync_wait = always_wait;
+    sync_wait.max_record_bytes = max_record_bytes;
+
+    test_flush_controller flush_ctl;
+    write_buffer_ring ring(make_write_buffer_ring_config(buffer_size, 3,
+            utils::updateable_value<uint32_t>(std::chrono::microseconds(std::chrono::hours(1)).count()), sync_wait),
+            [&flush_ctl] (user_write_buffer& wb) {
+        return flush_ctl(wb);
+    });
+
+    ring.start().get();
+    auto stop = defer([&ring] noexcept {
+        ring.stop().get();
+    });
+
+    // Three records of 5,000 bytes stay below the number, and the fourth record reaches it.
+    const sstring value(5000, 'x');
+    std::vector<future<record_location>> persisted;
+    for (size_t i = 0; i < 3; ++i) {
+        persisted.push_back(ring_write(ring, index, make_write_buffer_ring_record(schema, i, value, api::timestamp_type(400 + i))));
+    }
+    for (int i = 0; i < 10; ++i) {
+        seastar::thread::yield();
+    }
+    BOOST_REQUIRE_EQUAL(flush_ctl.started_count, 0u);
+    BOOST_REQUIRE_EQUAL(ring.sync_wait_count(), 1u);
+
+    persisted.push_back(ring_write(ring, index, make_write_buffer_ring_record(schema, 3, value, api::timestamp_type(403))));
+    for (auto& fut : persisted) {
+        wait_for_persisted(fut);
+    }
+    BOOST_REQUIRE_EQUAL(flush_ctl.flushed_buffers.size(), 1u);
+    BOOST_REQUIRE_EQUAL(flush_ctl.flushed_buffers.front().record_count, 4u);
+
+    const sstring large_value(max_record_bytes, 'y');
+    ring_write(ring, index, make_write_buffer_ring_record(schema, 4, large_value, api::timestamp_type(404))).get();
+    BOOST_REQUIRE_EQUAL(flush_ctl.flushed_buffers.size(), 2u);
+    BOOST_REQUIRE_EQUAL(ring.sync_wait_count(), 1u);
 }
 
 // Checks that a paused tail flush can fill the ring, queue later writes, and then drain them without losing order.

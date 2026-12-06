@@ -356,6 +356,10 @@ void write_buffer_ring::arm_head_flush_timer() {
         on_head_flush_timer();
         return;
     }
+    if (head_buf().record_bytes() >= _sync_wait.max_record_bytes) {
+        on_head_flush_timer();
+        return;
+    }
     const auto now = seastar::steady_clock_type::now();
     if (!update_sync_wait(period, now)) {
         on_head_flush_timer();
@@ -441,6 +445,10 @@ bool write_buffer_ring::append_to_head_buffer(log_record_writer& writer, write_t
     if (was_empty) {
         arm_head_flush_timer();
         _consumer_progress_cv.signal();
+    } else if (_head_flush_timer.armed() && head_buf().record_bytes() >= _sync_wait.max_record_bytes) {
+        // cancel_head_flush_timer() also clears the expired flag, so it does not fit here.
+        _head_flush_timer.cancel();
+        on_head_flush_timer();
     }
     return true;
 }

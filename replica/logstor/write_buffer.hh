@@ -612,6 +612,9 @@ struct sync_wait_rule {
     // The time constant of the rate estimate, which must be above 0. A shorter time follows a burst
     // of writes faster, and a longer time starts the wait later.
     std::chrono::microseconds rate_time_constant;
+    // A head buffer that holds at least this number of bytes of record frames does not wait, and a
+    // buffer that waits stops its wait when it reaches the number.
+    size_t max_record_bytes;
 };
 
 // Configuration passed to write_buffer_ring constructor (excluding the flush function).
