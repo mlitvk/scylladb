@@ -61,6 +61,20 @@ primary_index_key::primary_index_key(const dht::decorated_key& dk)
     : primary_index_key(dht::raw_token(dk.token()), compute_key_hash(dk.key())) {
 }
 
+// A head buffer of the write buffer ring waits for the sync period when the write rate of the shard
+// adds at least 3 records to the buffer in one period. The cost of a chunk that does not depend on
+// its size, which is one write request and the padding to a block, is then divided among about 4
+// records, and that is most of the gain of a larger chunk for any record size.
+// The wait stops below half of that number, so that a rate near 3 records in a period does not
+// start and stop the wait at each buffer.
+// The rate estimate has a time constant of 2 ms. A shorter time lets a few records that arrive
+// together start the wait, and a longer time delays the wait in a burst of writes.
+static constexpr sync_wait_rule write_buffer_sync_wait{
+    .start_records = 3,
+    .stop_records = 1.5,
+    .rate_time_constant = std::chrono::milliseconds(2),
+};
+
 // Checks the configuration of the write buffer ring and returns the configuration.
 // Throws std::invalid_argument for a ring size below 2, because the ring size comes from the
 // logstor_write_buffer_ring_size option.
@@ -78,6 +92,7 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
             .flush_sg = config.flush_sg,
             .ring_size = config.write_buffer_ring_size,
             .sync_period_in_us = std::move(config.write_buffer_sync_period_in_us),
+            .sync_wait = write_buffer_sync_wait,
         }), [&sm = _segment_manager] (user_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
     , _admission(_segment_manager, std::move(config.critical_disk_utilization_level),
@@ -109,6 +124,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
         sm::make_counter("writes_rejected_memory", [this] { return _admission.writes_rejected_memory(); },
                        sm::description("Counts the writes that the shard rejected because they add a key to the index while the logstor memory takes more "
                                "of the shard memory than logstor_critical_memory_utilization_level allows. write_failures does not count them.")),
+        sm::make_counter("write_buffer_sync_waits", [this] { return _write_buffer.sync_wait_count(); },
+                       sm::description("Counts the head buffers of the write buffer ring that waited for the sync period.")),
         sm::make_counter("write_buffer_flushes", [this] { return _write_buffer.flush_count(); },
                        sm::description("Counts the flushes of the write buffer ring, the failed flushes included.")),
         sm::make_counter("write_buffer_flush_time_sec", [this] { return std::chrono::duration<double>(_write_buffer.flush_time()).count(); },
