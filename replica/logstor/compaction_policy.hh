@@ -37,6 +37,12 @@ constexpr size_t split_compaction_buffers = 2;
 // buffers for a split compaction.
 constexpr size_t max_auto_compaction_parallelism = std::min<size_t>(4, max_compaction_parallelism - split_compaction_buffers);
 
+// The number of major compaction jobs that may run concurrently on a shard, for all tables together.
+// A major job takes one compaction buffer. With one job, automatic compaction and a split
+// compaction keep the buffers that they have without a major compaction.
+constexpr size_t max_major_compaction_parallelism = 1;
+static_assert(max_auto_compaction_parallelism + split_compaction_buffers + max_major_compaction_parallelism <= max_compaction_parallelism);
+
 // The segments of the segment pool that only compaction takes: two for every concurrent buffer. A
 // normal compaction holds at most one output segment that the inputs it freed do not make up for,
 // see compaction_input_releaser. The rest is room for a split compaction, whose inputs wait for both
@@ -60,6 +66,15 @@ constexpr size_t min_segments_per_compaction = 8;
 // select_compaction_batch().
 constexpr size_t max_segments_per_compaction = 32;
 static_assert(max_segments_per_compaction >= min_segments_per_compaction);
+
+// The limits of the batch of one major compaction job. A job writes its last output segment part
+// full, so the batch is limited by its output: the live record bytes of its input segments fill at
+// most major_compaction_output_segments segments, and at most one of that many output segments is
+// part full, whatever the utilization of the inputs is.
+// max_segments_per_major_compaction limits the batch when the inputs hold few live records, because
+// a job reads each input whole, and no other compaction of the group runs during the job.
+constexpr size_t major_compaction_output_segments = 32;
+constexpr size_t max_segments_per_major_compaction = 256;
 
 // The fraction of the best reclamation efficiency that a longer batch must keep to be selected
 // instead. On its own the efficiency score picks short batches, which is per-job overhead for no

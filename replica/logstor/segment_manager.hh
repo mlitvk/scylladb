@@ -196,6 +196,10 @@ public:
     // they are retired, so the fraction can be above 1.
     double space_utilization() const noexcept;
 
+    // Returns the segment_seq that the next segment gets when a writer takes it from the segment
+    // pool. Each segment that a compaction group owns has a lower segment_seq.
+    segment_sequence next_segment_seq() const noexcept;
+
     // The statistics of the segments that the compaction groups of this shard own, with their
     // distribution by utilization. The segment_set of each group adds its changes to them. A group
     // gives a pointer to them to the constructor of its segment_set.

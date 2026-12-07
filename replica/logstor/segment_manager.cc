@@ -157,6 +157,9 @@ private:
         // that is gone, and it does not use the compaction manager after stop(). A request that
         // waited for the turn of the group then returns without a job.
         bool removed{false};
+        // Signalled when compaction of the group is enabled again, when the group is removed and
+        // when the compaction manager stops.
+        seastar::condition_variable enabled;
 
         bool running() const noexcept {
             return !completion.available();
@@ -183,6 +186,22 @@ private:
     };
 
     compaction_driver _driver;
+
+    seastar::semaphore _major_job_slots{max_major_compaction_parallelism};
+
+    // One call of rewrite_segments_below().
+    struct major_pass {
+        logstor_group& cg;
+        segment_sequence cutoff;
+        abort_source& as;
+        major_compaction_progress& progress;
+        // The segments of the group below the cutoff, which the latest walk found.
+        utils::chunked_vector<log_segment_id> segments;
+        // The batches took segments[0, next).
+        size_t next{0};
+        // The number of the segments of `segments` that progress.segments_done counts already.
+        size_t counted{0};
+    };
 
 public:
     compaction_manager_impl(segment_manager_impl& sm, compaction_config cfg)
@@ -235,6 +254,7 @@ public:
     // batch with a net gain for a compaction that was asked for explicitly.
     future<> submit_normal_compaction(logstor_group&, compaction_batch_limits limits) override;
     future<> submit_split_compaction(logstor_group&, mutation_writer::classify_by_token_group, split_target_group) override;
+    future<bool> rewrite_segments_below(logstor_group&, segment_sequence cutoff, abort_source&, major_compaction_progress&) override;
 
 private:
     // compaction_driver::host
@@ -257,6 +277,21 @@ private:
     future<> compact_segments(logstor_group& cg, std::vector<log_segment_id> inputs, abort_source&);
     future<> do_split_compaction(logstor_group&, mutation_writer::classify_by_token_group, split_target_group, abort_source&);
 
+    future<bool> do_rewrite_segments_below(major_pass&);
+    // Runs `job` as a job of the group of the pass, and waits first while compaction of the group
+    // is disabled. Returns false when the group is removed, also when remove() aborted `job`.
+    future<bool> run_major_job(major_pass&, std::function<future<>(group_compaction_state&)> job);
+    // Waits until compaction of the group is enabled. Returns `done` then, or the reason for which
+    // no job of the group can run.
+    future<group_job_outcome> wait_until_enabled(logstor_group&, abort_source&);
+    // Walks over the segments of the group, fills `segments` of the pass with the segments below
+    // the cutoff, and makes the segment_seq_lower_bound() of the set exact. The caller must run it
+    // as a job of the group.
+    future<> collect_segments_below(major_pass&);
+    // Rewrites the next batch of the pass. The caller must run it as a job of the group, and
+    // `job_abort` is the abort source of that job.
+    future<> rewrite_next_batch(major_pass&, abort_source& job_abort);
+
     lw_shared_ptr<group_compaction_state> get_group_state(logstor_group&);
     // Returns the state of the group, or null if the group is not registered.
     lw_shared_ptr<group_compaction_state> find_group_state(logstor_group&) noexcept;
@@ -275,6 +310,7 @@ future<> compaction_manager_impl::stop() {
 
     for (auto& [cg, state] : _groups) {
         state->as.request_abort();
+        state->enabled.broadcast();
     }
     co_await coroutine::parallel_for_each(_groups, [] (auto& entry) -> future<> {
         return entry.second->completion.get_future().handle_exception([] (std::exception_ptr) {});
@@ -649,6 +685,10 @@ public:
 
     compaction_manager& get_compaction_manager() noexcept {
         return _compaction_mgr;
+    }
+
+    segment_sequence next_segment_seq() const noexcept {
+        return _next_segment_seq;
     }
 
     const compaction_manager& get_compaction_manager() const noexcept {
@@ -1703,6 +1743,7 @@ future<> compaction_manager_impl::remove(logstor_group& cg) {
     auto state = std::move(it->second);
     _groups.erase(it);
     state->removed = true;
+    state->enabled.broadcast();
 
     auto close_result = co_await coroutine::as_future(cg.close_separator());
     if (close_result.failed()) {
@@ -1743,6 +1784,7 @@ compaction_reenabler compaction_manager_impl::hold_compaction_disabled(lw_shared
     return compaction_reenabler([this, state = std::move(state)] noexcept {
         if (--state->compaction_disabled_counter == 0 && !state->removed) {
             _driver.notify_group_idle();
+            state->enabled.broadcast();
         }
     });
 }
@@ -2182,6 +2224,168 @@ future<> compaction_manager_impl::do_split_compaction(logstor_group& src, mutati
         // All records are safely written to new segments in src.
         co_await releaser.free_rest();
     }
+}
+
+future<bool> compaction_manager_impl::rewrite_segments_below(logstor_group& cg, segment_sequence cutoff, abort_source& as,
+        major_compaction_progress& progress) {
+    major_pass pass{.cg = cg, .cutoff = cutoff, .as = as, .progress = progress};
+    auto f = co_await coroutine::as_future(do_rewrite_segments_below(pass));
+    if (!f.failed()) {
+        // The group was removed before the pass rewrote these segments. They are in another group
+        // now, or they are freed, so the walk of another pass finds them again or they need no work.
+        pass.progress.segments_done += pass.segments.size() - pass.counted;
+    }
+    co_return co_await std::move(f);
+}
+
+future<bool> compaction_manager_impl::do_rewrite_segments_below(major_pass& pass) {
+    // A segment below the cutoff can join the group during the batches, for example from a split
+    // compaction of another group. So the pass ends only after a walk that finds nothing.
+    while (true) {
+        if (!co_await run_major_job(pass, [this, &pass] (group_compaction_state&) {
+            return collect_segments_below(pass);
+        })) {
+            co_return false;
+        }
+        if (pass.segments.empty()) {
+            co_return true;
+        }
+        while (pass.next < pass.segments.size()) {
+            if (!co_await run_major_job(pass, [this, &pass] (group_compaction_state& state) {
+                return rewrite_next_batch(pass, state.as);
+            })) {
+                co_return false;
+            }
+        }
+    }
+}
+
+future<bool> compaction_manager_impl::run_major_job(major_pass& pass, std::function<future<>(group_compaction_state&)> job) {
+    while (true) {
+        pass.as.check();
+        auto f = co_await coroutine::as_future(run_group_job(pass.cg, job, _cfg.compaction_sg));
+        if (f.failed()) {
+            // remove() aborts the job in progress, and then the failure is the end of the group and
+            // not an error of the major compaction.
+            if (!find_group_state(pass.cg)) {
+                f.ignore_ready_future();
+                co_return false;
+            }
+            // An abort of the pass aborts the job, and the job fails with the error of the step
+            // that it was in.
+            if (pass.as.abort_requested()) {
+                f.ignore_ready_future();
+                pass.as.check();
+            }
+            co_await std::move(f);
+        }
+        auto outcome = f.get();
+        if (outcome == group_job_outcome::disabled) {
+            outcome = co_await wait_until_enabled(pass.cg, pass.as);
+            if (outcome == group_job_outcome::done) {
+                continue;
+            }
+        }
+        switch (outcome) {
+        case group_job_outcome::done:
+            co_return true;
+        case group_job_outcome::removed:
+            co_return false;
+        case group_job_outcome::closed:
+        case group_job_outcome::disabled:
+            throw std::runtime_error("Cannot run a logstor major compaction, because logstor compaction is off or it stops");
+        }
+    }
+}
+
+future<compaction_manager_impl::group_job_outcome> compaction_manager_impl::wait_until_enabled(logstor_group& cg, abort_source& as) {
+    auto state = find_group_state(cg);
+    if (!state) {
+        co_return group_job_outcome::removed;
+    }
+    auto wake_on_abort = as.subscribe([state] () noexcept {
+        state->enabled.broadcast();
+    });
+    co_await state->enabled.wait([this, &state, &as] {
+        return state->compaction_disabled_counter == 0 || state->removed || !can_submit_compaction() || as.abort_requested();
+    });
+    as.check();
+    // The check of `closed` comes first, because stop() also marks each state as removed.
+    if (!can_submit_compaction()) {
+        co_return group_job_outcome::closed;
+    }
+    if (state->removed) {
+        co_return group_job_outcome::removed;
+    }
+    co_return group_job_outcome::done;
+}
+
+future<> compaction_manager_impl::collect_segments_below(major_pass& pass) {
+    auto& segments = pass.cg.logstor_segments();
+    pass.segments.clear();
+    pass.next = 0;
+    pass.counted = 0;
+    // A segment leaves the set only in a job of the group, or in an operation that first waits for
+    // the jobs of the group to end, and this job is the one that runs. So no position of the set
+    // changes during the walk, see segment_at(), and a segment that joins the set during a yield
+    // gets a position that the walk reads later. At the end, the walk read each segment of the set.
+    auto lowest = segment_set::no_segment_seq_bound;
+    for (size_t i = 0; i < segments.segment_count(); ++i) {
+        const auto& desc = segments.segment_at(i);
+        lowest = std::min(lowest, desc.seq);
+        if (desc.seq < pass.cutoff) {
+            pass.segments.push_back(_sm.desc_to_segment_id(desc));
+        }
+        co_await coroutine::maybe_yield();
+    }
+    segments.set_segment_seq_lower_bound(lowest);
+    pass.progress.segments_found += pass.segments.size();
+    logstor_logger.debug("Major compaction of a group of table {} found {} of {} segments below sequence {}",
+            pass.cg.table_id(), pass.segments.size(), segments.segment_count(), pass.cutoff.value);
+}
+
+future<> compaction_manager_impl::rewrite_next_batch(major_pass& pass, abort_source& job_abort) {
+    pass.as.check();
+    auto abort_job = pass.as.subscribe([&job_abort] () noexcept {
+        job_abort.request_abort();
+    });
+    auto slot = co_await get_units(_major_job_slots, 1, job_abort);
+
+    // The batch is selected after the waits, from the segments as they are now.
+    const auto segment_size = _sm.get_segment_size();
+    const auto* set = &pass.cg.logstor_segments();
+    const uint64_t max_live_record_bytes = major_compaction_output_segments * segment_size;
+    std::vector<log_segment_id> inputs;
+    uint64_t live_record_bytes = 0;
+    for (; pass.next < pass.segments.size() && inputs.size() < max_segments_per_major_compaction; ++pass.next) {
+        const auto segment_id = pass.segments[pass.next];
+        const auto& desc = _sm.get_segment_descriptor(segment_id);
+        // A segment that is still in the set with a sequence below the cutoff is the segment that
+        // the walk found, because only a free and a new take change the sequence. Another job freed
+        // any other segment since then, or moved it to another group.
+        if (desc.owner == set && desc.seq < pass.cutoff) {
+            const auto record_bytes = desc.record_bytes(segment_size);
+            if (!inputs.empty() && live_record_bytes + record_bytes > max_live_record_bytes) {
+                break;
+            }
+            live_record_bytes += record_bytes;
+            inputs.push_back(segment_id);
+        } else {
+            ++pass.progress.segments_done;
+            ++pass.counted;
+        }
+    }
+    if (inputs.empty()) {
+        co_return;
+    }
+
+    const auto input_count = inputs.size();
+    co_await utils::get_local_injector().inject("logstor_major_compaction_wait_in_batch",
+            utils::wait_for_message(std::chrono::seconds{60}, &job_abort));
+    co_await compact_segments(pass.cg, std::move(inputs), job_abort);
+    pass.progress.segments_done += input_count;
+    pass.counted += input_count;
+    pass.progress.segments_rewritten += input_count;
 }
 
 future<> compaction_manager_impl::flush_all_separator_buffers(std::optional<segment_sequence> seq) {
@@ -2679,6 +2883,10 @@ compaction_manager& segment_manager::get_compaction_manager() noexcept {
 
 const compaction_manager& segment_manager::get_compaction_manager() const noexcept {
     return _impl->get_compaction_manager();
+}
+
+segment_sequence segment_manager::next_segment_seq() const noexcept {
+    return _impl->next_segment_seq();
 }
 
 uint64_t segment_manager::get_segment_size() const noexcept {

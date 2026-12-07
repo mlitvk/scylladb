@@ -230,6 +230,22 @@ public:
         return *_segment_list[index];
     }
 
+    // Returns a lower bound of the segment_seq of the segments of the set, so no segment of the set
+    // has a lower segment_seq. Each segment can be above the bound, because the removal of a
+    // segment does not raise the bound, except the removal of the last segment.
+    // Returns no_segment_seq_bound for an empty set.
+    segment_sequence segment_seq_lower_bound() const noexcept {
+        return _segment_seq_lower_bound;
+    }
+
+    // Makes the lower bound exact. `lowest` must be the lowest segment_seq of the segments that the
+    // set holds at the call, or no_segment_seq_bound for an empty set.
+    void set_segment_seq_lower_bound(segment_sequence lowest) noexcept {
+        _segment_seq_lower_bound = lowest;
+    }
+
+    static constexpr segment_sequence no_segment_seq_bound{std::numeric_limits<uint64_t>::max()};
+
     const segment_stats& stats() const noexcept {
         return _stats;
     }
@@ -256,6 +272,7 @@ private:
     // The statistics of this set, and the shard-wide statistics that get the same changes.
     segment_stats _stats;
     shard_segment_totals* _shard_stats;
+    segment_sequence _segment_seq_lower_bound{no_segment_seq_bound};
 
     // Makes room for one more segment, so that the following link() cannot fail. Only useful when
     // nothing can be added to the set in between, since the room is not reserved for a caller.
@@ -289,6 +306,7 @@ private:
         if (_shard_stats) {
             _shard_stats->add_segment(record_bytes, bucket);
         }
+        _segment_seq_lower_bound = std::min(_segment_seq_lower_bound, desc.seq);
     }
 
     // Validates the invariants of every removal path, and aborts rather than throwing, both
@@ -317,6 +335,9 @@ private:
         _segment_list.pop_back();
         desc.owner = nullptr;
         desc.index_in_set = segment_descriptor::no_index;
+        if (_segment_list.empty()) {
+            _segment_seq_lower_bound = no_segment_seq_bound;
+        }
     }
 };
 
@@ -414,6 +435,19 @@ public:
     compaction_reenabler& operator=(const compaction_reenabler&) = delete;
 };
 
+// The progress of a major compaction. compaction_manager::rewrite_segments_below() adds to it while
+// it runs.
+struct major_compaction_progress {
+    // The segments below the cutoff that the walks over the groups found.
+    uint64_t segments_found{0};
+    // The found segments that need no more work from the call that found them: the call rewrote
+    // them, or another operation freed them or moved them to another compaction group. A call that
+    // fails does not count the segments that it did not rewrite.
+    uint64_t segments_done{0};
+    // The found segments that a major compaction job rewrote.
+    uint64_t segments_rewritten{0};
+};
+
 class compaction_manager {
 public:
     virtual ~compaction_manager() = default;
@@ -429,6 +463,19 @@ public:
     virtual void on_automatic_compaction_enabled() noexcept = 0;
 
     virtual future<> submit_split_compaction(logstor_group& src, mutation_writer::classify_by_token_group, split_target_group) = 0;
+
+    // Rewrites each segment of the group whose segment_seq is below `cutoff` into new segments of
+    // the group, in batches, with one compaction job of the group for each batch. So between two
+    // batches the group is free for a split compaction, for disable_compaction() and for automatic
+    // compaction. While compaction of the group is disabled, the function waits.
+    // Returns true after a walk over the segments of the group found no segment below `cutoff`. The
+    // walk also makes the segment_seq_lower_bound() of the segment set exact, so the bound is not
+    // below `cutoff` then, until a segment below `cutoff` joins the group.
+    // Returns false when the group is not registered, or when remove() removed it before the end.
+    // Throws when a job fails, when the compaction manager takes no jobs, and
+    // abort_requested_exception when `as` requests an abort.
+    // The caller must keep the group object valid during the call.
+    virtual future<bool> rewrite_segments_below(logstor_group&, segment_sequence cutoff, abort_source& as, major_compaction_progress&) = 0;
 
     virtual future<> stop_ongoing_compactions(logstor_group&) = 0;
 
