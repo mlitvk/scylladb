@@ -228,6 +228,11 @@ private:
 
     future<> submit_group_compaction(logstor_group&, std::function<future<>(group_compaction_state&)>, scheduling_group);
     future<> do_compaction(logstor_group&, compaction_batch_limits, abort_source&);
+    // Rewrites the live records of `inputs`, which are segments of `cg`, into new segments of
+    // `cg`, and frees each input when its live records are written.
+    // The caller must run compact_segments() as the job of `cg`, so that no other compaction
+    // removes a segment of `cg` during the call.
+    future<> compact_segments(logstor_group& cg, std::vector<log_segment_id> inputs, abort_source&);
     future<> do_split_compaction(logstor_group&, mutation_writer::classify_by_token_group, split_target_group, abort_source&);
 
     lw_shared_ptr<group_compaction_state> get_group_state(logstor_group&);
@@ -1984,9 +1989,13 @@ future<> compaction_manager_impl::do_compaction(logstor_group& cg, compaction_ba
             segments, cg.table_id(), batch->score.n_in, batch->score.n_out, batch->score.reclaimed(),
             batch->score.efficiency(segment_size));
 
+    co_await compact_segments(cg, std::move(segments), as);
+}
+
+future<> compaction_manager_impl::compact_segments(logstor_group& cg, std::vector<log_segment_id> inputs, abort_source& as) {
     auto& index = cg.logstor_index();
-    const size_t compaction_segments_in = segments.size();
-    compaction_input_releaser releaser(_sm, cg.logstor_segments(), index, std::move(segments));
+    const size_t compaction_segments_in = inputs.size();
+    compaction_input_releaser releaser(_sm, cg.logstor_segments(), index, std::move(inputs));
     compaction_buffer_stats cb_stats;
     // The compaction frees input segments and writes output segments as it goes, so it counts them
     // also when it fails part way through.
