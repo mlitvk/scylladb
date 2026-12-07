@@ -82,6 +82,22 @@ Only step 4 writes to the disk - all other steps only update in-memory metadata.
 5. A job that runs next to another job starts only if its batch reclaims at least 75% of what the best batch of the shard reclaims per byte copied.
 6. Automatic compaction skips the compaction groups of a table whose automatic compaction is off, for example after `nodetool disableautocompaction`. A compaction that is asked for through the logstor compaction API still runs.
 
+**Major compaction:**
+
+`nodetool compact` runs a major compaction of a logstor table, through the same task as for any other table. On each shard, the major compaction rewrites every segment that a compaction group of the table owns, also a segment in which all the records are live. So it drops the dead records of the segments above the utilization threshold, which automatic compaction does not take. The `storage_service/logstor_compaction` API is not a major compaction: it takes only the segments under the threshold.
+
+1. The major compaction flushes the table, so that the records of its mixed segments are in full segments of the compaction groups. `--flush-memtables false` skips the flush.
+2. It reads the next `segment_seq` of the shard, the cutoff. Each segment that a group owns now is below the cutoff, and each segment that is opened later is not. So the cutoff is the only state of the major compaction, and a segment that it wrote is never rewritten again.
+3. For one group at a time, it walks over the segments of the group and rewrites those below the cutoff in batches. Each batch is one compaction job of the group. The jobs of a group run in the order of their requests, so a tablet split, a tablet cleanup and automatic compaction of the same group wait for one batch at most.
+4. A batch is limited by its output: the live record bytes of its segments fill at most 32 segments, and it has at most 256 segments. A job leaves its last output segment part full, so about 1 of 32 output segments is part full, whatever the utilization of the inputs is.
+5. A tablet split or merge can replace the compaction groups during the major compaction, and it can move a segment below the cutoff to a group that the major compaction already left. Each `segment_set` keeps a lower bound of the `segment_seq` of its segments: a segment that joins the set lowers the bound, and the walk of step 3 makes it exact. The major compaction ends when the bound of each group of the table is at the cutoff or above, and else it does step 3 again.
+
+One major compaction job runs on a shard at a time. It takes one compaction buffer and at most one segment of the compaction reserve, because it frees its input segments while it writes, as each compaction job does. It runs in the compaction scheduling group, with the CPU shares of automatic compaction.
+
+The guarantee is for the segments that a group owns at the flush. A segment that a writer took from the segment pool before the cutoff was read, and that joins a group after the last check, is not rewritten.
+
+The major compaction task reports its progress in bytes of segments, and an abort of the task stops the job in progress.
+
 ## Usage
 
 ### Enabling Logstor

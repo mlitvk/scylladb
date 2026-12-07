@@ -10,6 +10,8 @@ If a keyspace is provided, the compaction will run on all of the tables within t
 
 .. caution:: It is always best to allow ScyllaDB to automatically run minor compactions using a :doc:`compaction strategy </kb/compaction>`. Using Nodetool to run compaction can quickly exhaust all resources, increase operational costs, and take up valuable disk space. For this reason, major compactions should be avoided and are not recommended for any production system.  
 
+.. note:: A table that uses the experimental ``logstor`` storage engine has no SSTables. A major compaction of such a table rewrites all the segments of the table on each shard, and so it removes the data that was overwritten or deleted. The ``--consider-only-existing-data`` option has no effect on such a table.
+
 
 Syntax
 -------
