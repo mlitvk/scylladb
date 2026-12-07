@@ -146,12 +146,16 @@ private:
     utils::observer<float> _compaction_max_shares_observer;
 
     struct group_compaction_state {
+        // The turn of the jobs of the group. A job holds the unit while it runs, and the requests
+        // that wait for the unit get it in the order in which they came.
+        seastar::semaphore job_turn{1};
         shared_future<> completion{make_ready_future<>()};
         abort_source as;
         int compaction_disabled_counter{0};
         // This flag is true after remove() or stop() erased the state from `_groups`. The release
         // of a reenabler then changes only the state, so it does not wake the driver for a group
-        // that is gone, and it does not use the compaction manager after stop().
+        // that is gone, and it does not use the compaction manager after stop(). A request that
+        // waited for the turn of the group then returns without a job.
         bool removed{false};
 
         bool running() const noexcept {
@@ -161,9 +165,22 @@ private:
 
     // A reenabler keeps the state of its group and not the address of the group, because remove()
     // can erase a group while compaction of the group is disabled, and a new group can then get the
-    // address of the erased group.
+    // address of the erased group. A request that waits for the turn of its group also keeps the
+    // state of the group.
     using group_compaction_state_map = absl::flat_hash_map<logstor_group*, lw_shared_ptr<group_compaction_state>>;
     group_compaction_state_map _groups;
+
+    // The result of a request to run a job of a group.
+    enum class group_job_outcome {
+        // The job ran and ended without an error.
+        done,
+        // Compaction of the group is disabled, see disable_compaction().
+        disabled,
+        // The group is not registered, or remove() removed it before the job ended.
+        removed,
+        // The compaction manager takes no jobs: it stops, or compaction is off in the configuration.
+        closed,
+    };
 
     compaction_driver _driver;
 
@@ -226,7 +243,12 @@ private:
     bool can_start(const logstor_group*) const noexcept override;
     compaction_driver::shard_sample sample() const noexcept override;
 
-    future<> submit_group_compaction(logstor_group&, std::function<future<>(group_compaction_state&)>, scheduling_group);
+    // Runs `job` as the job of the group in `sg`, after the jobs of the group that were requested
+    // before it. A request that compaction_manager_impl cannot run reports the reason and does not
+    // call `job`. Fails with the error of `job`.
+    future<group_job_outcome> run_group_job(logstor_group&, std::function<future<>(group_compaction_state&)> job, scheduling_group sg);
+    // Runs `job` as run_group_job() does, and throws if the job did not run.
+    future<> submit_group_compaction(logstor_group&, std::function<future<>(group_compaction_state&)> job, scheduling_group);
     future<> do_compaction(logstor_group&, compaction_batch_limits, abort_source&);
     // Rewrites the live records of `inputs`, which are segments of `cg`, into new segments of
     // `cg`, and frees each input when its live records are written.
@@ -1599,38 +1621,51 @@ segment_manager_impl::with_segment_input_stream(log_segment_id segment_id, size_
     });
 }
 
-future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std::function<future<>(group_compaction_state&)> op, scheduling_group sg) {
-    while (can_submit_compaction()) {
-        auto state = find_group_state(cg);
-        if (!state) {
-            co_await coroutine::return_exception(std::runtime_error("logstor group submitted for compaction but it is not registered"));
-        }
+future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std::function<future<>(group_compaction_state&)> job, scheduling_group sg) {
+    switch (co_await run_group_job(cg, std::move(job), sg)) {
+    case group_job_outcome::done:
+        co_return;
+    case group_job_outcome::disabled:
+        throw std::runtime_error("logstor group submitted for compaction but compaction is disabled");
+    case group_job_outcome::removed:
+        throw std::runtime_error("logstor group submitted for compaction but it is not registered");
+    case group_job_outcome::closed:
+        throw std::runtime_error("logstor compaction submission is closed");
+    }
+}
 
-        auto completion = state->completion;
-        if (!completion.available()) {
-            auto f = co_await coroutine::as_future(completion.get_future());
-            f.ignore_ready_future();
-            continue;
-        }
+future<compaction_manager_impl::group_job_outcome> compaction_manager_impl::run_group_job(logstor_group& cg,
+        std::function<future<>(group_compaction_state&)> job, scheduling_group sg) {
+    auto state = find_group_state(cg);
+    if (!state) {
+        co_return group_job_outcome::removed;
+    }
+    auto turn = co_await get_units(state->job_turn, 1);
 
-        if (state->compaction_disabled_counter > 0) {
-            co_await coroutine::return_exception(std::runtime_error("logstor group submitted for compaction but compaction is disabled"));
-        }
-
-        state->as = {};
-        state->completion = shared_future(with_scheduling_group(sg, [state, op = std::move(op)] {
-            return op(*state);
-        }).handle_exception([this] (std::exception_ptr ep) {
-            ++_stats.failures;
-            logstor_logger.warn("logstor compaction failed: {}", ep);
-            return make_exception_future<>(std::move(ep));
-        }));
-        auto f = co_await coroutine::as_future(state->completion.get_future());
-        _driver.notify_group_idle();
-        co_return co_await std::move(f);
+    // The checks come after the wait, because each of these states can start during the wait.
+    // The check of `closed` comes first, because stop() also marks each state as removed.
+    if (!can_submit_compaction()) {
+        co_return group_job_outcome::closed;
+    }
+    if (state->removed) {
+        co_return group_job_outcome::removed;
+    }
+    if (state->compaction_disabled_counter > 0) {
+        co_return group_job_outcome::disabled;
     }
 
-    co_await coroutine::return_exception(std::runtime_error("logstor compaction submission is closed"));
+    state->as = {};
+    state->completion = shared_future(with_scheduling_group(sg, [state, job = std::move(job)] {
+        return job(*state);
+    }).handle_exception([this] (std::exception_ptr ep) {
+        ++_stats.failures;
+        logstor_logger.warn("logstor compaction failed: {}", ep);
+        return make_exception_future<>(std::move(ep));
+    }).finally([turn = std::move(turn)] {}));
+    auto f = co_await coroutine::as_future(state->completion.get_future());
+    _driver.notify_group_idle();
+    co_await std::move(f);
+    co_return group_job_outcome::done;
 }
 
 future<> compaction_manager_impl::submit_normal_compaction(logstor_group& cg, compaction_batch_limits limits) {
