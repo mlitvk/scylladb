@@ -311,7 +311,7 @@ async def test_tablet_sizes_reach_coordinator(manager: ScyllaClusterManager):
     async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 2}") as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
         # Automatic compaction can free the overwritten segments before the test checks that the space
-        # grew, so it is off. The test runs compaction through the API.
+        # grew, so it is off. The test runs a major compaction.
         await manager.api.disable_autocompaction(servers[0].ip_addr, ks, "test")
         table_id = await manager.get_table_id(ks, 'test')
         labels = {'ks': ks, 'cf': 'test'}
@@ -338,19 +338,11 @@ async def test_tablet_sizes_reach_coordinator(manager: ScyllaClusterManager):
         live_disk_space_after_overwrites = await get_metric(manager, server, 'scylla_column_family_live_disk_space', labels)
         assert live_disk_space_after_overwrites > live_disk_space
 
-        async def compacted() -> bool:
-            if await get_metric(manager, server, 'scylla_column_family_live_disk_space', labels) < live_disk_space_after_overwrites:
-                return True
-            await manager.api.logstor_compaction(server.ip_addr)
-        await wait_for(compacted, time.time() + 60)
-
-        # Compaction can still run. It frees the old records of a segment before the group takes the
-        # new segment, and a refresh between the two reads less than the size, so refresh again.
-        async def size_unchanged() -> bool | None:
-            await flush_and_refresh(manager, servers)
-            if await tablet_sizes() == size:
-                return True
-        await wait_for(size_unchanged, time.time() + 60)
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "test")
+        assert await get_metric(manager, server, 'scylla_column_family_live_disk_space', labels) < live_disk_space_after_overwrites
+        # The major compaction ended, so no compaction changes the live record bytes during the refresh.
+        await flush_and_refresh(manager, servers)
+        assert await tablet_sizes() == size
 
         host_id = await manager.get_host_id(server.server_id)
         rows = await cql.run_async(f"SELECT * FROM system.load_per_node WHERE node = {host_id}")
