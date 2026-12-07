@@ -722,17 +722,16 @@ async def test_table_disk_space_metrics(manager: ScyllaClusterManager):
             f"got {segments_after_overwrites}"
         )
 
-        # compaction gives back the segments the overwrites killed, so the table ends up owning fewer
-        # of them while the data it holds is unchanged
-        async def compacted() -> bool:
-            _, segments_now, _ = await get_table_space(ks)
-            if segments_now < segments_after_overwrites:
-                return True
-            await manager.api.logstor_compaction(server.ip_addr)
-        await wait_for(compacted, time.time() + 60)
+        # a major compaction gives back the segments that the overwrites killed, so the table ends up
+        # owning fewer of them while the data that it holds is unchanged
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "test")
 
         live_disk_space, segments, live_record_bytes_after_compaction = await get_table_space(ks)
         logger.info(f"after compaction: live_disk_space={live_disk_space} segments={segments} live_record_bytes={live_record_bytes_after_compaction}")
+        assert segments < segments_after_overwrites, (
+            f"expected the table to own fewer than {segments_after_overwrites} segments after compaction, "
+            f"got {segments}"
+        )
         assert live_record_bytes_after_compaction == live_record_bytes, (
             f"expected live_record_bytes to remain {live_record_bytes} after compaction, "
             f"got {live_record_bytes_after_compaction}"
@@ -794,18 +793,16 @@ async def test_compaction(manager: ScyllaClusterManager):
         # there is a single tablet.
         await manager.api.keyspace_flush(servers[0].ip_addr, ks, "test")
 
-        # trigger compaction. should take the 4 segments with dead data and compact them
-        await manager.api.logstor_compaction(servers[0].ip_addr)
+        # A major compaction rewrites the 15 segments into 11 segments, one for each live record, so it
+        # gives back the 4 segments that hold only dead data.
+        await manager.api.keyspace_compaction(servers[0].ip_addr, ks, "test")
 
-        async def segments_compacted():
-            metrics = await manager.metrics.query(servers[0].ip_addr)
-            segments_in = metrics.get("scylla_logstor_sm_compaction_segments_in") or 0
-            segments_out = metrics.get("scylla_logstor_sm_compaction_segments_out") or 0
-            segments_compacted = segments_in - segments_out
-            if segments_compacted == 4:
-                return True
-            await manager.api.logstor_compaction(servers[0].ip_addr)
-        await wait_for(segments_compacted, time.time() + 60)
+        metrics = await manager.metrics.query(servers[0].ip_addr)
+        segments_in = metrics.get("scylla_logstor_sm_compaction_segments_in") or 0
+        segments_out = metrics.get("scylla_logstor_sm_compaction_segments_out") or 0
+        assert segments_in - segments_out == 4, (
+            f"expected compaction to give back 4 segments, got {segments_in} in and {segments_out} out"
+        )
 
 # A value of this size fills one segment, so each write of the major compaction tests makes one
 # segment of the table.
@@ -1082,7 +1079,7 @@ async def test_drop_table_during_major_compaction(manager: ScyllaClusterManager)
 async def test_automatic_compaction_skips_a_table_with_autocompaction_disabled(manager: ScyllaClusterManager):
     """
     After disable_autocompaction on a logstor table, automatic compaction does not take the
-    segments of the table, and a compaction through the logstor compaction API still does.
+    segments of the table, and a major compaction of the table still does.
 
     A second table with automatic compaction on shows that automatic compaction ran. Its dead
     segments are fewer than the dead segments of the first table, so a ranking that ignores the
@@ -1134,11 +1131,8 @@ async def test_automatic_compaction_skips_a_table_with_autocompaction_disabled(m
         await wait_for(automatic_compaction_ran, time.time() + 60)
         assert await table_segments("skipped") == skipped_segments, "automatic compaction took segments of a table with automatic compaction disabled"
 
-        await manager.api.logstor_compaction(server.ip_addr)
-        async def compacted():
-            if await table_segments("skipped") < skipped_segments:
-                return True
-        await wait_for(compacted, time.time() + 60)
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "skipped")
+        assert await table_segments("skipped") < skipped_segments, "a major compaction did not take the segments of a table with automatic compaction disabled"
 
 @pytest.mark.parametrize("enable_later", [False, True])
 async def test_automatic_compaction_follows_the_utilization_threshold(manager: ScyllaClusterManager, enable_later: bool):
@@ -1350,8 +1344,9 @@ async def test_table_removal_during_logstor_compaction(manager: ScyllaClusterMan
         await manager.api.enable_injection(server.ip_addr, inj, one_shot=True)
         log_mark = await server_log.mark()
 
-        # pause a compaction right before it frees the last segments it compacted
-        await manager.api.logstor_compaction(server.ip_addr)
+        # pause a major compaction right before it frees the segments that it compacted. The call
+        # waits for the major compaction, so it runs in the background.
+        compaction = asyncio.create_task(manager.api.keyspace_compaction(server.ip_addr, ks, "test"))
         await server_log.wait_for(f'{inj}: waiting for message', from_mark=log_mark, timeout=60)
 
         # the operation has to wait for the paused compaction instead of racing with it.
@@ -1367,6 +1362,7 @@ async def test_table_removal_during_logstor_compaction(manager: ScyllaClusterMan
         await manager.api.message_injection(server.ip_addr, inj)
 
         await task
+        await compaction
 
         metrics = await manager.metrics.query(server.ip_addr)
         assert metrics.get("scylla_logstor_sm_live_record_bytes") == 0
@@ -1665,9 +1661,9 @@ async def test_tablet_migration_with_compaction(manager: ScyllaClusterManager):
         # Wait until streaming has taken the snapshot and is paused at the injection
         await manager.api.wait_for_injection_enter(s1.ip_addr, inj)
 
-        # Trigger compaction while streaming is paused; the snapshot holds segment refs so
-        # compaction can compact and free dead segments without affecting the in-flight data
-        await manager.api.logstor_compaction(s1.ip_addr)
+        # Run a major compaction while streaming is paused. The snapshot holds references to the
+        # segments, so compaction can free dead segments without an effect on the data in flight.
+        await manager.api.keyspace_compaction(s1.ip_addr, ks, "test")
         await manager.api.keyspace_flush(s1.ip_addr, ks, "test")
 
         # Release the injection to let streaming proceed

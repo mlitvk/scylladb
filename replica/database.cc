@@ -3172,20 +3172,6 @@ future<> database::drop_cache_for_keyspace_on_all_shards(sharded<database>& shar
     });
 }
 
-future<> database::trigger_logstor_compaction_on_all_shards(sharded<database>& sharded_db, bool major) {
-    return sharded_db.invoke_on_all([major] (replica::database& db) {
-        return db.trigger_logstor_compaction(major);
-    });
-}
-
-void database::trigger_logstor_compaction(bool major) {
-    _tables_metadata.for_each_table([&] (table_id id, const lw_shared_ptr<table> tp) {
-        if (tp->uses_logstor()) {
-            tp->trigger_logstor_compaction();
-        }
-    });
-}
-
 // Memory reserved elsewhere on the shard is taken off the memtables' share of it. The threshold
 // goes down, which makes the dirty memory manager flush, and goes back up when the memory is
 // released.

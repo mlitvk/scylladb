@@ -1283,7 +1283,6 @@ public:
     void start_compaction();
     void trigger_compaction();
     void try_trigger_compaction(compaction_group& cg) noexcept;
-    void trigger_logstor_compaction();
     // Triggers offstrategy compaction, if needed, in the background.
     void trigger_offstrategy_compaction();
     // Performs offstrategy compaction, if needed, returning
@@ -2289,8 +2288,6 @@ public:
     // write to the commitlog.
     future<> flush_commitlog();
 
-    static future<> trigger_logstor_compaction_on_all_shards(sharded<database>& sharded_db, bool major);
-    void trigger_logstor_compaction(bool major);
     size_t get_logstor_memory_usage() const;
     // Only valid when logstor is used.
     logstor::recovery_catalog& logstor_catalog() noexcept {

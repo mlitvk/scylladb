@@ -3202,12 +3202,6 @@ void table::trigger_compaction() {
     });
 }
 
-void table::trigger_logstor_compaction() {
-    for_each_compaction_group([] (compaction_group& cg) {
-        cg.trigger_logstor_compaction();
-    });
-}
-
 void table::try_trigger_compaction(compaction_group& cg) noexcept {
     try {
         cg.trigger_compaction();
@@ -3223,12 +3217,6 @@ void compaction_group::trigger_compaction() {
       for (auto view : all_views()) {
         _t._compaction_manager.submit(*view);
       }
-    }
-}
-
-void compaction_group::trigger_logstor_compaction() {
-    if (!_async_gate.is_closed() && _t.uses_logstor()) {
-        get_logstor_compaction_manager().submit(as_logstor_group());
     }
 }
 

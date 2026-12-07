@@ -623,12 +623,6 @@ class ScyllaRESTAPIClient:
         url = f"/compaction_manager/stop_compaction?type={type}"
         await self.client.post(url, host=node_ip)
 
-    async def logstor_compaction(self, node_ip: str, major: bool = False) -> None:
-        """Trigger logstor compaction"""
-        url = "/storage_service/logstor_compaction"
-        params = {"major": "true" if major else "false"}
-        await self.client.post(url, host=node_ip, params=params)
-
     async def get_load(self, node_ip: str) -> float:
         """Get the disk space the storage of the node takes, which is the load it reports"""
         return await self.client.get_json("/storage_service/load", host=node_ip)
