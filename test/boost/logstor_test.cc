@@ -2779,6 +2779,56 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_close_waits_for_a_flush_that_sta
 // The live bytes of a segment set are maintained as segments are linked, freed from and unlinked,
 // rather than computed by walking it, so every one of those paths has to keep them in step with the
 // segments the set actually holds.
+// Checks the lower bound of the segment_seq of a segment set: it follows each segment that joins the
+// set, also in a merge, and it does not go below a segment that the set holds.
+SEASTAR_THREAD_TEST_CASE(test_logstor_segment_set_keeps_a_lower_bound_of_its_sequences) {
+    constexpr uint64_t segment_size = 128 * 1024;
+    // The descriptors must keep their addresses, and the sets must be destroyed before them.
+    std::deque<segment_descriptor> descs;
+    segment_set segments{segment_size};
+    segment_set other{segment_size};
+
+    auto add_segment = [&] (segment_set& set, uint64_t seq) -> segment_descriptor& {
+        auto& desc = descs.emplace_back();
+        desc.reset(segment_size);
+        desc.seq = segment_sequence{seq};
+        set.add_segment(desc);
+        return desc;
+    };
+    auto bound = [] (const segment_set& set) {
+        return set.segment_seq_lower_bound().value;
+    };
+
+    BOOST_REQUIRE(segments.segment_seq_lower_bound() == segment_set::empty_set_seq_bound);
+
+    add_segment(segments, 7);
+    auto& seq_5 = add_segment(segments, 5);
+    add_segment(segments, 9);
+    BOOST_REQUIRE_EQUAL(bound(segments), 5u);
+
+    // The removal of a segment leaves the bound, which is still a lower bound.
+    segments.remove_segment(seq_5);
+    BOOST_REQUIRE_EQUAL(bound(segments), 5u);
+    segments.set_segment_seq_lower_bound(segment_sequence{7});
+    BOOST_REQUIRE_EQUAL(bound(segments), 7u);
+
+    add_segment(other, 3);
+    add_segment(other, 8);
+    segments.merge(other).get();
+    BOOST_REQUIRE_EQUAL(bound(segments), 3u);
+    BOOST_REQUIRE(other.segment_seq_lower_bound() == segment_set::empty_set_seq_bound);
+
+    // An empty set has no bound, so a segment that joins later sets it.
+    for (auto& desc : descs) {
+        if (desc.owner == &segments) {
+            segments.remove_segment(desc);
+        }
+    }
+    BOOST_REQUIRE(segments.segment_seq_lower_bound() == segment_set::empty_set_seq_bound);
+    add_segment(segments, 11);
+    BOOST_REQUIRE_EQUAL(bound(segments), 11u);
+}
+
 SEASTAR_THREAD_TEST_CASE(test_logstor_segment_set_live_bytes) {
     constexpr uint64_t segment_size = 128 * 1024;
     constexpr size_t record_size = 1024;
@@ -3850,6 +3900,463 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_split_compaction_with_most_records_on_one_
         assert_that(*actual).is_equal_to(m);
     }
 }
+
+// The compaction groups of a table as a test gives them to a major compaction.
+class test_table_groups final : public table_groups {
+public:
+    std::vector<logstor_group*> groups;
+    // A stopped table throws, as the gate of a table does.
+    bool stopped = false;
+
+    sstring table_name() const override {
+        return "test.major_compaction";
+    }
+
+    void for_each_group(noncopyable_function<void (logstor_group&)> fn) override {
+        if (stopped) {
+            throw gate_closed_exception();
+        }
+        for (auto* group : groups) {
+            fn(*group);
+        }
+    }
+};
+
+// A store with a table of one compaction group, for the tests of
+// compaction_manager::major_compact().
+struct major_compaction_env {
+    // Four records of this size fill most of a segment, and a fifth does not fit. So each
+    // fill_segments() step writes one segment of the group, at a utilization of about 0.9.
+    static constexpr size_t records_per_segment = 4;
+    static constexpr size_t value_size = 29 * 1024;
+    // More segments than one major compaction job takes, so that a pass needs two jobs.
+    static constexpr size_t two_batch_segment_count = major_compaction_output_segments + 16;
+
+    schema_ptr schema = make_kv_schema();
+    tmpdir dir;
+    shared_logstor_cache cache;
+    logstor ls;
+    test_recovery_catalog no_tables;
+    std::optional<test_logstor_group> cg;
+    test_table_groups table;
+    // No compaction runs before the test enables it.
+    std::optional<compaction_reenabler> setup_guard;
+    // The newest version of each key.
+    std::vector<mutation> latest;
+    abort_source as;
+    major_compaction_progress progress;
+
+    explicit major_compaction_env(logstor_params params = {})
+        : ls(make_test_logstor_config(dir.path(), params), cache.shared_tracker) {
+        ls.do_recovery(no_tables).get();
+        ls.start().get();
+        cg.emplace(schema, ls);
+        table.groups.push_back(&*cg);
+        setup_guard = compaction_manager().disable_compaction(*cg).get();
+    }
+
+    ~major_compaction_env() {
+        as.request_abort();
+        setup_guard.reset();
+        table.groups.clear();
+        cg.reset();
+        ls.stop().get();
+    }
+
+    replica::logstor::compaction_manager& compaction_manager() {
+        return ls.get_compaction_manager();
+    }
+
+    uint64_t segment_bytes(size_t segment_count) {
+        return segment_count * ls.get_segment_manager().get_segment_size();
+    }
+
+    mutation make_record(size_t key, api::timestamp_type ts) {
+        return make_kv_mutation(schema, fmt::format("pk{}", key), sstring(value_size, 'x'), ts);
+    }
+
+    // Writes `count` segments of new keys to the group. All their records are live.
+    void fill_segments(size_t count) {
+        for (size_t i = 0; i < count; ++i) {
+            const size_t key = latest.size();
+            const std::array ms{make_record(key, 1), make_record(key + 1, 1), make_record(key + 2, 1), make_record(key + 3, 1)};
+            write_and_flush_segment(ls, *cg, ms);
+            latest.insert(latest.end(), ms.begin(), ms.end());
+        }
+    }
+
+    // Writes new versions of the keys [first_key, first_key + records_per_segment) to one new
+    // segment of the group.
+    void overwrite_segment(size_t first_key) {
+        const std::array ms{make_record(first_key, 2), make_record(first_key + 1, 2), make_record(first_key + 2, 2), make_record(first_key + 3, 2)};
+        write_and_flush_segment(ls, *cg, ms);
+        std::ranges::copy(ms, latest.begin() + first_key);
+    }
+
+    // Returns the highest segment_seq of the segments of the group.
+    segment_sequence highest_segment_seq() {
+        segment_sequence highest{0};
+        const auto& segments = cg->logstor_segments();
+        for (size_t i = 0; i < segments.segment_count(); ++i) {
+            highest = std::max(highest, segments.segment_at(i).seq);
+        }
+        return highest;
+    }
+
+    future<> major_compact() {
+        return compaction_manager().major_compact(table, as, progress);
+    }
+
+    // Waits for a major compaction. Aborts a major compaction that does not end, so that the test
+    // fails and does not wait for ever.
+    void get(future<> major) {
+        timer<lowres_clock> give_up([this] { as.request_abort(); });
+        give_up.arm(std::chrono::seconds(120));
+        major.get();
+    }
+
+    std::vector<record_location> latest_locations() {
+        std::vector<record_location> locations;
+        for (const auto& m : latest) {
+            auto location = lookup_location(cg->logstor_index(), make_index_key(*schema, m.decorated_key()), *schema);
+            BOOST_REQUIRE(location);
+            locations.push_back(*location);
+        }
+        return locations;
+    }
+
+    void require_latest_readable() {
+        for (const auto& m : latest) {
+            auto actual = read_mutation(ls, schema, cg->logstor_index(), m.decorated_key(), schema->full_slice()).get();
+            BOOST_REQUIRE(actual);
+            assert_that(*actual).is_equal_to(m);
+        }
+    }
+};
+
+static uint64_t read_segment_manager_counter(std::string_view name) {
+    return uint64_t(read_segment_manager_metric(name));
+}
+
+// Checks that a major compaction rewrites every segment of the table one time, also when all the
+// records of the segments are live, and that the segments that it writes are above the segments
+// that it read.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_rewrites_every_segment_below_the_cutoff) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+    BOOST_REQUIRE_EQUAL(env.cg->logstor_segments().segment_count(), segment_count);
+    const auto locations_before = env.latest_locations();
+    const auto highest_seq_before = env.highest_segment_seq();
+    const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+    const auto records_rewritten_before = read_segment_manager_counter("compaction_records_rewritten");
+
+    BOOST_REQUIRE(!env.progress.total_bytes());
+    env.setup_guard.reset();
+    env.get(env.major_compact());
+
+    BOOST_REQUIRE_EQUAL(env.progress.total_bytes().value(), env.segment_bytes(segment_count));
+    BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), env.segment_bytes(segment_count));
+    BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_segments_in") - segments_in_before, segment_count);
+    BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_records_rewritten") - records_rewritten_before,
+            segment_count * major_compaction_env::records_per_segment);
+    // A job writes at most as many segments as it reads.
+    BOOST_REQUIRE_LE(env.cg->logstor_segments().segment_count(), segment_count);
+
+    // A job frees an input segment only after it wrote the records of the segment, so each record is
+    // in another segment now.
+    const auto locations_after = env.latest_locations();
+    for (size_t i = 0; i < locations_before.size(); ++i) {
+        BOOST_REQUIRE(locations_after[i].segment != locations_before[i].segment);
+    }
+    env.require_latest_readable();
+
+    BOOST_REQUIRE(env.cg->logstor_segments().segment_seq_lower_bound() > highest_seq_before);
+}
+
+// Checks that a major compaction drops the dead records of segments above the utilization
+// threshold, which automatic compaction does not take.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_drops_the_dead_records_of_segments_above_the_threshold) {
+    major_compaction_env env;
+    constexpr size_t segment_count = 20;
+    constexpr size_t records_per_segment = major_compaction_env::records_per_segment;
+    // The timestamp tells the three kinds of records apart.
+    constexpr api::timestamp_type stays_live = 1;
+    constexpr api::timestamp_type overwritten = 2;
+    constexpr api::timestamp_type new_version = 3;
+
+    // Each segment has one dead record of four, so its utilization is about 0.7.
+    std::vector<mutation> new_versions;
+    for (size_t segment = 0; segment < segment_count; ++segment) {
+        const size_t key = segment * records_per_segment;
+        const std::array ms{env.make_record(key, overwritten), env.make_record(key + 1, stays_live),
+                env.make_record(key + 2, stays_live), env.make_record(key + 3, stays_live)};
+        write_and_flush_segment(env.ls, *env.cg, ms);
+        new_versions.push_back(env.make_record(key, new_version));
+    }
+    for (size_t i = 0; i < new_versions.size(); i += records_per_segment) {
+        write_and_flush_segment(env.ls, *env.cg, std::span<const mutation>(new_versions).subspan(i, records_per_segment));
+    }
+    const auto segments_before = env.cg->logstor_segments().segment_count();
+    BOOST_REQUIRE_EQUAL(segments_before, segment_count + segment_count / records_per_segment);
+
+    auto count_records = [&] {
+        auto snapshot = env.ls.get_segment_manager().make_snapshot(*env.cg).get();
+        return count_records_by_timestamp(env.ls, snapshot);
+    };
+
+    env.setup_guard.reset();
+    BOOST_REQUIRE_EQUAL(count_records()[overwritten], segment_count);
+
+    env.get(env.major_compact());
+
+    auto counts = count_records();
+    BOOST_REQUIRE_EQUAL(counts.count(overwritten), 0u);
+    BOOST_REQUIRE_EQUAL(counts[stays_live], segment_count * (records_per_segment - 1));
+    BOOST_REQUIRE_EQUAL(counts[new_version], segment_count);
+    BOOST_REQUIRE_LT(env.cg->logstor_segments().segment_count(), segments_before);
+}
+
+// Checks that a major compaction completes when the writes left free only the compaction reserve
+// of the segment pool, and that it does not take more segments than it frees.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_completes_at_the_compaction_reserve) {
+    constexpr size_t segment_size = 128 * 1024;
+    constexpr size_t segment_count = 256;
+    major_compaction_env env(logstor_params{
+        .segment_size = segment_size,
+        .disk_size = segment_count * segment_size,
+    });
+    auto free_segments = [&] {
+        return segment_count - env.ls.get_segment_manager().get_usage().segment_bytes_in_use / segment_size;
+    };
+    // The compaction reserve, and the few segments that a write holds besides it.
+    constexpr size_t setup_free_segments = compaction_segment_reserve + 4;
+    while (free_segments() > setup_free_segments) {
+        env.fill_segments(1);
+    }
+    const auto free_before = free_segments();
+
+    env.setup_guard.reset();
+    env.get(env.major_compact());
+
+    BOOST_REQUIRE_GT(env.progress.total_bytes().value(), env.segment_bytes(segment_count / 2));
+    BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), env.progress.total_bytes().value());
+    BOOST_REQUIRE_GE(free_segments(), free_before);
+    env.require_latest_readable();
+}
+
+// Checks that a major compaction waits while a group that is not registered with the compaction
+// manager holds segments below the cutoff, and that it ends when the table no longer has the group,
+// or fails when the table stops.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_waits_for_a_stopped_group) {
+    for (bool table_stops : {false, true}) {
+        major_compaction_env env;
+        constexpr size_t segment_count = 4;
+        env.fill_segments(segment_count);
+        // A group that stopped keeps its segments, as a merging group does until the merge moves
+        // them.
+        env.setup_guard.reset();
+        env.compaction_manager().remove(*env.cg).get();
+        const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+
+        // A major compaction that does not wait would end before its first yield.
+        auto major = env.major_compact();
+        BOOST_REQUIRE(!major.available());
+        BOOST_REQUIRE_EQUAL(env.progress.total_bytes().value(), env.segment_bytes(segment_count));
+        BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), 0u);
+
+        if (table_stops) {
+            env.table.stopped = true;
+            BOOST_REQUIRE_THROW(env.get(std::move(major)), gate_closed_exception);
+            BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), 0u);
+        } else {
+            // A tablet cleanup takes the group away from the table.
+            env.table.groups.clear();
+            env.get(std::move(major));
+        }
+        BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_segments_in"), segments_in_before);
+    }
+}
+
+#ifdef SCYLLA_ENABLE_ERROR_INJECTION
+
+// Makes each major compaction job wait after it selected its batch, until the test disables the
+// injection.
+class major_batch_wait {
+    static constexpr std::string_view name = "logstor_major_compaction_wait_in_batch";
+    utils::error_injection<true>& _injector = utils::get_local_injector();
+public:
+    major_batch_wait() {
+        _injector.enable(name);
+    }
+    ~major_batch_wait() {
+        release();
+    }
+    // Returns when a job waits at the injection.
+    void wait_for_a_job() {
+        BOOST_REQUIRE(eventually_true([this] { return _injector.waiters(name) == 1; }));
+    }
+    // Lets the job that waits go on, and the later jobs do not wait.
+    void release() noexcept {
+        _injector.disable(name);
+    }
+};
+
+// Checks that a major compaction ends while writes add segments to the group and make records of
+// its input segments dead, and that it does not rewrite the segments that were written after the
+// cutoff.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_ends_while_writes_add_segments) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+    const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+
+    major_batch_wait batch_wait;
+    env.setup_guard.reset();
+    auto major = env.major_compact();
+    batch_wait.wait_for_a_job();
+
+    // The first job selected its batch. New segments join the group now, and the records of the
+    // first and of the last segment below the cutoff become dead.
+    constexpr size_t new_segment_count = 3;
+    env.fill_segments(new_segment_count);
+    env.overwrite_segment(0);
+    env.overwrite_segment((segment_count - 1) * major_compaction_env::records_per_segment);
+
+    batch_wait.release();
+    env.get(std::move(major));
+
+    BOOST_REQUIRE_EQUAL(env.progress.total_bytes().value(), env.segment_bytes(segment_count));
+    BOOST_REQUIRE_LE(read_segment_manager_counter("compaction_segments_in") - segments_in_before, segment_count);
+    BOOST_REQUIRE_GE(env.cg->logstor_segments().segment_count(), new_segment_count + 2);
+    env.require_latest_readable();
+}
+
+// Checks that a split compaction that waits for the group runs after the job in progress of a
+// major compaction, and not after its last job, and that the major compaction then rewrites the
+// segments that the split moved, in the group that got them.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_gives_the_group_to_a_split_that_waits) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+    const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+    // The groups of a split share the index. Compaction of the target stays disabled until the
+    // test checks the progress, so that the major compaction cannot rewrite the segments there.
+    test_logstor_group target(env.schema, env.ls, env.cg->logstor_index());
+    auto target_guard = std::make_optional(env.compaction_manager().disable_compaction(target).get());
+    env.table.groups.push_back(&target);
+
+    major_batch_wait batch_wait;
+    env.setup_guard.reset();
+    auto major = env.major_compact();
+    batch_wait.wait_for_a_job();
+
+    // Every token is on one side of this split, so the split moves each segment whole to the target.
+    auto split = env.compaction_manager().submit_split_compaction(*env.cg,
+            [] (dht::token) -> mutation_writer::token_group_id { return 0; },
+            [&target] (log_segment_id, dht::token, dht::token) -> logstor_group& { return target; });
+    BOOST_REQUIRE(!split.available());
+
+    batch_wait.release();
+    split.get();
+
+    // The split ran before the second job of the major compaction, so the segments of that job are
+    // in the target now, and they are not done.
+    BOOST_REQUIRE(env.cg->logstor_segments().empty());
+    const auto completed_by_first_job = env.progress.completed_bytes();
+    BOOST_REQUIRE_GT(completed_by_first_job, 0u);
+    BOOST_REQUIRE_LT(completed_by_first_job, env.segment_bytes(segment_count));
+    BOOST_REQUIRE(!major.available());
+
+    target_guard.reset();
+    env.get(std::move(major));
+    BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_segments_in") - segments_in_before, segment_count);
+    env.require_latest_readable();
+}
+
+// Checks that disable_compaction() waits only for the job in progress of a major compaction, that
+// the major compaction waits while compaction of the group is disabled, and that it completes
+// after that.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_waits_while_compaction_of_the_group_is_disabled) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+    const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+
+    major_batch_wait batch_wait;
+    env.setup_guard.reset();
+    auto major = env.major_compact();
+    batch_wait.wait_for_a_job();
+
+    auto disabled = env.compaction_manager().disable_compaction(*env.cg);
+    BOOST_REQUIRE(!disabled.available());
+    batch_wait.release();
+    auto guard = std::make_optional(disabled.get());
+    const auto completed_by_first_job = env.progress.completed_bytes();
+    BOOST_REQUIRE_GT(completed_by_first_job, 0u);
+    BOOST_REQUIRE_LT(completed_by_first_job, env.segment_bytes(segment_count));
+
+    // The writes give the major compaction time to run, and it does not.
+    env.fill_segments(2);
+    BOOST_REQUIRE(!major.available());
+    BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), completed_by_first_job);
+
+    guard.reset();
+    env.get(std::move(major));
+    BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_segments_in") - segments_in_before, segment_count);
+    env.require_latest_readable();
+}
+
+// Checks that the removal of the group ends the job in progress of a major compaction, and that the
+// removal does not wait for the jobs that the major compaction did not start.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_ends_its_jobs_when_the_group_is_removed) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+
+    major_batch_wait batch_wait;
+    env.setup_guard.reset();
+    auto major = env.major_compact();
+    batch_wait.wait_for_a_job();
+
+    // The removal aborts the job that waits.
+    env.compaction_manager().remove(*env.cg).get();
+
+    // The removed group keeps its segments, so they are not done, and the major compaction waits.
+    BOOST_REQUIRE(!major.available());
+    BOOST_REQUIRE_EQUAL(env.progress.completed_bytes(), 0u);
+    env.table.groups.clear();
+    env.get(std::move(major));
+    env.require_latest_readable();
+}
+
+// Checks that an abort ends a major compaction during a job, that the progress keeps its total,
+// and that a new major compaction then rewrites every segment.
+SEASTAR_THREAD_TEST_CASE(test_logstor_major_compaction_abort_ends_the_job_in_progress) {
+    major_compaction_env env;
+    constexpr size_t segment_count = major_compaction_env::two_batch_segment_count;
+    env.fill_segments(segment_count);
+    const auto segments_in_before = read_segment_manager_counter("compaction_segments_in");
+
+    major_batch_wait batch_wait;
+    env.setup_guard.reset();
+    abort_source as;
+    major_compaction_progress aborted;
+    auto major = env.compaction_manager().major_compact(env.table, as, aborted);
+    batch_wait.wait_for_a_job();
+
+    as.request_abort();
+    BOOST_REQUIRE_THROW(major.get(), abort_requested_exception);
+    BOOST_REQUIRE_EQUAL(aborted.total_bytes().value(), env.segment_bytes(segment_count));
+    BOOST_REQUIRE_EQUAL(aborted.completed_bytes(), 0u);
+    batch_wait.release();
+
+    env.get(env.major_compact());
+    BOOST_REQUIRE_EQUAL(read_segment_manager_counter("compaction_segments_in") - segments_in_before, segment_count);
+    env.require_latest_readable();
+}
+
+#endif // SCYLLA_ENABLE_ERROR_INJECTION
 
 // The writes and the separator do not take the compaction reserve of the segment pool, so the store
 // refuses a disk too small to take a write and copy it to its group besides the reserve, and on the

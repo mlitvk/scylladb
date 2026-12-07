@@ -15,6 +15,7 @@
 #include "segment_stats.hh"
 #include "segment_ref.hh"
 #include <seastar/core/format.hh>
+#include <seastar/core/sstring.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/semaphore.hh>
 #include <seastar/util/noncopyable_function.hh>
@@ -230,6 +231,22 @@ public:
         return *_segment_list[index];
     }
 
+    // Returns a lower bound of the segment_seq of the segments of the set, so no segment of the set
+    // has a lower segment_seq. Each segment can be above the bound, because the removal of a
+    // segment does not raise the bound, except the removal of the last segment.
+    // Returns empty_set_seq_bound for an empty set.
+    segment_sequence segment_seq_lower_bound() const noexcept {
+        return _segment_seq_lower_bound;
+    }
+
+    // Makes the lower bound exact. `lowest` must be the lowest segment_seq of the segments that the
+    // set holds at the call, or empty_set_seq_bound for an empty set.
+    void set_segment_seq_lower_bound(segment_sequence lowest) noexcept {
+        _segment_seq_lower_bound = lowest;
+    }
+
+    static constexpr segment_sequence empty_set_seq_bound{std::numeric_limits<uint64_t>::max()};
+
     const segment_stats& stats() const noexcept {
         return _stats;
     }
@@ -256,6 +273,7 @@ private:
     // The statistics of this set, and the shard-wide statistics that get the same changes.
     segment_stats _stats;
     shard_segment_totals* _shard_stats;
+    segment_sequence _segment_seq_lower_bound{empty_set_seq_bound};
 
     // Makes room for one more segment, so that the following link() cannot fail. Only useful when
     // nothing can be added to the set in between, since the room is not reserved for a caller.
@@ -289,6 +307,7 @@ private:
         if (_shard_stats) {
             _shard_stats->add_segment(record_bytes, bucket);
         }
+        _segment_seq_lower_bound = std::min(_segment_seq_lower_bound, desc.seq);
     }
 
     // Validates the invariants of every removal path, and aborts rather than throwing, both
@@ -317,6 +336,9 @@ private:
         _segment_list.pop_back();
         desc.owner = nullptr;
         desc.index_in_set = segment_descriptor::no_index;
+        if (_segment_list.empty()) {
+            _segment_seq_lower_bound = empty_set_seq_bound;
+        }
     }
 };
 
@@ -414,6 +436,50 @@ public:
     compaction_reenabler& operator=(const compaction_reenabler&) = delete;
 };
 
+// The compaction groups that one table has on this shard, which a major compaction of the table
+// reads.
+class table_groups {
+public:
+    virtual ~table_groups() = default;
+
+    // Returns the name of the table for the log messages.
+    virtual sstring table_name() const = 0;
+
+    // Calls `fn` with each compaction group of the table, also with a stopped group that still
+    // holds segments. Each group is valid until `fn` returns, and the function does not yield.
+    // Throws when the table stops.
+    virtual void for_each_group(noncopyable_function<void (logstor_group&)> fn) = 0;
+};
+
+// The progress of a major compaction of a table, in bytes of segments.
+class major_compaction_progress {
+    // The segments that the compaction groups of the table owned at the cutoff. It has no value
+    // before the cutoff.
+    std::optional<uint64_t> _segments_total;
+    // The segments of the total that need no more work: a job of the major compaction rewrote them,
+    // or another operation freed them. A segment that moved to another compaction group counts
+    // when a job rewrites it there, so each segment counts once.
+    uint64_t _segments_done{0};
+    uint64_t _segment_size{0};
+    bool _ended{false};
+
+public:
+    // Sets the total, which does not change after that, also when the major compaction fails.
+    void start(uint64_t segments_total, uint64_t segment_size) noexcept;
+    void add_done(uint64_t segment_count) noexcept;
+    // Marks the major compaction as ended with no error.
+    void end() noexcept;
+
+    // Returns the bytes of the segments that the major compaction must rewrite, or no value before
+    // the major compaction reads its cutoff.
+    std::optional<uint64_t> total_bytes() const noexcept;
+    // Returns the bytes of the segments that need no more work, at most the total.
+    // A segment that joins a group after the cutoff can make the done segments more than the total,
+    // and a segment that another operation frees before a walk finds it is never done. So after an
+    // end with no error, the function returns the total.
+    uint64_t completed_bytes() const noexcept;
+};
+
 class compaction_manager {
 public:
     virtual ~compaction_manager() = default;
@@ -429,6 +495,22 @@ public:
     virtual void on_automatic_compaction_enabled() noexcept = 0;
 
     virtual future<> submit_split_compaction(logstor_group& src, mutation_writer::classify_by_token_group, split_target_group) = 0;
+
+    // Runs a major compaction of a table: rewrites each segment that a group of the table owns at
+    // the start, also a segment in which all the records are live, and not the segments that the
+    // groups get later.
+    // The groups are rewritten one at a time, in batches, with one compaction job of the group for
+    // each batch. So between two batches the group is free for a split compaction, for
+    // disable_compaction() and for automatic compaction. While compaction of a group is disabled,
+    // the major compaction waits.
+    // A stopped group keeps its segments until a tablet merge moves them to another group or a
+    // tablet cleanup frees them, so the major compaction also waits while a stopped group of the
+    // table holds a segment that it must rewrite.
+    // Adds its progress to `progress` while it runs.
+    // Throws when a job fails, when the compaction manager takes no jobs, when
+    // table_groups::for_each_group() throws, and abort_requested_exception when `as` requests an
+    // abort.
+    virtual future<> major_compact(table_groups&, abort_source& as, major_compaction_progress&) = 0;
 
     virtual future<> stop_ongoing_compactions(logstor_group&) = 0;
 
