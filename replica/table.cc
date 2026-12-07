@@ -18,6 +18,7 @@
 #include <seastar/coroutine/switch_to.hh>
 #include <seastar/coroutine/as_future.hh>
 #include <seastar/core/bitops.hh>
+#include <seastar/core/sleep.hh>
 #include <seastar/util/closeable.hh>
 #include <seastar/util/defer.hh>
 
@@ -3130,6 +3131,65 @@ table::compact_all_sstables(tasks::task_info info, do_flush do_flush, bool consi
         auto lock_holder = co_await _compaction_manager.get_incremental_repair_read_lock(view, "compact_all_sstables");
         co_await _compaction_manager.perform_major_compaction(view, info, consider_only_existing_data, pre_flush_gc_state);
     });
+}
+
+// The time that a major compaction of a logstor table waits before it reads the compaction groups
+// again, when a group still holds segments that the major compaction cannot rewrite there. It is
+// short, because the wait ends with the tablet operation that stopped the group.
+static constexpr auto logstor_major_compaction_retry_delay = std::chrono::milliseconds(100);
+
+future<> table::major_compact_logstor(do_flush do_flush, abort_source& as, logstor::major_compaction_progress& progress) {
+    if (do_flush) {
+        co_await flush();
+    }
+    auto& compaction_manager = get_logstor_compaction_manager();
+    // Each segment that a compaction group owns now is below the cutoff, and each segment that the
+    // major compaction writes is not below it.
+    const auto cutoff = get_logstor_segment_manager().next_segment_seq();
+    tlogger.info("Major compaction of logstor table {}.{} starts for the segments below sequence {}",
+            _schema->ks_name(), _schema->cf_name(), cutoff.value);
+
+    bool logged_another_round = false;
+    while (true) {
+        as.check();
+        _async_gate.check();
+        // The list also has a group that stopped. Such a group keeps its segments until a tablet
+        // merge moves them to another group, or until the tablet cleanup frees them.
+        utils::chunked_vector<compaction_group_ptr> groups;
+        _sg_manager->for_each_storage_group([&groups] (size_t, storage_group& sg) {
+            sg.for_each_compaction_group([&groups] (const compaction_group_ptr& cg) {
+                groups.push_back(cg);
+            });
+        });
+        // The pass over one group waits while compaction of the group is disabled. So the pass over
+        // the group that a tablet merge fills ends after the merge.
+        for (const auto& cg : groups) {
+            co_await compaction_manager.rewrite_segments_below(cg->as_logstor_group(), cutoff, as, progress);
+        }
+
+        // A tablet split or merge can move a segment to a group after the pass over that group, and
+        // it can replace the groups. So the major compaction ends only when no group of the table
+        // can hold a segment below the cutoff, which this check reads with no yield.
+        bool complete = true;
+        _sg_manager->for_each_storage_group([&complete, cutoff] (size_t, storage_group& sg) {
+            sg.for_each_compaction_group([&complete, cutoff] (const compaction_group_ptr& cg) {
+                complete = complete && cg->logstor_segments().segment_seq_lower_bound() >= cutoff;
+            });
+        });
+        if (complete) {
+            break;
+        }
+        if (!std::exchange(logged_another_round, true)) {
+            tlogger.info("Major compaction of logstor table {}.{} reads its compaction groups again, because a group can still hold a segment below sequence {}",
+                    _schema->ks_name(), _schema->cf_name(), cutoff.value);
+        }
+        // An abort ends the sleep with an error, and the check at the start of the loop throws.
+        auto slept = co_await coroutine::as_future(seastar::sleep_abortable(logstor_major_compaction_retry_delay, as));
+        slept.ignore_ready_future();
+    }
+
+    tlogger.info("Major compaction of logstor table {}.{} ended for the segments below sequence {}",
+            _schema->ks_name(), _schema->cf_name(), cutoff.value);
 }
 
 void table::start_compaction() {

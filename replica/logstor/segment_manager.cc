@@ -1715,6 +1715,7 @@ future<> compaction_manager_impl::submit_normal_compaction(logstor_group& cg, co
 }
 
 future<> compaction_manager_impl::submit_split_compaction(logstor_group& src, mutation_writer::classify_by_token_group classifier, split_target_group target_group) {
+    logstor_logger.debug("Split compaction of a group of table {} is requested", src.table_id());
     co_await submit_group_compaction(src, [this, &src, classifier = std::move(classifier), target_group = std::move(target_group)] (group_compaction_state& state) mutable {
         return do_split_compaction(src, std::move(classifier), std::move(target_group), state.as);
     }, _cfg.split_compaction_sg);

@@ -1222,6 +1222,16 @@ public:
     // sitting in the memtable, will be compacted with shadowed data.
     future<> compact_all_sstables(tasks::task_info info, do_flush = do_flush::yes, bool consider_only_existing_data = false);
 
+    // Runs a major compaction of a logstor table on this shard: rewrites each segment that a
+    // compaction group of the table owns when the function starts, or when the flush ends with
+    // `do_flush`, also a segment in which all the records are live. It does not rewrite the
+    // segments that the table gets later. The table must use logstor.
+    // Adds its progress to `progress` while it runs.
+    // Throws abort_requested_exception when `as` requests an abort, and gate_closed_exception when
+    // the table stops.
+    // The caller must hold the table during the call.
+    future<> major_compact_logstor(do_flush, abort_source& as, logstor::major_compaction_progress& progress);
+
     future<bool> snapshot_exists(sstring name);
 
     db::replay_position set_low_replay_position_mark();

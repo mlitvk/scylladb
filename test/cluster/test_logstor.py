@@ -17,8 +17,9 @@ import pytest
 import logging
 from test.pylib.tablets import get_tablet_count, get_tablet_replica
 from test.pylib.util import wait_for
-from test.pylib.rest_client import ScyllaMetricsLine
+from test.pylib.rest_client import HTTPError, ScyllaMetricsLine
 from test.cluster.test_hints import await_sync_point, create_sync_point, get_hint_metrics
+from test.cluster.tasks.task_manager_client import TaskManagerClient
 
 logger = logging.getLogger(__name__)
 
@@ -805,6 +806,278 @@ async def test_compaction(manager: ScyllaClusterManager):
                 return True
             await manager.api.logstor_compaction(servers[0].ip_addr)
         await wait_for(segments_compacted, time.time() + 60)
+
+# A value of this size fills one segment, so each write of the major compaction tests makes one
+# segment of the table.
+major_compaction_value = 'x' * (120 * 1024)
+major_compaction_batch_wait = 'logstor_major_compaction_wait_in_batch'
+
+async def compaction_segment_counters(manager: ScyllaClusterManager, server) -> tuple[int, int]:
+    """Returns the segments that compaction read and the segments that it wrote on the node."""
+    metrics = await manager.metrics.query(server.ip_addr)
+    return (int(metrics.get("scylla_logstor_sm_compaction_segments_in") or 0),
+            int(metrics.get("scylla_logstor_sm_compaction_segments_out") or 0))
+
+async def table_segment_count(manager: ScyllaClusterManager, server, ks: str, table: str) -> int:
+    metrics = await manager.metrics.query(server.ip_addr)
+    return int(metrics.get("scylla_column_family_logstor_segments", {'ks': ks, 'cf': table}) or 0)
+
+async def test_major_compaction_rewrites_every_segment(manager: ScyllaClusterManager):
+    """
+    A major compaction of a logstor table, which is what nodetool compact starts, flushes the
+    table and rewrites each of its segments, also a segment in which all the records are live.
+    Automatic compaction and the explicit logstor compaction do not take such a segment.
+    """
+    cmdline = ['--logger-log-level', 'logstor=debug', '--smp=1']
+    server = await manager.server_add(cmdline=cmdline)
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH tablets={'initial':1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        # Automatic compaction is off, so that only the major compaction changes the counters.
+        await manager.api.disable_autocompaction(server.ip_addr, ks, "test")
+
+        live_keys = 10
+        overwrites = 5
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        for pk in range(live_keys):
+            await cql.run_async(insert, [pk, major_compaction_value])
+        # Only the last write of this key is live.
+        for _ in range(overwrites):
+            await cql.run_async(insert, [100, major_compaction_value])
+        live_segments = live_keys + 1
+
+        # The test does not flush the table, because the major compaction does.
+        segments_in, segments_out = await compaction_segment_counters(manager, server)
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "test")
+        segments_in_1, segments_out_1 = await compaction_segment_counters(manager, server)
+        assert segments_in_1 - segments_in == live_keys + overwrites
+        assert segments_out_1 - segments_out == live_segments
+        assert await table_segment_count(manager, server, ks, "test") == live_segments
+
+        # The task of the major compaction reports each segment that it found as completed.
+        tm = TaskManagerClient(manager.api)
+        tasks = [task for task in await tm.list_tasks(server.ip_addr, "compaction", keyspace=ks) if task.type == "major compaction"]
+        assert len(tasks) == 1
+        status = await manager.api.get_task_status(server.ip_addr, tasks[0].task_id)
+        assert status["state"] == "done"
+        assert status["progress_total"] == (live_keys + overwrites) * segment_size
+        assert status["progress_completed"] == status["progress_total"]
+
+        # All the records of each segment are live now, and a major compaction rewrites them again.
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "test")
+        segments_in_2, segments_out_2 = await compaction_segment_counters(manager, server)
+        assert segments_in_2 - segments_in_1 == live_segments
+        assert segments_out_2 - segments_out_1 == live_segments
+        assert await table_segment_count(manager, server, ks, "test") == live_segments
+
+        rows = await cql.run_async(f"SELECT pk FROM {ks}.test")
+        assert sorted(row.pk for row in rows) == list(range(live_keys)) + [100]
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_major_compaction_abort(manager: ScyllaClusterManager):
+    """
+    An abort of the major compaction task ends the major compaction of a logstor table while a
+    job of it is in progress. The table keeps its data, and a later major compaction completes.
+    """
+    cmdline = ['--logger-log-level', 'logstor=debug', '--logger-log-level', 'debug_error_injection=debug', '--smp=1']
+    server = await manager.server_add(cmdline=cmdline)
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH tablets={'initial':1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await manager.api.disable_autocompaction(server.ip_addr, ks, "test")
+
+        keys = 10
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        for pk in range(keys):
+            await cql.run_async(insert, [pk, major_compaction_value])
+
+        server_log = await manager.server_open_log(server.server_id)
+        log_mark = await server_log.mark()
+        segments_in, _ = await compaction_segment_counters(manager, server)
+
+        # The first job of the major compaction waits after it selected its batch.
+        await manager.api.enable_injection(server.ip_addr, major_compaction_batch_wait, one_shot=True)
+        compaction = asyncio.create_task(manager.api.keyspace_compaction(server.ip_addr, ks, "test"))
+        await server_log.wait_for(f'{major_compaction_batch_wait}: waiting for message', from_mark=log_mark, timeout=60)
+
+        tm = TaskManagerClient(manager.api)
+        tasks = [task for task in await tm.list_tasks(server.ip_addr, "compaction", keyspace=ks) if task.type == "major compaction"]
+        assert len(tasks) == 1
+        task_id = tasks[0].task_id
+
+        # The task reports its progress in bytes of segments. The job did not rewrite its batch yet.
+        status = await manager.api.get_task_status(server.ip_addr, task_id)
+        assert status["progress_units"] == "bytes"
+        assert status["progress_total"] == keys * segment_size
+        assert status["progress_completed"] == 0
+
+        await manager.api.abort_task(server.ip_addr, task_id)
+
+        # The test sends no message to the injection, so only the abort can end the job.
+        with pytest.raises(HTTPError):
+            await compaction
+        status = await manager.api.get_task_status(server.ip_addr, task_id)
+        assert status["state"] == "failed"
+        assert status["progress_completed"] == 0
+        assert (await compaction_segment_counters(manager, server))[0] == segments_in
+        assert (await cql.run_async(f"SELECT count(*) FROM {ks}.test"))[0].count == keys
+
+        await manager.api.keyspace_compaction(server.ip_addr, ks, "test")
+        assert (await compaction_segment_counters(manager, server))[0] - segments_in == keys
+        assert (await cql.run_async(f"SELECT count(*) FROM {ks}.test"))[0].count == keys
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_major_compaction_with_tablet_split(manager: ScyllaClusterManager):
+    """
+    A tablet split does not wait for the end of a major compaction of its table, only for the
+    job in progress. The split moves the segments that the major compaction did not reach to the
+    new compaction groups, and the major compaction rewrites them there.
+    """
+    cmdline = [
+        '--logger-log-level', 'logstor=debug',
+        '--logger-log-level', 'debug_error_injection=debug',
+        '--smp=1',
+    ]
+    cfg = {
+        'tablet_load_stats_refresh_interval_in_seconds': 1,
+    }
+    server = await manager.server_add(cmdline=cmdline, config=cfg)
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await manager.api.disable_autocompaction(server.ip_addr, ks, "test")
+
+        # More segments than one job of the major compaction takes, so that the split gets the
+        # group between two jobs.
+        keys = 40
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        for pk in range(keys):
+            await cql.run_async(insert, [pk, major_compaction_value])
+        await manager.api.keyspace_flush(server.ip_addr, ks, "test")
+        assert await table_segment_count(manager, server, ks, "test") == keys
+
+        server_log = await manager.server_open_log(server.server_id)
+        log_mark = await server_log.mark()
+        segments_in, _ = await compaction_segment_counters(manager, server)
+
+        await manager.api.enable_injection(server.ip_addr, major_compaction_batch_wait, one_shot=True)
+        compaction = asyncio.create_task(manager.api.keyspace_compaction(server.ip_addr, ks, "test"))
+        await server_log.wait_for(f'{major_compaction_batch_wait}: waiting for message', from_mark=log_mark, timeout=60)
+
+        # The split compaction of the group waits for the job that the injection holds.
+        await cql.run_async(f"ALTER TABLE {ks}.test WITH tablets={{'min_tablet_count': 2}}")
+        await server_log.wait_for('Split compaction of a group of table .* is requested', from_mark=log_mark, timeout=60)
+        await manager.api.message_injection(server.ip_addr, major_compaction_batch_wait)
+
+        await compaction
+
+        async def tablet_split_finished():
+            if await get_tablet_count(manager, server, ks, 'test') >= 2:
+                return True
+        await wait_for(tablet_split_finished, time.time() + 60)
+
+        # Each segment of the table has one record, so the split rewrites no segment, and the
+        # major compaction rewrote each of the segments one time.
+        assert (await compaction_segment_counters(manager, server))[0] - segments_in == keys
+        assert (await cql.run_async(f"SELECT count(*) FROM {ks}.test"))[0].count == keys
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_major_compaction_with_tablet_merge(manager: ScyllaClusterManager):
+    """
+    A tablet merge stops the compaction groups that it merges, which ends the job in progress of
+    a major compaction of the table. The major compaction then waits for the merge and rewrites
+    the segments in the compaction group that the merge filled.
+    """
+    cmdline = [
+        '--logger-log-level', 'logstor=debug',
+        '--logger-log-level', 'debug_error_injection=debug',
+        '--smp=1',
+    ]
+    cfg = {
+        'tablet_load_stats_refresh_interval_in_seconds': 1,
+    }
+    server = await manager.server_add(cmdline=cmdline, config=cfg)
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await manager.api.disable_autocompaction(server.ip_addr, ks, "test")
+
+        async def wait_for_tablet_count(expected: int):
+            async def tablet_count_reached():
+                if await get_tablet_count(manager, server, ks, 'test') == expected:
+                    return True
+            await wait_for(tablet_count_reached, time.time() + 60)
+
+        await cql.run_async(f"ALTER TABLE {ks}.test WITH tablets={{'min_tablet_count': 2}}")
+        await wait_for_tablet_count(2)
+
+        keys = 40
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        for pk in range(keys):
+            await cql.run_async(insert, [pk, major_compaction_value])
+        await manager.api.keyspace_flush(server.ip_addr, ks, "test")
+        assert await table_segment_count(manager, server, ks, "test") == keys
+
+        server_log = await manager.server_open_log(server.server_id)
+        log_mark = await server_log.mark()
+        segments_in, _ = await compaction_segment_counters(manager, server)
+
+        await manager.api.enable_injection(server.ip_addr, major_compaction_batch_wait, one_shot=True)
+        compaction = asyncio.create_task(manager.api.keyspace_compaction(server.ip_addr, ks, "test"))
+        await server_log.wait_for(f'{major_compaction_batch_wait}: waiting for message', from_mark=log_mark, timeout=60)
+
+        # The test sends no message to the injection. The merge stops the group of the job that
+        # waits there, which ends the job.
+        await cql.run_async(f"ALTER TABLE {ks}.test WITH tablets={{'min_tablet_count': 1}}")
+        await server_log.wait_for('Detected tablet merge for table', from_mark=log_mark, timeout=60)
+
+        await compaction
+        await wait_for_tablet_count(1)
+
+        # The job that the merge ended rewrote nothing, so the major compaction rewrote each
+        # segment one time, after the merge.
+        assert (await compaction_segment_counters(manager, server))[0] - segments_in == keys
+        assert (await cql.run_async(f"SELECT count(*) FROM {ks}.test"))[0].count == keys
+
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_drop_table_during_major_compaction(manager: ScyllaClusterManager):
+    """
+    DROP TABLE waits for the job in progress of a major compaction of the table, and not for the
+    rest of the major compaction. The major compaction then ends with no error.
+    """
+    cmdline = ['--logger-log-level', 'logstor=debug', '--logger-log-level', 'debug_error_injection=debug', '--smp=1']
+    server = await manager.server_add(cmdline=cmdline)
+    cql = manager.get_cql()
+
+    async with new_test_keyspace(manager, "WITH tablets={'initial':1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await manager.api.disable_autocompaction(server.ip_addr, ks, "test")
+
+        keys = 40
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        for pk in range(keys):
+            await cql.run_async(insert, [pk, major_compaction_value])
+
+        server_log = await manager.server_open_log(server.server_id)
+        log_mark = await server_log.mark()
+
+        await manager.api.enable_injection(server.ip_addr, major_compaction_batch_wait, one_shot=True)
+        compaction = asyncio.create_task(manager.api.keyspace_compaction(server.ip_addr, ks, "test"))
+        await server_log.wait_for(f'{major_compaction_batch_wait}: waiting for message', from_mark=log_mark, timeout=60)
+
+        drop = cql.run_async(f"DROP TABLE {ks}.test")
+        await server_log.wait_for(f"Truncating {ks}.test", from_mark=log_mark, timeout=60)
+        await manager.api.message_injection(server.ip_addr, major_compaction_batch_wait)
+
+        await drop
+        await compaction
+
+        metrics = await manager.metrics.query(server.ip_addr)
+        assert metrics.get("scylla_logstor_sm_live_record_count") == 0
 
 async def test_automatic_compaction_skips_a_table_with_autocompaction_disabled(manager: ScyllaClusterManager):
     """
