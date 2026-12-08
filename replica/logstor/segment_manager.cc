@@ -607,17 +607,19 @@ public:
 
     struct rebuild_index_result {
         // The segment info of the first chunk of each scanned segment, by segment id. A segment
-        // with no valid chunk has no segment info.
+        // with no valid chunk, or that the scan skipped, has no segment info.
         utils::chunked_vector<std::optional<segment_info>> segment_infos;
         segment_sequence max_segment_seq{0};
         // The lowest segment sequence found. It is empty when no segment holds a valid chunk.
         std::optional<segment_sequence> min_segment_seq;
-        // The records that an erased range covers, which the scan left out.
+        // The records that an erased range covers, which the scan left out. The count does not
+        // include the records of a skipped segment, because the scan does not read them.
         uint64_t erased_records{0};
     };
 
     // Scans every segment below segment_count into the indexes the resolver names, the way
     // recovery does, and leaves out the records that the erased ranges cover.
+    // Skips a full segment when the erased ranges cover all of its records.
     future<rebuild_index_result> rebuild_index(uint64_t segment_count, const index_resolver&, const erased_ranges&);
 
     struct index_segment_result {
@@ -2721,13 +2723,25 @@ future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild
             // The scanner checks the headers of the first chunk in the same way, so it would find
             // no chunk in the segments that this check skips.
             if (auto info = co_await read_segment_info(seg_id)) {
-                logstor_logger.trace("Recovering segment {} with sequence {}", seg_id, info->segment_seq);
                 const auto seq = info->segment_seq;
+                // The lowest and the highest sequence count a skipped segment too, because its chunk
+                // stays on disk until the segment is written again. So the erased range that covers
+                // the segment stays, and the next recovery skips the segment again.
                 result.max_segment_seq = std::max(result.max_segment_seq, seq);
                 result.min_segment_seq = result.min_segment_seq ? std::min(*result.min_segment_seq, seq) : seq;
-                segment_infos[seg_idx] = std::move(info);
-                const auto indexed = co_await index_segment_records(seg_id, seq, cmp_with_seq, resolve, erased);
-                result.erased_records += indexed.erased_records;
+                // A full segment holds one chunk, and its chunk header gives the table and the
+                // lowest and the highest token of its records. When the erased ranges cover all
+                // these tokens at the sequence of the segment, the scan would leave out every
+                // record of the segment.
+                const auto* full = std::get_if<segment_info::full>(&info->v);
+                if (full && erased.covers_all(full->table, full->first_token, full->last_token, seq)) {
+                    logstor_logger.trace("Skipping {} with sequence {}, because the erased ranges cover all its records", seg_id, seq);
+                } else {
+                    logstor_logger.trace("Recovering segment {} with sequence {}", seg_id, seq);
+                    segment_infos[seg_idx] = std::move(info);
+                    const auto indexed = co_await index_segment_records(seg_id, seq, cmp_with_seq, resolve, erased);
+                    result.erased_records += indexed.erased_records;
+                }
             }
             on_segment_scanned();
         }
