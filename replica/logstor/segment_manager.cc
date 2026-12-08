@@ -594,33 +594,33 @@ public:
         }, reg);
     }
 
-    struct recovery_stats {
-        // The records of a tablet that is not on this shard, which are dropped.
-        uint64_t dropped_records{0};
-        // The full segments that fit no single compaction group of this shard. Their records are
-        // separated one by one.
-        uint64_t separated_segments{0};
-    };
-
     using needs_separation = bool_class<class needs_separation_tag>;
 
     // Gives a full segment that holds a record of an index back to its compaction group.
     // `first_chunk` is the header of the first chunk of the segment, which the scan of the segment
     // returns. Returns needs_separation::yes when the records of the segment must be separated
     // instead: the segment is mixed, or it is full and fits no single group.
-    needs_separation place_recovered_segment(log_segment_id, const ondisk::chunk_header& first_chunk, recovery_stats&);
+    needs_separation place_recovered_segment(log_segment_id, const ondisk::chunk_header& first_chunk, recovery_counters&);
 
     // Separates the records of the segments that recovery listed in `_segments_to_separate`.
     future<> separate_recovered_segments();
 
+    // What a separation of recovered segments wrote through the separator, and the
+    // records it dropped because their token has no compaction group on this shard any more.
+    struct separation_counters {
+        uint64_t records{0};
+        uint64_t record_bytes{0};
+        uint64_t dropped_records{0};
+    };
+
     // Writes the live records of the segment through the separator of the group of each record.
-    future<> separate_segment_records(log_segment_id, recovery_stats&);
+    future<> separate_segment_records(log_segment_id, separation_counters&);
 
     using index_resolver = segment_manager::index_resolver;
 
     // Returns a resolver that gives the index of the table that a record belongs to, or nullptr
     // if the record does not belong to a table or compaction group of this shard.
-    index_resolver make_index_resolver(recovery_stats& stats);
+    index_resolver make_index_resolver(recovery_counters&);
 
     // The schema versions that the schema tables of a segment list, each once.
     using segment_schema_versions = utils::small_vector<table_schema_version, 2>;
@@ -635,20 +635,15 @@ public:
         segments_by_schema_version schema_version_segments;
         // The lowest segment sequence found. It is empty when no segment holds a valid chunk.
         std::optional<segment_sequence> min_segment_seq;
-        // The records that an erased range covers, which the scan left out. The count does not
-        // include the records of a skipped segment, because the scan does not read them.
-        uint64_t erased_records{0};
     };
 
     // Scans every segment below segment_count into the indexes the resolver names, the way
     // recovery does, and leaves out the records that the erased ranges cover.
     // Skips a full segment when the erased ranges cover all of its records.
-    future<rebuild_index_result> rebuild_index(uint64_t segment_count, const index_resolver&, const erased_ranges&);
+    future<rebuild_index_result> rebuild_index(uint64_t segment_count, const index_resolver&, const erased_ranges&, recovery_counters&);
 
     struct index_segment_result {
         segment_schema_versions schema_versions;
-        // The records that an erased range covers, which the scan left out.
-        uint64_t erased_records{0};
     };
 
     // Decides between two records of one key with the same timestamp: returns true if the record at
@@ -660,15 +655,16 @@ public:
     // `candidate_wins_tie` decides between two records with the same timestamp.
     // `seq` is the sequence of the segment.
     future<index_segment_result> index_segment_records(log_segment_id, segment_sequence seq, const tie_rule& candidate_wins_tie, const index_resolver&,
-            const erased_ranges&);
+            const erased_ranges&, recovery_counters&);
 
     // The function reads the erased ranges from the file, as recovery does, so that an erase counts
     // only once it is durable.
-    // The function is a coroutine, so that the resolver and the erased ranges stay alive until the
-    // scan ends.
+    // The function is a coroutine, so that the resolver, the erased ranges and the counters stay
+    // alive until the scan ends.
     future<> rebuild_index_from_disk(index_resolver resolve) {
         const auto erased = co_await erased_ranges::load(_cfg.base_dir, _file_mgr.shard());
-        co_await rebuild_index(_file_mgr.allocated_file_count() * _geometry.segments_per_file(), resolve, erased);
+        recovery_counters counters;
+        co_await rebuild_index(_file_mgr.allocated_file_count() * _geometry.segments_per_file(), resolve, erased, counters);
     }
 
     compaction_manager& get_compaction_manager() noexcept {
@@ -2781,7 +2777,6 @@ class segment_manager_impl::recovery {
     segment_manager_impl& _sm;
     file_manager::recovery _files;
     recovery_summary _summary;
-    recovery_stats _stats;
     // The highest and the lowest segment sequence on disk. The lowest is empty when no segment
     // holds a valid chunk.
     segment_sequence _max_segment_seq{0};
@@ -2827,12 +2822,11 @@ future<recovery_summary> segment_manager_impl::recovery::run() {
     co_await drop_obsolete_erased_ranges();
     co_await _files.finish();
 
-    _summary.dropped_records = _stats.dropped_records;
-    _summary.separated_segments = _stats.separated_segments;
     logstor_logger.info("Recovery complete: {} live records in {} used segments, {} free segments, {} retired segments, "
             "{} found segments, {} dropped records, {} erased records, {} full segments to separate, next segment sequence {}",
             _sm._stats.live_record_count, _summary.used_segments, _summary.free_segments, _summary.retired_segments,
-            _summary.found_segments, _summary.dropped_records, _summary.erased_records, _summary.separated_segments, _summary.next_segment_seq);
+            _summary.found_segments, _summary.counters.dropped_records, _summary.counters.records_erased, _summary.counters.separated_segments,
+            _summary.next_segment_seq);
     co_return _summary;
 }
 
@@ -2870,10 +2864,10 @@ future<> segment_manager_impl::recovery::load_erased_ranges() {
 // Scans every found segment into the indexes of the catalog, leaving out the records that an
 // erased range covers.
 future<> segment_manager_impl::recovery::index_found_segments() {
-    auto rebuilt = co_await _sm.rebuild_index(_summary.found_segments, _sm.make_index_resolver(_stats), _sm._erased_ranges);
+    auto& counters = _summary.counters;
+    auto rebuilt = co_await _sm.rebuild_index(_summary.found_segments, _sm.make_index_resolver(counters), _sm._erased_ranges, counters);
     _first_chunk_headers = std::move(rebuilt.first_chunk_headers);
     _schema_version_segments = std::move(rebuilt.schema_version_segments);
-    _summary.erased_records = rebuilt.erased_records;
     for (uint64_t seg_idx = 0; seg_idx < _summary.found_segments; ++seg_idx) {
         const auto& first_chunk = _first_chunk_headers[seg_idx];
         _sm.get_segment_descriptor(log_segment_id(seg_idx)).seq = first_chunk ? first_chunk->segment.segment_seq : segment_sequence(0);
@@ -2913,7 +2907,7 @@ future<> segment_manager_impl::recovery::place_found_segments() {
             on_internal_error(logstor_logger, fmt::format("Recovered segment {} holds records but has no valid first chunk header", seg_id));
         }
         logstor_logger.trace("Recovering used segment {}", seg_id);
-        if (_sm.place_recovered_segment(seg_id, *first_chunk, _stats) == needs_separation::yes) {
+        if (_sm.place_recovered_segment(seg_id, *first_chunk, _summary.counters) == needs_separation::yes) {
             _sm._segments_to_separate.push_back(seg_id);
         }
     }
@@ -2989,14 +2983,15 @@ future<recovery_summary> segment_manager_impl::do_recovery() {
     co_return summary;
 }
 
-segment_manager_impl::index_resolver segment_manager_impl::make_index_resolver(recovery_stats& stats) {
-    return [this, &stats] (const record_header& header) -> primary_index* {
+segment_manager_impl::index_resolver segment_manager_impl::make_index_resolver(recovery_counters& counters) {
+    return [this, &counters] (const record_header& header) -> primary_index* {
         auto [index, cg] = _catalog.find(header.table, header.key.token());
         if (!index) {
+            ++counters.records_of_gone_tables;
             return nullptr;
         }
         if (!cg) {
-            ++stats.dropped_records;
+            ++counters.dropped_records;
             logstor_logger.trace("Dropping record of table {} key {}: its token has no compaction group on this shard", header.table, header.key);
             return nullptr;
         }
@@ -3005,7 +3000,7 @@ segment_manager_impl::index_resolver segment_manager_impl::make_index_resolver(r
 }
 
 future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild_index(uint64_t segment_count, const index_resolver& resolve,
-        const erased_ranges& erased) {
+        const erased_ranges& erased, recovery_counters& counters) {
     rebuild_index_result result;
     auto& first_chunk_headers = result.first_chunk_headers;
     first_chunk_headers.resize(static_cast<size_t>(segment_count));
@@ -3038,7 +3033,7 @@ future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild
     };
 
     co_await max_concurrent_for_each(std::views::iota(uint64_t(0), segment_count), 32,
-        [this, &later_record_wins, &resolve, &erased, &first_chunk_headers, &result, &on_segment_scanned] (uint64_t seg_idx) -> future<> {
+        [this, &later_record_wins, &resolve, &erased, &counters, &first_chunk_headers, &result, &on_segment_scanned] (uint64_t seg_idx) -> future<> {
             const log_segment_id seg_id(seg_idx);
             // The scan reads a whole segment in its first read, also when the first chunk is not
             // valid. A segment that was never written starts with a block of zeros, and most
@@ -3060,16 +3055,19 @@ future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild
                 const auto* full = std::get_if<segment_info::full>(&first_chunk->segment.v);
                 if (full && erased.covers_all(full->table, full->first_token, full->last_token, seq)) {
                     logstor_logger.trace("Skipping {} with sequence {}, because the erased ranges cover all its records", seg_id, seq);
+                    ++counters.skipped_segments;
                 } else {
                     logstor_logger.trace("Recovering segment {} with sequence {}", seg_id, seq);
                     first_chunk_headers[seg_idx] = std::move(first_chunk);
-                    const auto indexed = co_await index_segment_records(seg_id, seq, later_record_wins, resolve, erased);
+                    const auto indexed = co_await index_segment_records(seg_id, seq, later_record_wins, resolve, erased, counters);
                     for (auto schema_version : indexed.schema_versions) {
                         result.schema_version_segments[schema_version].push_back(seg_id);
                     }
-                    result.erased_records += indexed.erased_records;
                 }
+            } else {
+                ++counters.empty_segments;
             }
+            ++counters.segments_scanned;
             on_segment_scanned();
         }
     );
@@ -3078,10 +3076,13 @@ future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild
 }
 
 future<segment_manager_impl::index_segment_result> segment_manager_impl::index_segment_records(log_segment_id segment_id, segment_sequence seq,
-        const tie_rule& candidate_wins_tie, const index_resolver& resolve, const erased_ranges& erased) {
+        const tie_rule& candidate_wins_tie, const index_resolver& resolve, const erased_ranges& erased, recovery_counters& counters) {
     index_segment_result result;
     auto& listed_versions = result.schema_versions;
+    // The scans of many segments run at once and share `counters`, so a segment counts its own chunks.
+    uint64_t chunks = 0;
     co_await for_each_chunk(segment_id, [&] (const scanned_chunk& chunk) -> future<> {
+        ++chunks;
         // The chunks of a segment can list the same version many times.
         for (const auto& e : chunk.schema_table()) {
             if (!std::ranges::contains(listed_versions, e.schema_version)) {
@@ -3091,23 +3092,33 @@ future<segment_manager_impl::index_segment_result> segment_manager_impl::index_s
         for (const auto& record : chunk.records()) {
             const auto& header = record.header;
             logstor_logger.trace("Recovery: read record at {} key {} ts {}", record.location, header.key, header.timestamp);
+            ++counters.records_read;
             // An erased record is not a candidate for the index, because a later record of the key
             // can have an older timestamp and must win.
             // The scan of a segment stops at a chunk of another sequence, so every record of the
             // segment has the sequence `seq`.
             if (erased.covers(header.table, header.key.token(), seq)) {
-                ++result.erased_records;
+                ++counters.records_erased;
             } else if (auto* index = resolve(header)) {
                 const auto key = header.index_key();
                 const index_entry entry{.location = record.location, .timestamp = header.timestamp};
                 const auto outcome = index->insert(key, entry);
+                bool indexed = outcome.inserted();
                 if (outcome.result == primary_index::insert_result::tied && candidate_wins_tie(*outcome.previous_entry, entry)) {
-                    index->replace_if(key, *outcome.previous_entry, entry);
+                    indexed = index->replace_if(key, *outcome.previous_entry, entry);
+                }
+                if (!indexed) {
+                    ++counters.records_superseded;
+                } else if (outcome.previous_entry) {
+                    ++counters.records_replaced;
+                } else {
+                    ++counters.records_new_key;
                 }
             }
             co_await coroutine::maybe_yield();
         }
     });
+    counters.chunks += chunks;
     co_return result;
 }
 
@@ -3124,10 +3135,11 @@ void segment_manager::on_move_record(record_location from, record_location to) n
 }
 
 segment_manager_impl::needs_separation segment_manager_impl::place_recovered_segment(log_segment_id seg_id,
-        const ondisk::chunk_header& first_chunk, recovery_stats& stats) {
+        const ondisk::chunk_header& first_chunk, recovery_counters& counters) {
     return std::visit(overloaded_functor{
         [&] (const segment_info::mixed&) {
             logstor_logger.debug("Recovering mixed segment {} using separator", seg_id);
+            ++counters.mixed_segments_separated;
             return needs_separation::yes;
         },
         [&] (const segment_info::full& full) {
@@ -3141,6 +3153,7 @@ segment_manager_impl::needs_separation segment_manager_impl::place_recovered_seg
                 // A full segment has one chunk, so the schema table of that chunk is the table of
                 // the segment.
                 _compaction_mgr.add_schema_table_size_sample(full.table, first_chunk.schema_table_size);
+                ++counters.full_segments_placed;
                 logstor_logger.debug("Added segment {} with tokens [{},{}] to compaction group of table {}", seg_id, full.first_token, full.last_token,
                         seastar::value_of([&] { return _catalog.table_name(full.table); }));
                 return needs_separation::no;
@@ -3154,7 +3167,7 @@ segment_manager_impl::needs_separation segment_manager_impl::place_recovered_seg
             //
             // The records of the segment that belong to this shard are separated one by one,
             // like the records of a mixed segment.
-            ++stats.separated_segments;
+            ++counters.separated_segments;
             logstor_logger.warn("Segment {} with tokens [{},{}] of table {} fits no compaction group of this shard, separating its records",
                     seg_id, full.first_token, full.last_token, _catalog.table_name(full.table));
             return needs_separation::yes;
@@ -3172,14 +3185,15 @@ future<> segment_manager_impl::separate_recovered_segments() {
     // Nothing frees them, because no group owns them and the failed separation kept its segment.
     // The index still points into them, so no record is lost, and the next recovery lists them
     // again.
-    recovery_stats stats;
+    separation_counters counters;
     for (auto seg_id : segments) {
-        co_await separate_segment_records(seg_id, stats);
+        co_await separate_segment_records(seg_id, counters);
     }
-    if (stats.dropped_records) {
-        logstor_logger.warn("Dropped {} records of recovered segments that belong to no compaction group of this shard", stats.dropped_records);
+    if (counters.dropped_records) {
+        logstor_logger.warn("Dropped {} records of recovered segments that belong to no compaction group of this shard", counters.dropped_records);
     }
-    logstor_logger.info("Separated the records of {} recovered segments", segments.size());
+    logstor_logger.info("Separated the records of {} recovered segments: {} records, {} bytes",
+            segments.size(), counters.records, counters.record_bytes);
 }
 
 // Writes a record of a recovered segment to the separator of its group. The write does not take
@@ -3196,11 +3210,11 @@ static future<> write_recovered_record_to_separator(logstor_group& cg, const chu
     );
 }
 
-future<> segment_manager_impl::separate_segment_records(log_segment_id seg_id, recovery_stats& stats) {
+future<> segment_manager_impl::separate_segment_records(log_segment_id seg_id, separation_counters& counters) {
     segment_keep_guard keep_guard(make_segment_ref(seg_id));
     // The scan does not register the versions of the segment. The scan that indexed the segment
     // registered them, and recovery::trim_column_mappings() keeps the version of each live record.
-    co_await for_each_record(seg_id, [this, seg_ref = keep_guard.ref(), &stats] (const chunk_record& record) {
+    co_await for_each_record(seg_id, [this, seg_ref = keep_guard.ref(), &counters] (const chunk_record& record) {
         const auto& header = record.header;
         auto key = header.index_key();
         auto* index = _catalog.index(header.table);
@@ -3213,10 +3227,12 @@ future<> segment_manager_impl::separate_segment_records(log_segment_id seg_id, r
             // that time, but no group owns the token now. The separation drops the record
             // like the scan does, and also erases the index entry, because the segment
             // cannot be freed while the index entry points into it.
-            ++stats.dropped_records;
+            ++counters.dropped_records;
             index->erase(key, record.location);
             return make_ready_future<>();
         }
+        ++counters.records;
+        counters.record_bytes += record.location.size;
         return write_recovered_record_to_separator(*cg, record, seg_ref, mapping_for_rewrite(header, record.location));
     }, register_mappings::no);
     keep_guard.cancel();
