@@ -85,6 +85,8 @@
 #include <numeric>
 #include <optional>
 #include <random>
+#include <set>
+#include <tuple>
 #include <ranges>
 #include <span>
 #include <stdexcept>
@@ -95,6 +97,7 @@
 #include "replica/logstor/compaction.hh"
 #include "replica/logstor/compaction_policy.hh"
 #include "replica/logstor/compaction_rate_controller.hh"
+#include "replica/logstor/index.hh"
 #include "replica/logstor/ondisk.hh"
 #include "replica/logstor/segment_manager.hh"
 #include "replica/logstor/types.hh"
@@ -103,6 +106,9 @@
 
 using namespace replica::logstor;
 using namespace seastar;
+
+// The size of the index entry that the GC fields would be added to (design/logstor_gc_rc.md 8.1).
+static_assert(sizeof(replica::logstor::primary_index_entry) == 64);
 
 namespace {
 
@@ -119,6 +125,30 @@ enum class workload_kind {
     uniform,
     zipf,
     hot_cold,
+    // Every key in turn, which is a time series when the writes carry a TTL.
+    sequential,
+    // A hot window of --hot-key-fraction of the keys that slides by --churn-rate keys per operation:
+    // --hot-write-fraction of the operations write a key in the window, the rest operate on a cold
+    // key outside it. A key that leaves the window is deleted with --delete-fraction, which is how
+    // busy keys die (sessions, queues); a cold operation deletes with --cold-delete-fraction.
+    churn,
+};
+
+// The garbage collection of tombstones and expired records that the run models, see the GC section
+// of compaction_sim. `none` keeps every record forever, which is what the engine does today.
+enum class gc_kind {
+    none,
+    // The reclaim frontier with horizons (design/logstor_gc.md 7.3, 7.4).
+    frontier,
+    // The frontier that ignores the segments with no dead data record (logstor_gc.md Chapter 6).
+    effective_frontier,
+    // The copy count (design/logstor_gc_rc.md), with its rewrite task in four forms: on demand
+    // only; with the age condition on any dead bytes, as designed; with the age condition on dead
+    // tombstone and dead expired bytes only; and as designed with the cheapest segment first.
+    count_demand,
+    count_age,
+    count_age_gc,
+    count_cheapest,
 };
 
 enum class value_size_kind {
@@ -289,6 +319,39 @@ struct sim_params {
     double value_size_sigma = 1.0;
     uint64_t key_size = 16;
 
+    // --- garbage collection ---
+    gc_kind gc = gc_kind::none;
+    // The lag that Gate 1 adds, in disk turnovers: user bytes written in one grace period over the
+    // segment pool. A run with garbage collection needs a clock.
+    double gc_grace_turnovers = 3;
+    // Bytes per second that the rewrite task may write, as a fraction of the write rate.
+    double gc_rewrite_bandwidth = 0.1;
+    // The age condition of the count's rewrite task, as a multiple of the grace period.
+    double gc_rewrite_age = 1;
+    // How often the sweep runs and the frontier takes a snapshot, as a fraction of the grace period.
+    double gc_sweep_period = 0.02;
+    // The run length of a GC run in grace periods: warm-up and measured. 0 keeps --writes.
+    double gc_warmup_lags = 2;
+    double gc_run_lags = 0;
+    // Fraction of the user operations that delete their key. For hot-cold, the operations on cold
+    // keys use --cold-delete-fraction when it is not negative.
+    double delete_fraction = 0;
+    double cold_delete_fraction = -1;
+    // Fraction of the user writes that carry a TTL, and the TTL in disk turnovers.
+    double ttl_fraction = 0;
+    double ttl_turnovers = 0.5;
+    // Fraction of the deletes that a late write follows: a write of the key with a timestamp below
+    // the delete, after a delay in disk turnovers.
+    double late_write_fraction = 0;
+    double late_write_delay = 0.5;
+    // Restart the node every this many grace periods, 0 for never: the frontier loses its snapshot
+    // ring, and the count rebuilds its counts, which here are exact already.
+    double restart_every_lags = 0;
+    // Delete this fraction of the cold keys (of all keys, without hot-cold) at once when the measured
+    // run starts: the one-shot case, where the forced rewrite is what it costs to drop a known set.
+    double delete_burst_fraction = 0;
+    double churn_rate = 0.01;
+
     // User record writes to simulate, 0 to derive from the dataset size, and the fraction of them
     // that is warm-up. Measurement covers the rest.
     uint64_t writes = 0;
@@ -353,6 +416,18 @@ constexpr std::pair<std::string_view, workload_kind> workload_names[] = {
     {"uniform", workload_kind::uniform},
     {"zipf", workload_kind::zipf},
     {"hot-cold", workload_kind::hot_cold},
+    {"sequential", workload_kind::sequential},
+    {"churn", workload_kind::churn},
+};
+
+constexpr std::pair<std::string_view, gc_kind> gc_names[] = {
+    {"none", gc_kind::none},
+    {"f0", gc_kind::frontier},
+    {"f1", gc_kind::effective_frontier},
+    {"c0", gc_kind::count_demand},
+    {"c1", gc_kind::count_age},
+    {"c2", gc_kind::count_age_gc},
+    {"c3", gc_kind::count_cheapest},
 };
 
 constexpr std::pair<std::string_view, value_size_kind> value_size_names[] = {
@@ -510,6 +585,54 @@ const std::vector<param_desc>& all_params() {
         {"trace", "write the run's time series to this file, one row per controller period",
             [] (sim_params& p, const std::string& v) { p.trace_path = v; },
             [] (const sim_params& p) { return p.trace_path; }},
+        {"gc", "garbage collection: none, f0 (frontier), f1 (effective frontier), c0..c3 (copy count)",
+            [] (sim_params& p, const std::string& v) { p.gc = parse_enum(v, gc_names); },
+            [] (const sim_params& p) { return std::string(enum_name(p.gc, gc_names)); }},
+        {"gc-grace-turnovers", "the grace period in disk turnovers",
+            [] (sim_params& p, const std::string& v) { p.gc_grace_turnovers = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_grace_turnovers); }},
+        {"gc-rewrite-bandwidth", "write bandwidth of the GC rewrite task, as a fraction of the write rate",
+            [] (sim_params& p, const std::string& v) { p.gc_rewrite_bandwidth = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_rewrite_bandwidth); }},
+        {"gc-rewrite-age", "the age condition of the count's rewrite task, in grace periods",
+            [] (sim_params& p, const std::string& v) { p.gc_rewrite_age = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_rewrite_age); }},
+        {"gc-sweep-period", "sweep and snapshot period, in grace periods",
+            [] (sim_params& p, const std::string& v) { p.gc_sweep_period = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_sweep_period); }},
+        {"gc-warmup-lags", "warm-up of a GC run, in grace periods",
+            [] (sim_params& p, const std::string& v) { p.gc_warmup_lags = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_warmup_lags); }},
+        {"gc-run-lags", "measured part of a GC run, in grace periods, 0 to use --writes",
+            [] (sim_params& p, const std::string& v) { p.gc_run_lags = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.gc_run_lags); }},
+        {"delete-fraction", "fraction of the user operations that are deletes",
+            [] (sim_params& p, const std::string& v) { p.delete_fraction = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.delete_fraction); }},
+        {"cold-delete-fraction", "fraction of the operations on cold keys that are deletes, negative for --delete-fraction",
+            [] (sim_params& p, const std::string& v) { p.cold_delete_fraction = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.cold_delete_fraction); }},
+        {"ttl-fraction", "fraction of the user writes that carry a TTL",
+            [] (sim_params& p, const std::string& v) { p.ttl_fraction = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.ttl_fraction); }},
+        {"ttl-turnovers", "the TTL in disk turnovers",
+            [] (sim_params& p, const std::string& v) { p.ttl_turnovers = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.ttl_turnovers); }},
+        {"late-write-fraction", "fraction of the deletes that a late write with an older timestamp follows",
+            [] (sim_params& p, const std::string& v) { p.late_write_fraction = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.late_write_fraction); }},
+        {"late-write-delay", "delay of a late write after its delete, in disk turnovers",
+            [] (sim_params& p, const std::string& v) { p.late_write_delay = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.late_write_delay); }},
+        {"restart-every-lags", "restart every this many grace periods, 0 for never",
+            [] (sim_params& p, const std::string& v) { p.restart_every_lags = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.restart_every_lags); }},
+        {"churn-rate", "keys the hot window of the churn workload slides by per operation",
+            [] (sim_params& p, const std::string& v) { p.churn_rate = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.churn_rate); }},
+        {"delete-burst-fraction", "delete this fraction of the cold keys at once when the measured run starts",
+            [] (sim_params& p, const std::string& v) { p.delete_burst_fraction = std::stod(v); },
+            [] (const sim_params& p) { return fmt::format("{}", p.delete_burst_fraction); }},
         {"seed", "random seed",
             [] (sim_params& p, const std::string& v) { p.seed = std::stoul(v); },
             [] (const sim_params& p) { return fmt::format("{}", p.seed); }},
@@ -542,11 +665,24 @@ struct sim_location {
     explicit operator bool() const noexcept { return segment != no_segment; }
 };
 
+// The kind of a record, as the write path classifies it (design/logstor_gc_rc.md 7.1). A data record
+// is one whose kind is not `deletion`.
+enum class record_kind : uint8_t {
+    plain,
+    expiring,
+    deletion,
+};
+
+constexpr bool is_data(record_kind k) noexcept {
+    return k != record_kind::deletion;
+}
+
 // A record as the scan of a segment sees it: every record ever written to that segment, live or
 // dead, in write order.
 struct sim_record {
     uint32_t key;
     uint32_t frame_size;
+    record_kind kind = record_kind::plain;
 };
 
 // A record in a compaction output buffer, which is not on disk yet. `src` is where the record still
@@ -557,6 +693,7 @@ struct sim_buffered_record {
     uint32_t key;
     uint32_t frame_size;
     sim_location src;
+    record_kind kind = record_kind::plain;
 };
 
 // Mirrors chunk_builder's space accounting without holding any bytes: a record takes the same
@@ -590,11 +727,11 @@ public:
 
     // Appends a record whose header and value take `record_size` bytes, and returns its frame size:
     // what record_location::size holds and what the segment descriptor accounts for.
-    uint32_t append(uint32_t key, uint64_t record_size, sim_location src) {
+    uint32_t append(uint32_t key, uint64_t record_size, sim_location src, record_kind kind = record_kind::plain) {
         const auto frame_size = static_cast<uint32_t>(ondisk::record_frame_header_size + record_size);
         _offset += align_up(uint64_t(frame_size), uint64_t(ondisk::record_alignment));
         _record_bytes += frame_size;
-        _records.push_back(sim_buffered_record{.key = key, .frame_size = frame_size, .src = src});
+        _records.push_back(sim_buffered_record{.key = key, .frame_size = frame_size, .src = src, .kind = kind});
         return frame_size;
     }
 
@@ -729,6 +866,54 @@ struct sim_stats {
     utilization_histogram utilization{};
     uint64_t sealed_segments_sum = 0;
     double sealed_live_bytes_sum = 0;
+
+    // --- garbage collection ---
+    uint64_t user_deletes = 0;
+    uint64_t user_expiring_writes = 0;
+    uint64_t late_writes = 0;
+    uint64_t losers = 0;
+    uint64_t drops_tombstone = 0;
+    uint64_t drops_expired = 0;
+    uint64_t drops_in_compaction = 0;
+    uint64_t dropped_bytes = 0;
+    // A drop while another data record of the key was scannable: a resurrection at the next
+    // restart. The oracle is the exact count of scannable data records per key.
+    uint64_t nr_violations = 0;
+    // A copier's tombstone that found no entry and was inserted again (property A).
+    uint64_t tombstones_reinserted = 0;
+    uint64_t internal_errors = 0;
+    // The rewrite task.
+    uint64_t gc_bytes_written = 0;
+    uint64_t gc_data_bytes = 0;
+    uint64_t gc_bytes_read = 0;
+    uint64_t gc_segments_rewritten = 0;
+    uint64_t gc_segments_sealed = 0;
+    // M2: one lookup per data record of a freed segment, and the freed segments that no path read.
+    uint64_t m2_lookups = 0;
+    uint64_t m2_unread_segments = 0;
+    // Seconds from Gate 1 to the drop, and from the drop to the invalidation of the dropped
+    // record's segment (the lost-write window).
+    std::vector<double> drop_latency;
+    std::vector<double> lost_write_window;
+    // Sampled at each sweep.
+    uint64_t gc_samples = 0;
+    double pending_sum = 0;
+    uint64_t pending_max = 0;
+    double pending_bytes_sum = 0;
+    double vacant_sum = 0;
+    uint64_t vacant_max = 0;
+    double entries_sum = 0;
+    uint64_t copies_max = 0;
+    // Entries still blocked, and drops whose segment is still in use, at the end of the run: their
+    // ages are in the samples above as lower bounds.
+    uint64_t censored_latency = 0;
+    uint64_t censored_windows = 0;
+    // The burst: seconds from the burst to its last drop, and what was still blocked at the end.
+    double last_drop_time = 0;
+    uint64_t blocked_at_end = 0;
+    double burst_time = 0;
+    // The most keys at one time whose count does not fit in b bits, for b = 4, 8, 12, 16.
+    std::array<uint64_t, 4> copies_over_max{};
 };
 
 // The upper bounds of the efficiency histogram buckets, in segments reclaimed per segment-worth of
@@ -747,6 +932,7 @@ struct sim_result {
     uint64_t keys = 0;
     uint64_t writes = 0;
     bool out_of_space = false;
+    double gc_grace_seconds = 0;
 
     double wa_gc() const noexcept {
         return stats.user_data_bytes ? double(stats.compaction_data_bytes) / double(stats.user_data_bytes) : 0;
@@ -758,6 +944,44 @@ struct sim_result {
     }
     double read_per_user_byte() const noexcept {
         return stats.user_data_bytes ? double(stats.compaction_bytes_read) / double(stats.user_data_bytes) : 0;
+    }
+
+    // --- garbage collection ---
+    bool gc() const noexcept { return params.gc != gc_kind::none; }
+    double per_user_byte(uint64_t v) const noexcept {
+        return stats.user_data_bytes ? double(v) / double(stats.user_data_bytes) : 0;
+    }
+    // Forced rewrite: what the rewrite task wrote per user byte.
+    double wa_forced() const noexcept { return per_user_byte(stats.gc_bytes_written); }
+    // Percentile of a sample, in grace periods.
+    double in_lags(const std::vector<double>& v, double q) const {
+        if (v.empty() || gc_grace_seconds <= 0) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+        auto sorted = v;
+        std::ranges::sort(sorted);
+        const auto i = std::min(sorted.size() - 1, size_t(q * double(sorted.size() - 1) + 0.5));
+        return sorted[i] / gc_grace_seconds;
+    }
+    uint64_t drops() const noexcept { return stats.drops_tombstone + stats.drops_expired; }
+    double wa_total() const noexcept { return wa_gc() + wa_forced(); }
+    // Grace periods from the burst to its last drop.
+    double burst_drain_lags() const noexcept {
+        return gc_grace_seconds > 0 && stats.last_drop_time > stats.burst_time
+                ? (stats.last_drop_time - stats.burst_time) / gc_grace_seconds : std::numeric_limits<double>::quiet_NaN();
+    }
+    double m2_lookups_per_user_record() const noexcept {
+        return stats.user_records ? double(stats.m2_lookups) / double(stats.user_records) : 0;
+    }
+    // The fraction of the freed segments that no path read, and what reading them costs per user byte.
+    double m2_unread_fraction() const noexcept {
+        return stats.segments_freed ? double(stats.m2_unread_segments) / double(stats.segments_freed) : 0;
+    }
+    double m2_read_per_user_byte() const noexcept {
+        return per_user_byte(stats.m2_unread_segments * params.segment_size);
+    }
+    double gc_mean(double sum) const noexcept {
+        return stats.gc_samples ? sum / double(stats.gc_samples) : 0;
     }
     double mean_victim_utilization() const noexcept {
         return stats.victim_segments ? stats.victim_utilization_sum / double(stats.victim_segments) : 0;
@@ -961,6 +1185,62 @@ class compaction_sim {
 
     std::mt19937 _rng;
     std::vector<double> _zipf_cdf;
+    uint32_t _next_sequential_key = 0;
+    uint32_t _window_base = 0;
+
+    // --- garbage collection ---
+    //
+    // The index entry of a key, beyond its location: whether the entry exists (a vacant entry
+    // exists and has no location), the timestamp and kind of its record, the time that Gate 1
+    // compares with the frontier's clamp and re-clamp in it, and the time without them.
+    std::vector<uint8_t> _entry;
+    std::vector<uint64_t> _key_ts;
+    std::vector<record_kind> _key_kind;
+    std::vector<double> _key_gc_time;
+    std::vector<double> _key_gate_time;
+    // The number of scannable data records of each key. The simulator has no orphan and no
+    // erased range, so this is both the count of the design (M1 when a data record reaches a
+    // segment, M2 when its segment is freed) and the exact oracle that every drop is checked with.
+    std::vector<uint32_t> _copies;
+    uint64_t _next_ts = 0;
+    uint64_t _vacant = 0;
+    uint64_t _entries = 0;
+
+    // Per segment: the sequence, when it was allocated, whether a path read it before its free, and
+    // its dead records: any, data, and not plain.
+    std::vector<uint64_t> _seq;
+    std::vector<double> _alloc_time;
+    std::vector<uint8_t> _read;
+    std::vector<uint8_t> _in_job;
+    std::vector<uint32_t> _dead_any;
+    std::vector<uint32_t> _dead_data;
+    std::vector<uint32_t> _dead_gc;
+    // The times at which records of the segment were dropped, for the lost-write window.
+    std::vector<std::vector<double>> _drop_times;
+    uint64_t _next_seq = 1;
+    // In-use segments, and the in-use segments with dead records of each sort, by sequence.
+    std::set<std::pair<uint64_t, uint32_t>> _in_use;
+    std::set<std::pair<uint64_t, uint32_t>> _dirty_any;
+    std::set<std::pair<uint64_t, uint32_t>> _dirty_data;
+    std::set<std::pair<uint64_t, uint32_t>> _dirty_gc;
+
+    // The frontier's snapshot ring: (t, H_t), H_t the highest sequence allocated at t.
+    std::deque<std::pair<double, uint64_t>> _snapshots;
+
+    double _grace = 0;
+    double _next_sweep = 0;
+    double _next_restart = 0;
+    double _gc_budget = 0;
+    double _last_gc_poll = 0;
+    bool _in_gc_task = false;
+    // What the last sweep found: entries past Gate 1 that could not drop, and the oldest frontier
+    // gc_time among them.
+    uint64_t _blocked = 0;
+    double _oldest_blocked_gc_time = std::numeric_limits<double>::infinity();
+    // Writes that arrive late, with a timestamp below their key's delete: (time, key, timestamp).
+    std::deque<std::tuple<double, uint32_t, uint64_t>> _late_writes;
+    // The rewrite task's output buffer of each group.
+    std::vector<sim_write_buffer> _gc_out;
 
 public:
     explicit compaction_sim(sim_params p)
@@ -1029,6 +1309,7 @@ public:
         }
         _stats.batch_size_hist.resize(_batch_cap + 1);
         build_dataset();
+        init_gc();
     }
 
     sim_result run() {
@@ -1057,6 +1338,7 @@ public:
             reset_stats();
             _measuring = true;
             _measure_start = _now;
+            delete_burst();
             const auto measured = writes - warmup;
             if (_p.write_rate_step != 1 && timed()) {
                 // Half the measured run at the configured write rate and half at the stepped one:
@@ -1073,7 +1355,10 @@ public:
         }
 
         _stats.elapsed = _now - _measure_start;
+        finish_gc_stats();
         result.stats = _stats;
+        result.gc_grace_seconds = _grace;
+        result.params = _p;
         write_trace();
         return result;
     }
@@ -1090,6 +1375,7 @@ public:
                 : double(_p.write_rate) * default_copy_bandwidth_ratio;
         _next_tick = _now + controller_period();
         _last_drive = _now;
+        start_gc_clock();
     }
 
 private:
@@ -1269,6 +1555,7 @@ private:
         _free_segments.pop_front();
         _segments[id].records.clear();
         _descs[id].reset(_p.segment_size);
+        on_segment_allocated(id);
         ++_stats.segments_allocated;
         if (src != write_source::compaction) {
             ++_tick_allocated;
@@ -1306,6 +1593,7 @@ private:
         if (desc.ref_count != 0) {
             throw std::logic_error(fmt::format("freeing segment {} that is still referenced", id));
         }
+        on_segment_freed(id);
         _segments[id].records.clear();
         _free_segments.push_back(id);
         ++_stats.segments_freed;
@@ -1319,6 +1607,7 @@ private:
 
     void free_record(sim_location loc) noexcept {
         const auto frame_size = _segments[loc.segment].records[loc.slot].frame_size;
+        mark_dead(loc.segment, _segments[loc.segment].records[loc.slot].kind);
         auto& desc = _descs[loc.segment];
         desc.on_free(frame_size);
         _live_bytes -= frame_size;
@@ -1327,9 +1616,10 @@ private:
         }
     }
 
-    sim_location add_record(uint32_t seg_id, uint32_t key, uint32_t frame_size) {
+    sim_location add_record(uint32_t seg_id, uint32_t key, uint32_t frame_size, record_kind kind = record_kind::plain) {
         auto& seg = _segments[seg_id];
-        seg.records.push_back(sim_record{.key = key, .frame_size = frame_size});
+        seg.records.push_back(sim_record{.key = key, .frame_size = frame_size, .kind = kind});
+        count_copy(key, kind);
         _descs[seg_id].on_write(frame_size);
         _live_bytes += frame_size;
         return sim_location{.segment = seg_id, .slot = static_cast<uint32_t>(seg.records.size() - 1)};
@@ -1350,8 +1640,16 @@ private:
     // lands, so an overwrite of it while the segment is still open kills it there, exactly as an
     // overwrite of a record the separator has already written out does.
     void write_record(uint32_t key) {
+        _next_ts += 2;
+        write_record(key, record_kind::plain, _next_ts, 0);
+    }
+
+    // Writes a record of `kind` with timestamp `ts`. A live record with a higher timestamp makes the
+    // new record a loser: it is on disk and dead. A vacant entry, or no entry, takes any record.
+    // `expiry` is the expiry of an expiring record.
+    void write_record(uint32_t key, record_kind kind, uint64_t ts, double expiry) {
         auto& g = group_of(key);
-        const auto size = record_size(key);
+        const auto size = kind == record_kind::deletion ? record_header_fixed_size + _p.key_size : record_size(key);
         if (g.open_segment != no_segment && !g.open_buffer.can_fit(size)) {
             seal_open_segment(g);
         }
@@ -1359,12 +1657,19 @@ private:
             g.open_segment = allocate_segment(write_source::user_write);
             g.open_buffer.reset();
         }
-        const auto frame_size = g.open_buffer.append(key, size, sim_location{});
+        const auto frame_size = g.open_buffer.append(key, size, sim_location{}, kind);
         const auto old = _index[key];
-        if (old) {
-            free_record(old);
+        if (old && _key_ts[key] > ts) {
+            append_dead_record(g.open_segment, key, frame_size, kind);
+            ++_stats.losers;
+            reclamp(key);
+        } else {
+            if (old) {
+                free_record(old);
+            }
+            set_entry(key, add_record(g.open_segment, key, frame_size, kind), kind, ts,
+                    kind == record_kind::deletion ? _now : kind == record_kind::expiring ? expiry : 0);
         }
-        _index[key] = add_record(g.open_segment, key, frame_size);
 
         ++_stats.user_records;
         _stats.user_data_bytes += frame_size;
@@ -1681,6 +1986,7 @@ private:
             _jobs.back().charged = charged;
             account_batch(_jobs.back());
             for (const auto id : _jobs.back().inputs) {
+                _in_job[id] = 1;
                 // Two jobs of one group can only pick disjoint batches if a job's inputs leave the
                 // candidate set when it starts. With one job per group the engine has no such need,
                 // and the inputs stay in the set until the job frees them.
@@ -1734,7 +2040,9 @@ private:
         }
         _stats.compaction_bytes_read += _p.segment_size;
         _copy_budget -= double(_p.segment_size);
+        _read[seg_id] = 1;
 
+        const auto purge_before = frontier_purge_before();
         const auto& records = _segments[seg_id].records;
         for (uint32_t slot = 0; slot < records.size(); ++slot) {
             const auto loc = sim_location{.segment = seg_id, .slot = slot};
@@ -1742,11 +2050,16 @@ private:
                 ++_stats.compaction_records_skipped;
                 continue;
             }
+            if (droppable(records[slot].key, purge_before)) {
+                drop(records[slot].key);
+                ++_stats.drops_in_compaction;
+                continue;
+            }
             const auto size = uint64_t(records[slot].frame_size) - ondisk::record_frame_header_size;
             if (!job.output.can_fit(size)) {
                 flush_output(job);
             }
-            job.output.append(records[slot].key, size, loc);
+            job.output.append(records[slot].key, size, loc, records[slot].kind);
         }
     }
 
@@ -1756,25 +2069,46 @@ private:
         if (!job.output.has_data()) {
             return;
         }
-        const auto seg_id = allocate_segment(write_source::compaction);
         _copy_budget -= double(job.output.chunk_size());
         _stats.compaction_bytes_written += job.output.chunk_size();
         _stats.compaction_data_bytes += job.output.record_bytes();
-        // A record the workload overwrote while the buffer held it is written out but never indexed,
-        // so the space it takes is dead the moment it lands.
-        for (const auto& rec : job.output.records()) {
+        write_out(*job.group, job.output);
+        ++job.outputs;
+        ++_stats.compaction_segments_out;
+    }
+
+    // Writes what a copier's buffer holds into a fresh segment of group `g` and moves the index onto
+    // it. A record whose source is no longer live is written out but not indexed: a loser, dead the
+    // moment it lands, and counted (M1) when it is a data record.
+    void write_out(sim_group& g, sim_write_buffer& buf) {
+        const auto seg_id = allocate_segment(write_source::compaction);
+        for (const auto& rec : buf.records()) {
             if (_index[rec.key] != rec.src) {
                 ++_stats.compaction_records_skipped;
+                if (gc_enabled() && !_entry[rec.key]) {
+                    // Property A: the source was dropped while the copy was in the buffer. A tombstone
+                    // is inserted again. A data record can only be the copy of an expired record: the
+                    // count keeps a vacant entry for it, so finding none is an error there; the
+                    // frontier inserts it again, as it does a tombstone.
+                    if (rec.kind == record_kind::deletion) {
+                        ++_stats.tombstones_reinserted;
+                    } else if (count_gc()) {
+                        ++_stats.internal_errors;
+                    }
+                    set_entry(rec.key, add_record(seg_id, rec.key, rec.frame_size, rec.kind), rec.kind,
+                            _key_ts[rec.key], _key_gate_time[rec.key]);
+                    continue;
+                }
+                append_dead_record(seg_id, rec.key, rec.frame_size, rec.kind);
+                reclamp(rec.key);
                 continue;
             }
             free_record(rec.src);
-            _index[rec.key] = add_record(seg_id, rec.key, rec.frame_size);
+            _index[rec.key] = add_record(seg_id, rec.key, rec.frame_size, rec.kind);
             ++_stats.compaction_records_rewritten;
         }
-        job.group->segments.add_segment(_descs[seg_id]);
-        job.output.reset();
-        ++job.outputs;
-        ++_stats.compaction_segments_out;
+        g.segments.add_segment(_descs[seg_id]);
+        buf.reset();
     }
 
     void finish_job(sim_job& job) {
@@ -1784,6 +2118,7 @@ private:
         flush_output(job);
         size_t freed = 0;
         for (const auto id : job.inputs) {
+            _in_job[id] = 0;
             if (_p.max_jobs_per_group == 1) {
                 g.segments.remove_segment(_descs[id]);
             }
@@ -1808,6 +2143,608 @@ private:
         }
         if (actual > 0) {
             _tick_reclaimed += static_cast<uint64_t>(actual);
+        }
+    }
+
+    // --- garbage collection ---
+    //
+    // The model of design/logstor_gc_rc.md (the copy count) and design/logstor_gc.md (the frontier)
+    // over the simulated disk. Freeing a segment stands for its invalidation: the zero of its first
+    // block is taken as instant. A record that a scan would find is a record in a segment that is in
+    // use. The engine's separator and its mixed segments are not modeled.
+
+    bool gc_enabled() const noexcept { return _p.gc != gc_kind::none; }
+    bool frontier_gc() const noexcept {
+        return _p.gc == gc_kind::frontier || _p.gc == gc_kind::effective_frontier;
+    }
+    bool count_gc() const noexcept { return gc_enabled() && !frontier_gc(); }
+
+    void init_gc() {
+        const auto keys = _index.size();
+        _entry.assign(keys, 0);
+        _key_ts.assign(keys, 0);
+        _key_kind.assign(keys, record_kind::plain);
+        _key_gc_time.assign(keys, 0);
+        _key_gate_time.assign(keys, 0);
+        _copies.assign(keys, 0);
+        _seq.assign(_segment_count, 0);
+        _alloc_time.assign(_segment_count, 0);
+        _read.assign(_segment_count, 0);
+        _in_job.assign(_segment_count, 0);
+        _dead_any.assign(_segment_count, 0);
+        _dead_data.assign(_segment_count, 0);
+        _dead_gc.assign(_segment_count, 0);
+        _drop_times.assign(_segment_count, {});
+        for (size_t i = 0; i < _p.groups; ++i) {
+            _gc_out.emplace_back(_p.segment_size);
+        }
+        if (_p.write_rate == 0) {
+            if (gc_enabled()) {
+                throw std::invalid_argument("garbage collection needs a clock, set --write-rate");
+            }
+            return;
+        }
+        const auto pool = double(_segment_count * _p.segment_size);
+        _grace = _p.gc_grace_turnovers * pool / double(_p.write_rate);
+        if (_p.gc_run_lags > 0) {
+            double frames = 0;
+            for (uint32_t k = 0; k < keys; ++k) {
+                frames += double(ondisk::record_frame_header_size + record_size(k));
+            }
+            const auto lags = _p.gc_warmup_lags + _p.gc_run_lags;
+            _p.writes = static_cast<uint64_t>(lags * _grace * double(_p.write_rate) / (frames / double(keys)));
+            _p.warmup = _p.gc_warmup_lags / lags;
+        }
+    }
+
+    void start_gc_clock() {
+        if (!gc_enabled()) {
+            return;
+        }
+        _next_sweep = _now + sweep_period();
+        _next_restart = _p.restart_every_lags > 0 ? _now + _p.restart_every_lags * _grace
+                                                  : std::numeric_limits<double>::infinity();
+        _last_gc_poll = _now;
+    }
+
+    double sweep_period() const noexcept { return _grace * _p.gc_sweep_period; }
+
+    void on_segment_allocated(uint32_t id) {
+        _seq[id] = _next_seq++;
+        _alloc_time[id] = _now;
+        _read[id] = 0;
+        _in_job[id] = 0;
+        _dead_any[id] = 0;
+        _dead_data[id] = 0;
+        _dead_gc[id] = 0;
+        _drop_times[id].clear();
+        _in_use.emplace(_seq[id], id);
+    }
+
+    // The invalidation of a freed segment: M2 for each data record that it holds, and the end of
+    // the lost-write window of the records that were dropped in it.
+    void on_segment_freed(uint32_t id) {
+        for (const auto& rec : _segments[id].records) {
+            if (!is_data(rec.kind)) {
+                continue;
+            }
+            ++_stats.m2_lookups;
+            auto& c = _copies[rec.key];
+            if (c == 0) {
+                ++_stats.internal_errors;
+                continue;
+            }
+            --c;
+            if (c == 0 && _entry[rec.key] && !_index[rec.key]) {
+                // A vacant entry whose count reached 0 is removed (rule E1).
+                _entry[rec.key] = 0;
+                --_vacant;
+                --_entries;
+            }
+        }
+        if (!_read[id]) {
+            ++_stats.m2_unread_segments;
+        }
+        if (_measuring) {
+            for (const auto t : _drop_times[id]) {
+                _stats.lost_write_window.push_back(_now - t);
+            }
+        }
+        const auto key = std::pair(_seq[id], id);
+        _in_use.erase(key);
+        _dirty_any.erase(key);
+        _dirty_data.erase(key);
+        _dirty_gc.erase(key);
+    }
+
+    void mark_dead(uint32_t seg, record_kind kind) {
+        const auto key = std::pair(_seq[seg], seg);
+        if (_dead_any[seg]++ == 0) {
+            _dirty_any.insert(key);
+        }
+        if (is_data(kind) && _dead_data[seg]++ == 0) {
+            _dirty_data.insert(key);
+        }
+        if (kind != record_kind::plain && _dead_gc[seg]++ == 0) {
+            _dirty_gc.insert(key);
+        }
+    }
+
+    // M1: a data record of `key` reached the disk.
+    void count_copy(uint32_t key, record_kind kind) {
+        if (!is_data(kind)) {
+            return;
+        }
+        const auto c = ++_copies[key];
+        _stats.copies_max = std::max<uint64_t>(_stats.copies_max, c);
+    }
+
+    // A record that is on disk and was never live: a loser.
+    void append_dead_record(uint32_t seg_id, uint32_t key, uint32_t frame_size, record_kind kind) {
+        _segments[seg_id].records.push_back(sim_record{.key = key, .frame_size = frame_size, .kind = kind});
+        count_copy(key, kind);
+        mark_dead(seg_id, kind);
+    }
+
+    // The frontier's re-clamp: a record of the key lost to a live tombstone or expiring record.
+    void reclamp(uint32_t key) {
+        if (frontier_gc() && _index[key] && _key_kind[key] != record_kind::plain) {
+            _key_gc_time[key] = std::max(_key_gc_time[key], _now);
+        }
+    }
+
+    void set_entry(uint32_t key, sim_location loc, record_kind kind, uint64_t ts, double gate_time) {
+        if (!_entry[key]) {
+            _entry[key] = 1;
+            ++_entries;
+        } else if (!_index[key]) {
+            --_vacant;
+        }
+        _index[key] = loc;
+        _key_ts[key] = ts;
+        _key_kind[key] = kind;
+        _key_gate_time[key] = gate_time;
+        // The frontier clamps gc_time up to the time of the insert.
+        _key_gc_time[key] = std::max(gate_time, _now);
+    }
+
+    // The frontier: one below the lowest sequence of the segments that can hold what the drop must
+    // not leave scannable, every segment in use for the plain frontier, and the segments with a
+    // dead data record for the effective one.
+    uint64_t frontier() const noexcept {
+        const auto& set = _p.gc == gc_kind::frontier ? _in_use : _dirty_data;
+        return set.empty() ? _next_seq - 1 : set.begin()->first - 1;
+    }
+
+    // The frontier's purge bound: a gc_time below it passes the drop rule. It is the latest
+    // `t - grace` of a snapshot whose horizon the frontier passed.
+    double frontier_purge_before() const noexcept {
+        if (!frontier_gc()) {
+            return 0;
+        }
+        const auto f = frontier();
+        const auto it = std::partition_point(_snapshots.begin(), _snapshots.end(),
+                [f] (const auto& s) { return s.second <= f; });
+        if (it == _snapshots.begin()) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        return std::prev(it)->first - _grace;
+    }
+
+    // A live tombstone or a live expired record.
+    bool gc_candidate(uint32_t key) const noexcept {
+        if (!_index[key]) {
+            return false;
+        }
+        const auto k = _key_kind[key];
+        return k == record_kind::deletion || (k == record_kind::expiring && _key_gate_time[key] <= _now);
+    }
+
+    bool past_gate1(uint32_t key) const noexcept {
+        return _key_gate_time[key] < _now - _grace;
+    }
+
+    // dead(K): the count less the live record when that is a data record.
+    uint32_t dead_copies(uint32_t key) const noexcept {
+        return _copies[key] - (_index[key] && is_data(_key_kind[key]) ? 1 : 0);
+    }
+
+    bool droppable(uint32_t key, double purge_before) const noexcept {
+        if (!gc_enabled() || !gc_candidate(key)) {
+            return false;
+        }
+        if (frontier_gc()) {
+            return _key_gc_time[key] < purge_before;
+        }
+        return past_gate1(key) && dead_copies(key) == 0;
+    }
+
+    // Drops the live tombstone or expired record of `key`. The count removes the entry of a
+    // tombstone, and vacates the entry of an expired record, which is still counted. The frontier
+    // removes the entry. The oracle counts a drop while another data record of the key is scannable.
+    void drop(uint32_t key) {
+        const auto loc = _index[key];
+        const auto kind = _key_kind[key];
+        if (dead_copies(key) != 0) {
+            ++_stats.nr_violations;
+        }
+        if (_measuring) {
+            _stats.drop_latency.push_back(_now - (_key_gate_time[key] + _grace));
+            _stats.last_drop_time = _now;
+        }
+        _drop_times[loc.segment].push_back(_now);
+        _stats.dropped_bytes += _segments[loc.segment].records[loc.slot].frame_size;
+        free_record(loc);
+        _index[key] = sim_location{};
+        if (count_gc() && _copies[key] > 0) {
+            ++_vacant;
+        } else {
+            _entry[key] = 0;
+            --_entries;
+        }
+        if (kind == record_kind::deletion) {
+            ++_stats.drops_tombstone;
+        } else {
+            ++_stats.drops_expired;
+        }
+    }
+
+    // --- the user operations ---
+
+    void user_op() {
+        while (!_late_writes.empty() && std::get<0>(_late_writes.front()) <= _now) {
+            const auto [t, key, ts] = _late_writes.front();
+            _late_writes.pop_front();
+            ++_stats.late_writes;
+            write_record(key, record_kind::plain, ts, 0);
+        }
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        const auto keys = static_cast<uint32_t>(_index.size());
+        uint32_t key;
+        bool cold;
+        double delete_fraction;
+        if (_p.workload == workload_kind::churn) {
+            if (unit(_rng) < _p.churn_rate) {
+                // The oldest key of the window leaves it.
+                const auto leaving = _window_base;
+                _window_base = (_window_base + 1) % keys;
+                if (unit(_rng) < _p.delete_fraction) {
+                    _next_ts += 2;
+                    ++_stats.user_deletes;
+                    write_record(leaving, record_kind::deletion, _next_ts, 0);
+                    gc_poll();
+                    return;
+                }
+            }
+            cold = unit(_rng) >= _p.hot_write_fraction;
+            key = cold ? (_window_base + hot_keys() + std::uniform_int_distribution<uint32_t>(0, keys - hot_keys() - 1)(_rng)) % keys
+                       : next_key();
+            delete_fraction = cold ? std::max(0.0, _p.cold_delete_fraction) : 0;
+        } else {
+            key = next_key();
+            cold = _p.workload == workload_kind::hot_cold && key >= hot_keys();
+            delete_fraction = cold && _p.cold_delete_fraction >= 0 ? _p.cold_delete_fraction : _p.delete_fraction;
+        }
+        _next_ts += 2;
+        const auto turnover = double(_segment_count * _p.segment_size) / _write_rate;
+        if (delete_fraction > 0 && unit(_rng) < delete_fraction) {
+            ++_stats.user_deletes;
+            write_record(key, record_kind::deletion, _next_ts, 0);
+            if (_p.late_write_fraction > 0 && unit(_rng) < _p.late_write_fraction) {
+                _late_writes.emplace_back(_now + _p.late_write_delay * turnover, key, _next_ts - 1);
+            }
+        } else if (_p.ttl_fraction > 0 && unit(_rng) < _p.ttl_fraction) {
+            ++_stats.user_expiring_writes;
+            write_record(key, record_kind::expiring, _next_ts, _now + _p.ttl_turnovers * turnover);
+        } else {
+            write_record(key, record_kind::plain, _next_ts, 0);
+        }
+        gc_poll();
+    }
+
+    // --- the sweep, the snapshots, the restarts and the rewrite task ---
+
+    void gc_poll() {
+        if (!gc_enabled() || !timed()) {
+            return;
+        }
+        while (_now >= _next_sweep) {
+            gc_sweep();
+            _next_sweep += sweep_period();
+        }
+        if (_now >= _next_restart) {
+            // A restart: the counts are rebuilt by recovery's scan, which here gives what they are
+            // already, and the frontier starts with an empty snapshot ring.
+            _snapshots.clear();
+            _next_restart += _p.restart_every_lags * _grace;
+        }
+        const auto bandwidth = _p.gc_rewrite_bandwidth * _write_rate;
+        _gc_budget = std::min(_gc_budget + bandwidth * (_now - _last_gc_poll), bandwidth * controller_period());
+        _last_gc_poll = _now;
+        if (_gc_budget > 0) {
+            run_gc_task();
+        }
+    }
+
+    void gc_sweep() {
+        _snapshots.emplace_back(_now, _next_seq - 1);
+        while (_snapshots.size() > 4096) {
+            _snapshots.pop_front();
+        }
+        const auto purge_before = frontier_purge_before();
+        uint64_t blocked = 0;
+        uint64_t blocked_bytes = 0;
+        double oldest = std::numeric_limits<double>::infinity();
+        std::array<uint64_t, 4> over{};
+        static constexpr std::array<uint32_t, 4> limits = {(1u << 4) - 2, (1u << 8) - 2, (1u << 12) - 2, (1u << 16) - 2};
+        for (uint32_t key = 0; key < _index.size(); ++key) {
+            if ((key & 0xffff) == 0) {
+                seastar::thread::maybe_yield();
+            }
+            for (size_t b = 0; b < limits.size(); ++b) {
+                if (_copies[key] > limits[b]) {
+                    ++over[b];
+                }
+            }
+            if (!gc_candidate(key)) {
+                continue;
+            }
+            if (droppable(key, purge_before)) {
+                drop(key);
+                continue;
+            }
+            if (past_gate1(key)) {
+                ++blocked;
+                blocked_bytes += _segments[_index[key].segment].records[_index[key].slot].frame_size;
+                oldest = std::min(oldest, _key_gc_time[key]);
+            }
+        }
+        _blocked = blocked;
+        _oldest_blocked_gc_time = oldest;
+        if (_measuring) {
+            ++_stats.gc_samples;
+            _stats.pending_sum += double(blocked);
+            _stats.pending_max = std::max(_stats.pending_max, blocked);
+            _stats.pending_bytes_sum += double(blocked_bytes);
+            _stats.vacant_sum += double(_vacant);
+            _stats.vacant_max = std::max(_stats.vacant_max, _vacant);
+            _stats.entries_sum += double(_entries);
+            for (size_t b = 0; b < over.size(); ++b) {
+                _stats.copies_over_max[b] = std::max(_stats.copies_over_max[b], over[b]);
+            }
+        }
+    }
+
+    sim_group* group_of_segment(uint32_t id) noexcept {
+        for (auto& g : _groups) {
+            if (_descs[id].owner == &g->segments) {
+                return g.get();
+            }
+        }
+        return nullptr;
+    }
+
+    // The group whose open segment `id` is, if any.
+    sim_group* open_group_of_segment(uint32_t id) noexcept {
+        for (auto& g : _groups) {
+            if (g->open_segment == id) {
+                return g.get();
+            }
+        }
+        return nullptr;
+    }
+
+    // Takes segment `id` for the rewrite task if it can be taken now. An open segment is sealed
+    // first, which is what the separator request does in the engine. A segment that a compaction
+    // job reads will be freed by that job.
+    bool take_for_rewrite(uint32_t id, std::vector<uint32_t>& batch) {
+        if (_in_job[id]) {
+            return false;
+        }
+        if (auto* g = open_group_of_segment(id)) {
+            seal_open_segment(*g);
+            ++_stats.gc_segments_sealed;
+        }
+        if (!group_of_segment(id)) {
+            return false;
+        }
+        batch.push_back(id);
+        return true;
+    }
+
+    static constexpr size_t gc_batch = 8;
+
+    std::vector<uint32_t> pick_gc_batch() {
+        std::vector<uint32_t> batch;
+        if (frontier_gc()) {
+            // The frontier must pass the horizon of the first snapshot that the oldest blocked
+            // record needs: the first snapshot with `t - grace` above its gc_time.
+            if (_blocked == 0) {
+                return batch;
+            }
+            const auto needed = _oldest_blocked_gc_time;
+            const auto it = std::ranges::find_if(_snapshots, [&] (const auto& s) { return s.first - _grace > needed; });
+            if (it == _snapshots.end()) {
+                return batch;
+            }
+            const auto horizon = it->second;
+            const auto& set = _p.gc == gc_kind::frontier ? _in_use : _dirty_data;
+            for (auto i = set.begin(); i != set.end() && i->first <= horizon && batch.size() < gc_batch;) {
+                const auto id = i->second;
+                ++i;
+                take_for_rewrite(id, batch);
+            }
+            return batch;
+        }
+        // The count: on demand, every segment with dead bytes, lowest sequence first; else, under the
+        // age condition, the old segments with dead bytes, or with dead tombstone or expired bytes.
+        const auto demand = _blocked > 0 || _vacant > 0;
+        const auto age_limit = _now - _p.gc_rewrite_age * _grace;
+        const bool age_condition = _p.gc != gc_kind::count_demand;
+        const auto& aged_set = _p.gc == gc_kind::count_age_gc ? _dirty_gc : _dirty_any;
+        const auto& set = demand ? _dirty_any : aged_set;
+        if (!demand && !age_condition) {
+            return batch;
+        }
+        auto eligible = [&] (uint32_t id) { return demand || _alloc_time[id] < age_limit; };
+        if (_p.gc == gc_kind::count_cheapest) {
+            // The cheapest first: the lowest live fraction among the first candidates in order.
+            std::vector<std::pair<uint64_t, uint32_t>> cands;
+            size_t scanned = 0;
+            for (auto i = set.begin(); i != set.end() && scanned < 512 && eligible(i->second); ++i, ++scanned) {
+                if (!_in_job[i->second]) {
+                    cands.emplace_back(_descs[i->second].record_bytes(_p.segment_size), i->second);
+                }
+            }
+            std::ranges::sort(cands);
+            for (const auto& [live, id] : cands) {
+                if (batch.size() == gc_batch) {
+                    break;
+                }
+                take_for_rewrite(id, batch);
+            }
+            return batch;
+        }
+        for (auto i = set.begin(); i != set.end() && batch.size() < gc_batch && eligible(i->second);) {
+            const auto id = i->second;
+            ++i;
+            take_for_rewrite(id, batch);
+        }
+        return batch;
+    }
+
+    void run_gc_task() {
+        if (_in_gc_task) {
+            return;
+        }
+        _in_gc_task = true;
+        auto reset = defer([this] () noexcept { _in_gc_task = false; });
+        while (_gc_budget > 0) {
+            auto batch = pick_gc_batch();
+            if (batch.empty()) {
+                break;
+            }
+            rewrite(batch);
+        }
+    }
+
+    // A compaction of the batch, outside the utilization threshold: the live records go to new
+    // segments of their groups, a droppable record is dropped, and the inputs are freed.
+    void rewrite(const std::vector<uint32_t>& batch) {
+        std::vector<sim_group*> groups;
+        for (const auto id : batch) {
+            auto* g = group_of_segment(id);
+            g->segments.remove_segment(_descs[id]);
+            _in_job[id] = 1;
+            groups.push_back(g);
+        }
+        const auto purge_before = frontier_purge_before();
+        for (size_t i = 0; i < batch.size(); ++i) {
+            const auto id = batch[i];
+            auto& g = *groups[i];
+            auto& out = _gc_out[std::ranges::find_if(_groups, [&] (const auto& p) { return p.get() == &g; }) - _groups.begin()];
+            if (_descs[id].record_bytes(_p.segment_size) == 0) {
+                continue;
+            }
+            _read[id] = 1;
+            _stats.gc_bytes_read += _p.segment_size;
+            const auto& records = _segments[id].records;
+            for (uint32_t slot = 0; slot < records.size(); ++slot) {
+                const auto loc = sim_location{.segment = id, .slot = slot};
+                if (_index[records[slot].key] != loc) {
+                    continue;
+                }
+                if (droppable(records[slot].key, purge_before)) {
+                    drop(records[slot].key);
+                    ++_stats.drops_in_compaction;
+                    continue;
+                }
+                const auto size = uint64_t(records[slot].frame_size) - ondisk::record_frame_header_size;
+                if (!out.can_fit(size)) {
+                    flush_gc_output(g, out);
+                }
+                out.append(records[slot].key, size, loc, records[slot].kind);
+            }
+        }
+        for (size_t i = 0; i < _groups.size(); ++i) {
+            flush_gc_output(*_groups[i], _gc_out[i]);
+        }
+        for (const auto id : batch) {
+            _in_job[id] = 0;
+            free_segment(id);
+            ++_stats.gc_segments_rewritten;
+        }
+    }
+
+    void flush_gc_output(sim_group& g, sim_write_buffer& out) {
+        if (!out.has_data()) {
+            return;
+        }
+        _gc_budget -= double(out.chunk_size());
+        _stats.gc_bytes_written += out.chunk_size();
+        _stats.gc_data_bytes += out.record_bytes();
+        write_out(g, out);
+    }
+
+    void delete_burst() {
+        if (!gc_enabled() || _p.delete_burst_fraction <= 0) {
+            return;
+        }
+        _stats.burst_time = _now;
+        const auto keys = static_cast<uint32_t>(_index.size());
+        const auto first = _p.workload == workload_kind::hot_cold ? hot_keys() : 0;
+        std::uniform_real_distribution<double> unit(0.0, 1.0);
+        for (uint32_t key = first; key < keys; ++key) {
+            if (unit(_rng) < _p.delete_burst_fraction) {
+                _next_ts += 2;
+                ++_stats.user_deletes;
+                write_record(key, record_kind::deletion, _next_ts, 0);
+                maybe_yield();
+            }
+        }
+    }
+
+    // Adds what is still waiting at the end of the run to the latency samples, as lower bounds.
+    void finish_gc_stats() {
+        if (!gc_enabled()) {
+            return;
+        }
+        for (uint32_t key = 0; key < _index.size(); ++key) {
+            if (gc_candidate(key) && past_gate1(key)) {
+                ++_stats.blocked_at_end;
+                if (_key_gate_time[key] + _grace >= _measure_start) {
+                    _stats.drop_latency.push_back(_now - (_key_gate_time[key] + _grace));
+                    ++_stats.censored_latency;
+                }
+            }
+        }
+        for (const auto& [seq, id] : _in_use) {
+            for (const auto t : _drop_times[id]) {
+                if (t >= _measure_start) {
+                    _stats.lost_write_window.push_back(_now - t);
+                    ++_stats.censored_windows;
+                }
+            }
+        }
+    }
+
+    // Checks the counts against a recount of the scannable data records of each key.
+    void check_gc_invariants() const {
+        std::vector<uint32_t> recount(_index.size(), 0);
+        for (const auto& [seq, id] : _in_use) {
+            for (const auto& rec : _segments[id].records) {
+                if (is_data(rec.kind)) {
+                    ++recount[rec.key];
+                }
+            }
+        }
+        for (uint32_t key = 0; key < _index.size(); ++key) {
+            if (recount[key] != _copies[key]) {
+                throw std::logic_error(fmt::format("key {}: count {} but {} scannable data records", key, _copies[key], recount[key]));
+            }
+            if (_index[key] && !_entry[key]) {
+                throw std::logic_error(fmt::format("key {} has a location and no entry", key));
+            }
         }
     }
 
@@ -1884,14 +2821,23 @@ private:
             return static_cast<uint32_t>(std::min<size_t>(it - _zipf_cdf.begin(), keys - 1));
         }
         case workload_kind::hot_cold: {
-            const auto hot_keys = std::clamp<uint32_t>(static_cast<uint32_t>(keys * _p.hot_key_fraction), 1, keys - 1);
+            const auto hot = hot_keys();
             const auto u = std::uniform_real_distribution<double>(0.0, 1.0)(_rng);
             return u < _p.hot_write_fraction
-                    ? std::uniform_int_distribution<uint32_t>(0, hot_keys - 1)(_rng)
-                    : std::uniform_int_distribution<uint32_t>(hot_keys, keys - 1)(_rng);
+                    ? std::uniform_int_distribution<uint32_t>(0, hot - 1)(_rng)
+                    : std::uniform_int_distribution<uint32_t>(hot, keys - 1)(_rng);
         }
+        case workload_kind::sequential:
+            return _next_sequential_key++ % keys;
+        case workload_kind::churn:
+            return (_window_base + std::uniform_int_distribution<uint32_t>(0, hot_keys() - 1)(_rng)) % keys;
         }
         return 0;
+    }
+
+    uint32_t hot_keys() const noexcept {
+        const auto keys = static_cast<uint32_t>(_index.size());
+        return std::clamp<uint32_t>(static_cast<uint32_t>(keys * _p.hot_key_fraction), 1, keys - 1);
     }
 
     // Writes every key once, in a random order, so that the keys of a group are not laid out in the
@@ -1908,7 +2854,7 @@ private:
 
     void run_writes(uint64_t count) {
         for (uint64_t i = 0; i < count; ++i) {
-            write_record(next_key());
+            user_op();
             maybe_yield();
         }
     }
@@ -1980,6 +2926,7 @@ private:
                 throw std::logic_error("the maintained segment statistics do not match the segments");
             }
         }
+        check_gc_invariants();
     }
 };
 
@@ -2138,6 +3085,36 @@ void print_report(const sim_result& r) {
     fmt::print("  compaction  {} written, {} read\n",
             format_bytes(s.compaction_bytes_written), format_bytes(s.compaction_bytes_read));
     fmt::print("  segments allocated {}, freed {}\n", s.segments_allocated, s.segments_freed);
+
+    if (!r.gc()) {
+        return;
+    }
+    fmt::print("\nGarbage collection: {}, grace {:.3g} turnovers ({:.1f} s), rewrite bandwidth {} of the write rate\n",
+            enum_name(p.gc, gc_names), p.gc_grace_turnovers, r.gc_grace_seconds, p.gc_rewrite_bandwidth);
+    fmt::print("  operations   {} deletes, {} expiring writes, {} late writes, {} losers\n",
+            s.user_deletes, s.user_expiring_writes, s.late_writes, s.losers);
+    fmt::print("  drops        {} tombstones, {} expired ({} in compaction or the task), {} reclaimed\n",
+            s.drops_tombstone, s.drops_expired, s.drops_in_compaction, format_bytes(s.dropped_bytes));
+    fmt::print("  safety       {} drops with another scannable data record, {} reinserted tombstones, {} internal errors\n",
+            s.nr_violations, s.tombstones_reinserted, s.internal_errors);
+    fmt::print("  latency      after Gate 1, in grace periods: p50 {:.3g}, p99 {:.3g}, max {:.3g} ({} still blocked at the end, counted as lower bounds)\n",
+            r.in_lags(s.drop_latency, 0.5), r.in_lags(s.drop_latency, 0.99), r.in_lags(s.drop_latency, 1), s.censored_latency);
+    if (p.delete_burst_fraction > 0) {
+        fmt::print("  burst        last drop {:.3g} grace periods after the burst, {} still blocked at the end\n",
+                r.burst_drain_lags(), s.blocked_at_end);
+    }
+    fmt::print("  lost-write   window, in grace periods: p50 {:.3g}, p99 {:.3g}, max {:.3g}\n",
+            r.in_lags(s.lost_write_window, 0.5), r.in_lags(s.lost_write_window, 0.99), r.in_lags(s.lost_write_window, 1));
+    fmt::print("  rewrite task {} written ({:.4g} per user byte), {} read, {} segments, {} sealed early\n",
+            format_bytes(s.gc_bytes_written), r.wa_forced(), format_bytes(s.gc_bytes_read),
+            s.gc_segments_rewritten, s.gc_segments_sealed);
+    fmt::print("  waiting      past Gate 1: mean {:.1f} max {} entries, {} mean; vacant mean {:.1f} max {}; entries mean {:.0f}\n",
+            r.gc_mean(s.pending_sum), s.pending_max, format_bytes(uint64_t(r.gc_mean(s.pending_bytes_sum))),
+            r.gc_mean(s.vacant_sum), s.vacant_max, r.gc_mean(s.entries_sum));
+    fmt::print("  copies       max {}; most keys over 4/8/12/16 bits at once: {} {} {} {}\n", s.copies_max,
+            s.copies_over_max[0], s.copies_over_max[1], s.copies_over_max[2], s.copies_over_max[3]);
+    fmt::print("  M2           {:.3g} lookups per user record; {:.3g} of the freed segments unread, {:.3g} read bytes per user byte\n",
+            r.m2_lookups_per_user_record(), r.m2_unread_fraction(), r.m2_read_per_user_byte());
 }
 
 // The columns of the sweep table, which are what runs are compared by.
@@ -2171,6 +3148,32 @@ constexpr sweep_column dynamics_columns[] = {
     {"stall s", [] (const sim_result& r) { return r.stats.stall_seconds; }},
 };
 
+// What a run with garbage collection adds.
+const sweep_column gc_columns[] = {
+    {"WA_forced", [] (const sim_result& r) { return r.wa_forced(); }},
+    {"WA_total", [] (const sim_result& r) { return r.wa_total(); }},
+    {"gc read", [] (const sim_result& r) { return r.per_user_byte(r.stats.gc_bytes_read); }},
+    {"drops", [] (const sim_result& r) { return double(r.drops()); }},
+    {"lat p50", [] (const sim_result& r) { return r.in_lags(r.stats.drop_latency, 0.5); }},
+    {"lat p99", [] (const sim_result& r) { return r.in_lags(r.stats.drop_latency, 0.99); }},
+    {"lat max", [] (const sim_result& r) { return r.in_lags(r.stats.drop_latency, 1); }},
+    {"lww p99", [] (const sim_result& r) { return r.in_lags(r.stats.lost_write_window, 0.99); }},
+    {"lww max", [] (const sim_result& r) { return r.in_lags(r.stats.lost_write_window, 1); }},
+    {"pending", [] (const sim_result& r) { return r.gc_mean(r.stats.pending_sum); }},
+    {"vacant", [] (const sim_result& r) { return r.gc_mean(r.stats.vacant_sum); }},
+    {"entries", [] (const sim_result& r) { return r.gc_mean(r.stats.entries_sum); }},
+    {"copies max", [] (const sim_result& r) { return double(r.stats.copies_max); }},
+    {"over8b", [] (const sim_result& r) { return double(r.stats.copies_over_max[1]); }},
+    {"m2/rec", [] (const sim_result& r) { return r.m2_lookups_per_user_record(); }},
+    {"phi", [] (const sim_result& r) { return r.m2_unread_fraction(); }},
+    {"m2 read", [] (const sim_result& r) { return r.m2_read_per_user_byte(); }},
+    {"blocked end", [] (const sim_result& r) { return double(r.stats.blocked_at_end); }},
+    {"burst lags", [] (const sim_result& r) { return r.burst_drain_lags(); }},
+    {"censored", [] (const sim_result& r) { return double(r.stats.censored_latency); }},
+    {"NR viol", [] (const sim_result& r) { return double(r.stats.nr_violations); }},
+    {"int err", [] (const sim_result& r) { return double(r.stats.internal_errors); }},
+};
+
 void print_sweep_table(const std::vector<std::string>& swept, const std::vector<sim_result>& results, bool csv) {
     // A run without a clock has no dynamics to report, so the columns only appear where they mean
     // something.
@@ -2179,6 +3182,9 @@ void print_sweep_table(const std::vector<std::string>& swept, const std::vector<
         std::vector<sweep_column> all(std::begin(sweep_columns), std::end(sweep_columns));
         if (timed) {
             all.insert(all.end(), std::begin(dynamics_columns), std::end(dynamics_columns));
+        }
+        if (std::ranges::any_of(results, [] (const sim_result& r) { return r.gc(); })) {
+            all.insert(all.end(), std::begin(gc_columns), std::end(gc_columns));
         }
         return all;
     }();
