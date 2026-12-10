@@ -578,6 +578,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_cache_invalidation_and_evict
     auto outcome1 = index.insert(key1, make_index_entry(2, 16, 12, 2));
     BOOST_REQUIRE(outcome1.inserted());
     BOOST_REQUIRE(outcome1.previous_entry);
+    BOOST_REQUIRE(outcome1.evicted_cached_partition);
     BOOST_REQUIRE(!lookup_exists(index, key1, schema));
 
     auto outcome2 = index.insert(key2, make_index_entry(2, 32, 12, 2));
@@ -588,6 +589,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_cache_invalidation_and_evict
     auto outcome0 = index.insert(key0, make_index_entry(3, 0, 14, 0));
     BOOST_REQUIRE(outcome0.result == primary_index::insert_result::superseded);
     BOOST_REQUIRE(outcome0.previous_entry);
+    BOOST_REQUIRE(!outcome0.evicted_cached_partition);
     BOOST_REQUIRE(lookup_exists(index, key0, schema));
 
     BOOST_REQUIRE(index.erase(key1, make_index_entry(1, 16, 10, 1).location) == false);
@@ -626,6 +628,45 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_cache_invalidation_and_evict
 
     index.clear().get();
     BOOST_REQUIRE_EQUAL(index.get_usage().key_count, 0u);
+}
+
+// Checks that insert() reports only an overwrite that evicted a cached partition, and that
+// populate_cache_after_insert() admits the written partition only at the location of the insert.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_populate_cache_after_insert) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key0 = make_primary_index_key(*schema, "pk0");
+    auto key1 = make_primary_index_key(*schema, "pk1");
+    auto old_entry = make_index_entry(1, 0, 10, 1);
+    BOOST_REQUIRE(!index.insert(key0, old_entry).evicted_cached_partition);
+    BOOST_REQUIRE(!index.insert(key1, make_index_entry(1, 16, 10, 1)).evicted_cached_partition);
+    populate(index, key0, make_mutation(schema, "pk0", "v0"));
+
+    // An overwrite of a key that is not cached evicts nothing.
+    BOOST_REQUIRE(!index.insert(key1, make_index_entry(2, 16, 12, 2)).evicted_cached_partition);
+
+    auto new_entry = make_index_entry(2, 0, 12, 2);
+    BOOST_REQUIRE(index.insert(key0, new_entry).evicted_cached_partition);
+    BOOST_REQUIRE(!lookup_exists(index, key0, schema));
+
+    // The partition of the write is admitted at the new location only.
+    auto written = make_mutation(schema, "pk0", "v0-new");
+    auto partition = to_single_row_partition(mutation(written));
+    BOOST_REQUIRE(!index.populate_cache_after_insert(key0, old_entry.location, schema, written.key(), partition));
+    BOOST_REQUIRE(index.populate_cache_after_insert(key0, new_entry.location, schema, written.key(), partition));
+    assert_that(lookup_mutation(index, key0, schema)).is_equal_to(written);
+
+    // With the cache disabled, the overwrite evicts and the partition of the write is not admitted.
+    index.set_cache_enabled(false);
+    auto disabled_entry = make_index_entry(3, 0, 12, 3);
+    BOOST_REQUIRE(index.insert(key0, disabled_entry).evicted_cached_partition);
+    BOOST_REQUIRE(!index.populate_cache_after_insert(key0, disabled_entry.location, schema, written.key(), partition));
+    index.set_cache_enabled(true);
+    BOOST_REQUIRE(!lookup_exists(index, key0, schema));
+
+    index.clear().get();
 }
 
 SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_drain_cache_preserves_index_entries) {

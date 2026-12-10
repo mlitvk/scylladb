@@ -14,6 +14,7 @@
 #include <seastar/core/metrics.hh>
 #include "keys/keys.hh"
 #include "mutation/frozen_mutation.hh"
+#include "mutation/mutation_partition_view.hh"
 #include "replica/logstor/key_utils.hh"
 #include "replica/logstor/record_value.hh"
 #include "replica/logstor/segment_manager.hh"
@@ -256,8 +257,16 @@ future<> logstor::do_flush_to_separator() {
 
 future<> logstor::write(const mutation& m, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
+        // A copy of the row costs less than a decode of the record value that the write encodes.
+        auto make_partition = [&m] {
+            return written_partition{
+                .schema = m.schema(),
+                .key = m.key(),
+                .partition = to_single_row_partition(m.partition(), *m.schema(), m.key()),
+            };
+        };
         return do_write(*m.schema(), m.decorated_key(), record_timestamp(m), encode_record_value(m),
-                std::move(target), timeout);
+                std::move(make_partition), std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
@@ -266,15 +275,44 @@ future<> logstor::write(const mutation& m, write_target target, db::timeout_cloc
 future<> logstor::write(const frozen_mutation& m, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
         check_schema_version(m.schema_version(), s);
+        // The lambda holds the schema, because the caller does not have to keep `s` alive after the
+        // record is written.
+        auto make_partition = [&m, schema = s.shared_from_this()] {
+            auto key = m.key();
+            auto partition = to_single_row_partition(m.partition(), *schema, key);
+            return written_partition{
+                .schema = schema,
+                .key = std::move(key),
+                .partition = std::move(partition),
+            };
+        };
         return do_write(s, m.decorated_key(s), record_timestamp(m), encode_record_value(m, s),
-                std::move(target), timeout);
+                std::move(make_partition), std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
 }
 
+namespace {
+
+// Admits the partition of a write to the cache after the insert of its record evicted the cached
+// partition of the key, so that the key stays cached.
+// A failure only leaves the key out of the cache, so the function does not fail the write, whose
+// record is already in the index.
+void populate_cache_after_write(const primary_index& index, const primary_index_key& key, record_location location,
+        const make_written_partition& make_partition) noexcept {
+    try {
+        auto written = make_partition();
+        index.populate_cache_after_insert(key, location, written.schema, written.key, written.partition);
+    } catch (...) {
+        logstor_logger.debug("Cannot add the partition of a write to the cache: {}", std::current_exception());
+    }
+}
+
+}
+
 future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
-        write_target target, db::timeout_clock::time_point timeout) {
+        make_written_partition make_partition, write_target target, db::timeout_clock::time_point timeout) {
     auto gate_holder = _async_gate.hold();
 
     auto& cg = *target.cg;
@@ -297,11 +335,14 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
     auto [location, op] = co_await coroutine::try_future(
             _write_buffer.write(std::move(writer), timeout, std::move(target)));
 
-    cg.logstor_index().insert(key, index_entry{
+    auto outcome = cg.logstor_index().insert(key, index_entry{
         .location = location,
         .timestamp = ts,
     });
     count_failure.cancel();
+    if (outcome.evicted_cached_partition) {
+        populate_cache_after_write(cg.logstor_index(), key, location, make_partition);
+    }
 }
 
 }

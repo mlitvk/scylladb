@@ -331,6 +331,8 @@ public:
         insert_result result;
         // The entry the index held for this key before the call, if it held one.
         std::optional<index_entry> previous_entry;
+        // True if the overwrite evicted the cached partition of the key.
+        bool evicted_cached_partition = false;
 
         bool inserted() const noexcept { return result == insert_result::inserted; }
     };
@@ -349,6 +351,8 @@ public:
 
     // Inserts the entry of a key, or overwrites the entry that the index holds for the key when
     // `cmp` does not find the new entry older. insert_result::inserted covers both cases.
+    // An overwrite evicts the cached partition of the key, so that the cache never holds the
+    // partition of an older record.
     //
     // An overwrite allocates nothing, so it runs under the lock alone, and it cannot fail. The insert
     // of a new key runs in the allocating section, which can compact the region before it runs its
@@ -369,13 +373,13 @@ public:
                 if (cmp(i->entry(), new_entry) > 0) {
                     return {insert_result::superseded, std::make_optional(i->entry())};
                 }
-                // Overwriting with newer data: evict the stale cached partition.
+                const bool evicted = bool(i->_cached_entry);
                 evict_cached_partition(*i);
                 auto old_entry = i->entry();
                 i->set_entry(new_entry);
                 space_accounting_on_record_freed(old_entry.location);
                 space_accounting_on_record_added(new_entry.location);
-                return {insert_result::inserted, std::make_optional(old_entry)};
+                return {insert_result::inserted, std::make_optional(old_entry), evicted};
             }
             reclaim_counter = _region.reclaim_counter();
         }
@@ -521,18 +525,18 @@ public:
     // get the same location, so that the cache would link the older partition to the newer record.
     bool populate_cache(const index_read_guard&, const primary_index_key& key, record_location location, const schema_ptr& schema,
             const partition_key& pk, const single_row_partition& partition) const {
-        if (!reads_cache()) {
-            return false;
-        }
+        return populate_cache_at(key, location, schema, pk, partition);
+    }
 
-        logalloc::reclaim_lock lock(_region);
-        auto e = find_entry_at(key, location);
-        if (!e) {
-            return false;
-        }
-        _cache_used = true;
-        _cache_tracker->populate(*e, schema, pk, partition);
-        return true;
+    // Admits `partition`, the partition of the record that insert() put at `location`, to the cache,
+    // if the entry of `key` still holds `location`. Returns false if the index does not read the cache
+    // or the entry holds another location.
+    // The caller must call it after that insert() with no yield between the two, so that the segment
+    // of `location` cannot be freed and used again in between, as the read guard of populate_cache()
+    // makes sure for a read.
+    bool populate_cache_after_insert(const primary_index_key& key, record_location location, const schema_ptr& schema,
+            const partition_key& pk, const single_row_partition& partition) const {
+        return populate_cache_at(key, location, schema, pk, partition);
     }
 
     // Waits until the read guards that exist now are destroyed. A guard made later does not delay
@@ -740,6 +744,22 @@ private:
 
     static primary_index_key key_of(const auto& it) noexcept {
         return primary_index_key(dht::raw_token(it.key()), it->hash());
+    }
+
+    bool populate_cache_at(const primary_index_key& key, record_location location, const schema_ptr& schema,
+            const partition_key& pk, const single_row_partition& partition) const {
+        if (!reads_cache()) {
+            return false;
+        }
+
+        logalloc::reclaim_lock lock(_region);
+        auto e = find_entry_at(key, location);
+        if (!e) {
+            return false;
+        }
+        _cache_used = true;
+        _cache_tracker->populate(*e, schema, pk, partition);
+        return true;
     }
 
     void evict_cached_partition(const primary_index_entry& e) noexcept {

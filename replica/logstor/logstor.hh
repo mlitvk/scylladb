@@ -14,6 +14,7 @@
 #include <limits>
 #include <map>
 #include <seastar/core/scheduling.hh>
+#include <seastar/util/noncopyable_function.hh>
 #include "db/cache_tracker.hh"
 #include "readers/mutation_reader.hh"
 #include "readers/mutation_reader_fwd.hh"
@@ -142,6 +143,17 @@ private:
     void check_under_level() noexcept;
 };
 
+// Holds the partition of a write, in the form that the cache holds, with its key and the schema of
+// the write.
+struct written_partition {
+    schema_ptr schema;
+    partition_key key;
+    single_row_partition partition;
+};
+
+// Makes the written_partition of a write from the mutation of the write.
+using make_written_partition = noncopyable_function<written_partition()>;
+
 class logstor {
 
     struct stats {
@@ -190,11 +202,17 @@ public:
     // group.
     future<> flush_to_separator();
 
-    future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
+    // Writes the record of `m`. If the write overwrites a key that the cache holds, the cache gets the
+    // partition of `m` in place of the old partition, so that the key stays cached.
+    // The caller must keep `m` alive until the returned future resolves, because the write makes the
+    // partition for the cache from `m` after the record is written.
+    future<> write(const mutation& m, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
-    // Writes a frozen mutation without unfreezing it. s must be the schema version that the
-    // mutation was frozen with.
-    future<> write(const frozen_mutation&, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept;
+    // Writes a frozen mutation without unfreezing it. Only an overwrite of a key that the cache holds
+    // decodes the partition of `m`, for the cache.
+    // `s` must be the schema version that `m` was frozen with.
+    // The caller must keep `m` alive until the returned future resolves.
+    future<> write(const frozen_mutation& m, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Creates a mutation reader for a partition range.
     // The reader fails with key_mismatch_error if the record or the cached partition at the indexed
@@ -220,8 +238,10 @@ public:
 private:
     future<> do_flush_to_separator();
 
+    // Writes the record and inserts it into the index of the group. If the insert evicted the cached
+    // partition of the key, admits the partition that `make_partition` makes to the cache.
     future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
-            write_target target, db::timeout_clock::time_point timeout);
+            make_written_partition make_partition, write_target target, db::timeout_clock::time_point timeout);
 };
 
 } // namespace logstor

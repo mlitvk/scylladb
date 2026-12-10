@@ -46,7 +46,9 @@ The `write_buffer_ring` manages multiple write buffers for user writes, an activ
 2. Mutation is converted to a log record
 3. Record is written to write buffer
 4. The buffer is switched, sealed into a chunk, and the chunk is appended to the active segment.
-5. Index is updated with new record locations
+5. Index is updated with new record locations. An overwrite evicts the cached partition of the key,
+   and if it did, the partition of the write is added to the cache, so the key stays cached. A
+   write does not add a key that the cache does not hold.
 6. Old record locations (for overwrites) are marked as free
 
 Only step 4 writes to the disk - all other steps only update in-memory metadata.
