@@ -30,6 +30,8 @@
 #include "test/lib/log.hh"
 #include "test/lib/logstor_test_utils.hh"
 #include "test/lib/mutation_assertions.hh"
+#include "mutation/frozen_mutation.hh"
+#include "mutation/mutation_partition_view.hh"
 
 using namespace replica::logstor;
 using namespace tests::logstor;
@@ -1127,8 +1129,8 @@ static mutation to_mutation(schema_ptr schema, sstring pk, single_row_partition&
     return to_mutation(std::move(schema), std::move(dk), std::move(partition));
 }
 
-// to_single_row_partition() takes the one row out of a mutation and to_mutation() puts it back: the
-// round trip is the identity for every shape a partition takes.
+// to_single_row_partition() takes the one row out of a mutation, or out of a serialized partition,
+// and to_mutation() puts it back: the round trip is the identity for every shape a partition takes.
 SEASTAR_THREAD_TEST_CASE(test_logstor_single_row_partition_round_trips_every_partition_shape) {
     auto schema = make_logstor_schema();
     const auto ts = api::timestamp_type(7);
@@ -1168,6 +1170,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_row_partition_round_trips_every_par
         BOOST_REQUIRE(partition.partition_tombstone == m.partition().partition_tombstone());
         BOOST_REQUIRE_EQUAL(partition.row.has_value(), !m.partition().clustered_rows().empty());
         assert_that(to_mutation(schema, m.decorated_key(), std::move(partition))).is_equal_to(m);
+
+        auto frozen = freeze(m);
+        auto from_view = to_single_row_partition(frozen.partition(), *schema, m.key());
+        assert_that(to_mutation(schema, m.decorated_key(), std::move(from_view))).is_equal_to(m);
     }
 }
 
@@ -1181,6 +1187,21 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_row_partition_rejects_a_partition_o
     auto m = make_mutation(schema, "pk0", "v0");
     m.partition().ensure_last_dummy(*schema);
     BOOST_REQUIRE_THROW(to_single_row_partition(std::move(m)), std::runtime_error);
+
+    // A logstor schema cannot make a partition of two rows, so a schema with a clustering column
+    // makes the serialized partition.
+    auto clustered = schema_builder(this_smp_shard_count(), "ks", "clustered")
+            .with_column("pk", utf8_type, column_kind::partition_key)
+            .with_column("ck", int32_type, column_kind::clustering_key)
+            .with_column("v", utf8_type)
+            .build();
+    mutation two_rows(clustered, make_decorated_key(*clustered, "pk0"));
+    for (int32_t ck : {1, 2}) {
+        two_rows.partition().clustered_row(*clustered, clustering_key::from_single_value(*clustered, int32_type->decompose(ck)))
+                .apply(row_marker(api::timestamp_type(1)));
+    }
+    auto frozen = freeze(two_rows);
+    BOOST_REQUIRE_THROW(to_single_row_partition(frozen.partition(), *clustered, two_rows.key()), std::runtime_error);
 }
 
 // Reads the partition of `pk` as a point read does: by the hash of the key, asking for the key
