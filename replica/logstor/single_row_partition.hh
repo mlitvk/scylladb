@@ -14,6 +14,7 @@
 #include "schema/schema_fwd.hh"
 
 class mutation;
+class mutation_partition_view;
 
 namespace replica::logstor {
 
@@ -54,6 +55,12 @@ void check_partition_shape(const mutation_partition&, const schema&, const parti
 // The partition of a consumed mutation_partition of the schema `s`, whose key is `key`: the row is
 // moved out of it, no cell is copied.
 single_row_partition to_single_row_partition(mutation_partition&&, const schema& s, const partition_key& key);
+
+// Returns the partition that the serialized partition `p` holds, whose schema is `s` and whose key is
+// `key`, built with no mutation_partition between the two, so that no tree entry of a row is made and
+// freed. The cells of `p` must follow the columns of `s`.
+// Fails with an internal error, as check_partition_shape() does, at a partition of another shape.
+single_row_partition to_single_row_partition(const mutation_partition_view& p, const schema& s, const partition_key& key);
 
 // The mutation that a single_row_partition describes.
 mutation to_mutation(schema_ptr, dht::decorated_key, single_row_partition&&);

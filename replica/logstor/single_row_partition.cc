@@ -12,6 +12,7 @@
 #include "keys/keys.hh"
 #include "mutation/mutation.hh"
 #include "mutation/mutation_partition.hh"
+#include "mutation/mutation_partition_view.hh"
 #include "schema/schema.hh"
 
 namespace replica::logstor {
@@ -46,6 +47,73 @@ single_row_partition to_single_row_partition(mutation_partition&& p, const schem
         // what mutation::consume() does with a row.
         partition.row.emplace(std::move(rows.begin()->row()));
     }
+    return partition;
+}
+
+namespace {
+
+// Builds a single_row_partition from the parts that a serialized partition gives, in the order that
+// the partition holds them, and checks the shape that check_partition_shape() checks.
+class single_row_partition_builder final : public mutation_partition_view_virtual_visitor {
+    const schema& _schema;
+    const partition_key& _key;
+    single_row_partition& _partition;
+
+    [[noreturn]] void reject(std::string_view what) const {
+        on_internal_error(logstor_logger, fmt::format("logstor: partition of {} has {}", _key.with_schema(_schema), what));
+    }
+
+public:
+    single_row_partition_builder(const schema& s, const partition_key& key, single_row_partition& partition)
+        : _schema(s)
+        , _key(key)
+        , _partition(partition) {
+    }
+
+    void accept_partition_tombstone(tombstone t) override {
+        _partition.partition_tombstone.apply(t);
+    }
+
+    void accept_static_cell(column_id, atomic_cell) override {
+        reject("a static row");
+    }
+
+    void accept_static_cell(column_id, collection_mutation) override {
+        reject("a static row");
+    }
+
+    stop_iteration accept_row_tombstone(range_tombstone) override {
+        reject("range tombstones");
+    }
+
+    stop_iteration accept_row(position_in_partition_view, row_tombstone deleted_at, row_marker marker, is_dummy dummy, is_continuous) override {
+        if (dummy) {
+            reject("a dummy row");
+        }
+        if (_partition.row) {
+            reject("more than one row");
+        }
+        auto& row = _partition.row.emplace();
+        row.apply(marker);
+        row.apply(deleted_at);
+        return stop_iteration::no;
+    }
+
+    void accept_row_cell(column_id id, atomic_cell cell) override {
+        _partition.row->cells().append_cell(id, std::move(cell));
+    }
+
+    void accept_row_cell(column_id id, collection_mutation cell) override {
+        _partition.row->cells().append_cell(id, std::move(cell));
+    }
+};
+
+}
+
+single_row_partition to_single_row_partition(const mutation_partition_view& p, const schema& s, const partition_key& key) {
+    single_row_partition partition;
+    single_row_partition_builder builder(s, key, partition);
+    p.accept(s.get_column_mapping(), builder);
     return partition;
 }
 

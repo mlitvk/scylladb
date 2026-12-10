@@ -23,7 +23,6 @@
 #include "mutation/mutation.hh"
 #include "mutation/mutation_partition_serializer.hh"
 #include "mutation/mutation_partition_view.hh"
-#include "partition_builder.hh"
 #include "replica/logstor/column_mapping_registry.hh"
 #include "replica/logstor/single_row_partition.hh"
 #include "schema/schema.hh"
@@ -172,16 +171,15 @@ single_row_partition decode_record_value(const record_value& v, const schema& s,
     auto in = ser::as_input_stream(v.representation());
     auto partition_view = mutation_partition_view::from_view(read_record_value(in));
 
-    // Decode into a mutation_partition, then move the row out of it.
-    mutation_partition p(s);
     if (h.schema_version == s.version()) {
-        partition_builder b(s, p);
-        partition_view.accept(s, b);
-    } else {
-        const auto& mapping = mapping_for_conversion(mappings, h, s);
-        converting_mutation_partition_applier applier(mapping, s, p);
-        partition_view.accept(mapping, applier);
+        return to_single_row_partition(partition_view, s, h.key.key());
     }
+    // A record of another schema version is converted into a mutation_partition of `s`, and the row
+    // is then moved out of it.
+    mutation_partition p(s);
+    const auto& mapping = mapping_for_conversion(mappings, h, s);
+    converting_mutation_partition_applier applier(mapping, s, p);
+    partition_view.accept(mapping, applier);
     return to_single_row_partition(std::move(p), s, h.key.key());
 }
 
