@@ -50,6 +50,16 @@ single_row_partition to_single_row_partition(mutation_partition&& p, const schem
     return partition;
 }
 
+single_row_partition to_single_row_partition(const mutation_partition& p, const schema& s, const partition_key& key) {
+    check_partition_shape(p, s, key);
+    single_row_partition partition{.partition_tombstone = p.partition_tombstone()};
+    const auto& rows = p.clustered_rows();
+    if (!rows.empty()) {
+        partition.row.emplace(s, rows.begin()->row());
+    }
+    return partition;
+}
+
 namespace {
 
 // Builds a single_row_partition from the parts that a serialized partition gives, in the order that
