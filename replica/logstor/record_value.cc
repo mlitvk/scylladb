@@ -19,7 +19,6 @@
 #include "mutation/mutation.hh"
 #include "mutation/mutation_partition_serializer.hh"
 #include "mutation/mutation_partition_view.hh"
-#include "partition_builder.hh"
 #include "replica/logstor/single_row_partition.hh"
 #include "schema/schema.hh"
 #include "serializer_impl.hh"
@@ -196,19 +195,17 @@ single_row_partition decode_record_value(const record_value& v, const schema& s,
     auto in = ser::as_input_stream(v.representation());
     record_value_reader reader(in);
 
-    // Decode into a mutation_partition, then move the row out of it.
-    mutation_partition p(s);
     if (reader.schema_version() == s.version()) {
         reader.skip_mapping();
-        auto partition_view = mutation_partition_view::from_view(reader.read_partition());
-        partition_builder b(s, p);
-        partition_view.accept(s, b);
-    } else {
-        column_mapping cm = reader.read_mapping();
-        converting_mutation_partition_applier applier(cm, s, p);
-        auto partition_view = mutation_partition_view::from_view(reader.read_partition());
-        partition_view.accept(cm, applier);
+        return to_single_row_partition(mutation_partition_view::from_view(reader.read_partition()), s, h.key.key());
     }
+    // A record of another schema version is converted into a mutation_partition of `s`, and the row
+    // is then moved out of it.
+    mutation_partition p(s);
+    column_mapping cm = reader.read_mapping();
+    converting_mutation_partition_applier applier(cm, s, p);
+    auto partition_view = mutation_partition_view::from_view(reader.read_partition());
+    partition_view.accept(cm, applier);
     return to_single_row_partition(std::move(p), s, h.key.key());
 }
 
