@@ -2242,15 +2242,16 @@ public:
         return write(make_kv_mutation(schema, key_name(key), std::move(v), ts));
     }
 
-    future<> write(const mutation& m) {
-        return ls.write(m, cg->target(), db::no_timeout);
+    // Takes `m` by value, because logstor::write() needs the mutation until the write ends.
+    future<> write(mutation m) {
+        co_await ls.write(m, cg->target(), db::no_timeout);
     }
 
     // Writes a partition tombstone of `key` at `ts`.
     future<> remove(int key, api::timestamp_type ts) {
         mutation m(schema, make_kv_mutation(schema, key_name(key), "").decorated_key());
         m.partition().apply(tombstone(ts, gc_clock::now()));
-        return write(m);
+        return write(std::move(m));
     }
 
     mutation_opt read(int key) {
@@ -4421,6 +4422,42 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_serves_a_hit_from_the_ca
     }
 }
 
+// A write of a key that the cache holds keeps the key cached with the written value, through both
+// write overloads, so that the next read is a hit. A write of a key that the cache does not hold does
+// not admit the key.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_keeps_a_cached_key_cached) {
+    reader_test_env env(true);
+    auto keys = make_token_ordered_keys(env.schema, 3);
+    std::vector<mutation> originals;
+    for (const auto& key : keys) {
+        originals.push_back(make_kv_mutation(env.schema, key, "v", 1));
+    }
+    env.populate(originals);
+    for (const auto& m : std::span(originals).first(2)) {
+        assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+    }
+
+    const auto& stats = env.cache_stats();
+    const auto insertions = stats.partition_insertions;
+    const auto removals = stats.partition_removals;
+    auto overwrite = make_kv_mutation(env.schema, keys[0], "v-new", 2);
+    auto frozen_overwrite = make_kv_mutation(env.schema, keys[1], "v-new", 2);
+    auto overwrite_not_cached = make_kv_mutation(env.schema, keys[2], "v-new", 2);
+    env.ls.write(overwrite, env.cg->target(), db::no_timeout).get();
+    env.ls.write(freeze(frozen_overwrite), *env.schema, env.cg->target(), db::no_timeout).get();
+    env.ls.write(overwrite_not_cached, env.cg->target(), db::no_timeout).get();
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, removals + 2);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, insertions + 2);
+
+    const auto hits = stats.partition_hits;
+    const auto misses = stats.partition_misses;
+    assert_that(env.make_reader(singular_range(overwrite))).produces(overwrite).produces_end_of_stream();
+    assert_that(env.make_reader(singular_range(frozen_overwrite))).produces(frozen_overwrite).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, hits + 2);
+    assert_that(env.make_reader(singular_range(overwrite_not_cached))).produces(overwrite_not_cached).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_misses, misses + 1);
+}
+
 // A hit honors the buffer bound like any other read: with the smallest bound each fill_buffer()
 // delivers one fragment, and the fragments not delivered yet wait for the next call. The row is
 // charged to the permit while it waits, and the charge is released when the row is pushed.
@@ -5381,8 +5418,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_holds_its_target_until_it_ends)
     const auto hold_read = "logstor_write_wait_in_tie_read";
     injector.enable(hold_read, true);
     seastar::gate group_gate;
-    auto write = ls.write(make_row_mutation(schema, ts, {{"w", "b"}}),
-            write_target{.cg = &cg, .alive_holder = group_gate.hold()}, db::no_timeout);
+    const auto only_w = make_row_mutation(schema, ts, {{"w", "b"}});
+    auto write = ls.write(only_w, write_target{.cg = &cg, .alive_holder = group_gate.hold()}, db::no_timeout);
     wait_for_waiter(hold_read);
 
     auto group_stopped = group_gate.close();

@@ -56,6 +56,10 @@ void check_partition_shape(const mutation_partition&, const schema&, const parti
 // moved out of it, no cell is copied.
 single_row_partition to_single_row_partition(mutation_partition&&, const schema& s, const partition_key& key);
 
+// Returns a copy of the partition `p`, whose schema is `s` and whose key is `key`, in the current
+// allocator.
+single_row_partition to_single_row_partition(const mutation_partition& p, const schema& s, const partition_key& key);
+
 // Returns the partition that the serialized partition `p` holds, whose schema is `s` and whose key is
 // `key`, built with no mutation_partition between the two, so that no tree entry of a row is made and
 // freed. The cells of `p` must follow the columns of `s`.

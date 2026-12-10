@@ -57,7 +57,10 @@ The `column_mapping_registry` keeps in memory the column mapping of each schema 
 3. The write looks its key up in the index. When the index has a record of the key with a higher timestamp, the write appends nothing and succeeds, because that record is on disk and recovery also keeps it. When the index has a record of the key with the same timestamp, the write continues as **Which Record the Index Keeps** below says.
 4. Record is written to write buffer
 5. The buffer is switched, sealed into a chunk, and the chunk is appended to the active segment.
-6. Index is updated with new record locations
+6. Index is updated with new record locations. An overwrite evicts the cached partition of the key,
+   and if it did, the partition of the write is added to the cache, so the key stays cached. A
+   write does not add a key that the cache does not hold. A write that replaces a record with the
+   same timestamp only evicts the cached partition.
 7. Old record locations (for overwrites) are marked as free
 
 Only step 5 writes to the disk - all other steps only update in-memory metadata.
