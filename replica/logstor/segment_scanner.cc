@@ -198,14 +198,6 @@ future<std::optional<scanned_chunk>> segment_scanner::read_chunk() {
     // segment_seq from it, and a segment_seq that is on disk must not go to a new segment again,
     // even when the body of its chunk is torn.
     auto seg_info = ch.segment;
-    switch (seg_info.kind()) {
-    case segment_kind::mixed:
-        break;
-    case segment_kind::full:
-        // A full segment has only one chunk.
-        _state = scan_state::last;
-        break;
-    }
 
     const size_t body_position = _reader.position();
     if (body_position + ch.records_size > _segment_size) {
