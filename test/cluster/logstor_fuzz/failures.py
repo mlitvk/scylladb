@@ -86,8 +86,12 @@ FAILURES: dict[str, Failure] = {f.name: f for f in (
     # Pauses.  The point waits for a message for at most 60 s; the loop disables it before.
     Failure("pause_before_compaction_free", "logstor_compaction_wait_before_remove_segments", "pause", 2,
             duration=(2.0, 30.0)),
+    # The writes of the node wait for the paused separator, and the space level of
+    # their shard counts them in the meantime.  At the load of the profiles, a
+    # shard reaches the critical level after about 20 s of a pause and rejects
+    # writes (Dec 11 2026), so a pause ends after at most 10 s.
     Failure("pause_separator_buffer_allocated", "logstor_separator_buffer_allocated", "pause", 2,
-            duration=(2.0, 30.0)),
+            duration=(2.0, 10.0)),
     # Fatal.  The disk error handler isolates the node.
     Failure("segment_write_io_error", "logstor_segment_write_io_error", "fatal", 1, one_shot=True,
             duration=(2.0, 10.0)),
