@@ -144,7 +144,7 @@ class FuzzContext:
         """Returns a reason when a shard is too full for an operation that moves data, or None."""
         u = self.peaks.max_utilization()
         if u > self.profile.nemesis.max_shard_utilization:
-            return f"a shard is at {u:.2f} of its store, above {self.profile.nemesis.max_shard_utilization}"
+            return f"a shard is at {u:.2f} space utilization, above {self.profile.nemesis.max_shard_utilization}"
         return None
 
     @property
