@@ -87,11 +87,13 @@ class WorkloadParams:
     # overwrite it, so the live data stays bounded.  0 derives it from
     # target_utilization (see keys_for()).
     keys: int = 0
-    # The fraction of the logstor store of a shard that the live data takes
-    # after the preload, on the nodes that hold a full copy of the data.  The
+    # The fraction of the usable capacity of a shard that the live data takes
+    # after the preload, on the nodes that hold a full copy of the data.  It
+    # uses the units of the logstor space level: the padded live record bytes
+    # over the store less the segments that logstor reserves for compaction
+    # (see usable_capacity()), as the metric space_utilization gives it.  The
     # deletes keep about a tenth of the keys dead during the run, so the run
-    # settles near 0.45.  Logstor compaction works around 0.5, so this keeps
-    # it busy.
+    # settles near 0.45.
     target_utilization: float = 0.5
     # Writes each key once before the timed run, so that the run starts at the
     # target utilization.
@@ -156,10 +158,10 @@ class NemesisParams:
     # The pause between two failures, in seconds.
     failure_interval: tuple[float, float] = (5.0, 25.0)
     # An operation that moves data between shards (a tablet move, a resize) does
-    # not run when a shard holds more live data than this fraction of its store,
-    # so that the operations cannot fill a shard (see the known issue
+    # not run when the space utilization of a shard is above this level, so that
+    # the operations cannot fill a shard (see the known issue
     # logstor-full-store-hang).
-    max_shard_utilization: float = 0.65
+    max_shard_utilization: float = 0.75
 
 
 @dataclass(frozen=True)
@@ -362,9 +364,19 @@ def workload_items(profile: Profile) -> set[str]:
 # Calibrated against scylla_logstor_sm_live_record_bytes after a preload.
 RECORD_OVERHEAD = 356
 
-# A profile may not plan for more live data than this fraction of the store of
-# a shard: above it, an uneven spread of the tablets can fill a shard.
+# A profile may not plan for more live data than this fraction of the usable
+# capacity of a shard.  During a remove_node, the tablet scheduler can put up
+# to 1.5 times the planned data on one shard for a while (measured in Dec
+# 2026), and 0.6 x 1.5 is the space level of 0.9.
 MAX_UTILIZATION = 0.6
+
+# The logstor constants that give the usable capacity of a shard:
+# default_segment_size (replica/logstor/segment_manager.hh),
+# compaction_segment_reserve (replica/logstor/compaction_policy.hh) and
+# record_alignment (replica/logstor/ondisk.hh).
+SEGMENT_SIZE = 128 * 1024
+COMPACTION_SEGMENT_RESERVE = 16
+RECORD_ALIGNMENT = 8
 
 
 # The mean bytes of one more column in a record: the mean value of the column
@@ -375,8 +387,15 @@ EXTRA_COLUMN_BYTES = 120
 
 
 def record_bytes(w: WorkloadParams) -> float:
-    """Returns the mean size of a record of the workload in the logstor store."""
-    return ValueSize(w.value_size).mean() + RECORD_OVERHEAD + (w.columns - 1) * EXTRA_COLUMN_BYTES
+    """Returns the mean size of a record of the workload in the logstor store, with its padding."""
+    unpadded = ValueSize(w.value_size).mean() + RECORD_OVERHEAD + (w.columns - 1) * EXTRA_COLUMN_BYTES
+    return unpadded + RECORD_ALIGNMENT / 2
+
+
+def usable_capacity(c: ClusterParams) -> int:
+    """Returns the bytes of the store of a shard that the space level counts, without the reserved segments."""
+    segments = c.logstor_disk_size_in_mb * 2**20 // SEGMENT_SIZE
+    return (segments - COMPACTION_SEGMENT_RESERVE) * SEGMENT_SIZE
 
 
 def keys_for(w: WorkloadParams, c: ClusterParams) -> int:
@@ -386,14 +405,14 @@ def keys_for(w: WorkloadParams, c: ClusterParams) -> int:
     racks), so a node that is alone in its rack holds all the data once, over
     its smp shards.  The size is for such a node, which is the fullest one.
     """
-    store = c.logstor_disk_size_in_mb * 2**20 * c.smp
-    return int(store * w.target_utilization / (w.tables * record_bytes(w)))
+    capacity = usable_capacity(c) * c.smp
+    return int(capacity * w.target_utilization / (w.tables * record_bytes(w)))
 
 
 def utilization_estimate(profile: Profile) -> float:
-    """Returns the planned live data of a shard of a full-copy node, as a fraction of its store."""
+    """Returns the planned live data of a shard of a full-copy node, as a fraction of its usable capacity."""
     w, c = profile.workload, profile.cluster
-    return w.tables * w.keys * record_bytes(w) / (c.logstor_disk_size_in_mb * 2**20 * c.smp)
+    return w.tables * w.keys * record_bytes(w) / (usable_capacity(c) * c.smp)
 
 
 def validate(profile: Profile) -> None:
@@ -419,7 +438,7 @@ def validate(profile: Profile) -> None:
     utilization = utilization_estimate(profile)
     if utilization > MAX_UTILIZATION:
         raise ValueError(f"the live data of a shard is planned at {utilization:.2f} of its "
-                         f"{c.logstor_disk_size_in_mb} MB store, above {MAX_UTILIZATION}; "
+                         f"usable capacity ({c.logstor_disk_size_in_mb} MB store), above {MAX_UTILIZATION}; "
                          f"use fewer keys or smaller values, or a larger store")
     if max(c.nodes_per_rack) > c.max_nodes_per_rack:
         raise ValueError(f"nodes_per_rack={c.nodes_per_rack} is above max_nodes_per_rack={c.max_nodes_per_rack}")
