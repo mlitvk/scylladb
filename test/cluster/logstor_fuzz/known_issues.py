@@ -78,13 +78,17 @@ KNOWN_ISSUES: tuple[KnownIssue, ...] = (
     KnownIssue(
         id="logstor-full-store-hang",
         kind="bug",
-        trackers=("SCYLLADB-6165",),
-        summary="A write that waits for a segment on a full store waits for ever, holds a token "
-                "metadata version, and so blocks the topology barriers.  A run that fills the store "
-                "hangs instead of failing the writes.",
-        disables=("profile:disk_pressure",),
-        remove_when="A write on a full store fails with an out-of-space error (SCYLLADB-6165, the "
-                    "out-of-space plan).",
+        trackers=("SCYLLADB-6165", "SCYLLADB-7113", "SCYLLADB-7110"),
+        summary="The space level of logstor rejects only the writes of clients, so the stream of a "
+                "tablet migration or of a removenode rebuild can still fill a shard until only the "
+                "segments reserved for compaction are free.  Then the writes of the shard wait for a "
+                "segment for ever, and each waiting write holds a token metadata version, so the "
+                "topology barriers and the node operation do not finish.  Found in remove_node "
+                "operations in Dec 2026.",
+        disables=(),
+        signatures=(r"^hang: .*; writes wait in the queue of <ip> shard <n>",),
+        remove_when="A write that waits for a segment fails after a time bound (SCYLLADB-7113), and "
+                    "a tablet migration into a shard above its space level is refused (SCYLLADB-7110).",
     ),
     KnownIssue(
         id="logstor-separator-flush-errors",
