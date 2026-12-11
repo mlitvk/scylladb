@@ -15,6 +15,7 @@
 #include <exception>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 
 #include <boost/intrusive/list.hpp>
@@ -23,8 +24,10 @@
 #include <seastar/core/circular_buffer.hh>
 #include <seastar/core/condition-variable.hh>
 #include <seastar/core/future.hh>
+#include <seastar/core/lowres_clock.hh>
 #include <seastar/core/scheduling.hh>
 #include <seastar/core/shared_ptr.hh>
+#include <seastar/core/timer.hh>
 
 #include "replica/logstor/segment_file.hh"
 #include "replica/logstor/segment_types.hh"
@@ -131,6 +134,13 @@ private:
     future<> wait_for_free_segment(abort_source& as);
 };
 
+// The error of a take whose tier got no segment for the time bound of the segment pool, and has no
+// available segment at the end of the bound, see segment_pool::config::out_of_space_timeout.
+class out_of_space_error : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // Holds the segments that are ready for writes. The pool refills itself in the background from
 // the segment allocator, and keeps itself full.
 // The last segments in the pool are the compaction reserve, and only compaction takes them, because
@@ -142,6 +152,8 @@ private:
 // the separator.
 // A consumer that waits fails when an attempt to refill the pool fails, so that a write does not
 // wait for a segment that possibly does not come.
+// A consumer that waits also fails when no segment reaches its tier for the time bound of the
+// configuration, see has_wait_bound().
 class segment_pool {
 public:
     struct config {
@@ -155,6 +167,12 @@ public:
         std::chrono::milliseconds refill_retry_delay = std::chrono::seconds(1);
         // The scheduling group that the refill runs in.
         scheduling_group refill_sg = default_scheduling_group();
+        // A wait in a tier with a bound (see has_wait_bound()) fails when no segment reaches the tier
+        // for this time. When it is not set, no wait has a bound.
+        // The wait fails with out_of_space_error when the tier has no available segment, and with
+        // seastar::timed_out_error when it has one, because then the refill is slow and the store
+        // is not full.
+        std::optional<std::chrono::milliseconds> out_of_space_timeout;
     };
 
     struct stats {
@@ -162,6 +180,8 @@ public:
         std::array<uint64_t, write_source_count> segments_taken{0};
         std::array<uint64_t, write_source_count> segments_wait{0};
         uint64_t refill_failures{0};
+        // Counts the waits that failed with out_of_space_error.
+        uint64_t out_of_space{0};
     };
 
     // The pool refers to the allocator, which must outlive it.
@@ -199,7 +219,7 @@ public:
     // The refill moves the free and the new segments into the pool, where the source must leave its
     // reserve, so the reserve comes out of the total and not only out of the segments in the pool.
     uint64_t available_segment_count(write_source src) const noexcept {
-        return std::saturating_sub(available_segment_count(), reserve_for(src));
+        return available_segment_count(tier_of(src));
     }
 
     // Returns the count of segments in the pool, including the reserves.
@@ -235,6 +255,10 @@ private:
     // Holds one queue per tier of the consumers that wait for a segment, in arrival order. No
     // consumer waits in a tier while the pool holds more segments than the reserve of the tier.
     std::array<waiter_list, tier_count> _waiters;
+    // Holds one timer per tier, which measures the progress of a tier that has a wait bound. The
+    // timer runs while consumers wait in the tier, and it starts again when the tier gets a segment.
+    // So a consumer that joins a queue that has waiters gets the time that is left, not a full bound.
+    std::array<timer<lowres_clock>, tier_count> _wait_bounds;
 
     future<> _refill{make_ready_future<>()};
     bool _stopping{false};
@@ -258,6 +282,24 @@ private:
         return tier::other;
     }
 
+    // Returns true if a wait in tier `t` fails when no segment reaches the tier for
+    // config::out_of_space_timeout.
+    // A compaction wait has no bound, because compaction takes the compaction reserve and the abort
+    // source of its job ends the wait.
+    // A separator wait has no bound, which is a known limit. So a separator flush on a full store can
+    // wait without an end, and the stop of its table waits with it.
+    static constexpr bool has_wait_bound(tier t) noexcept {
+        switch (t) {
+        case tier::compaction:
+            return false;
+        case tier::separator:
+            return false;
+        case tier::other:
+            return true;
+        }
+        return false;
+    }
+
     // Returns the count of segments that a consumer of this tier must leave in the pool.
     size_t reserve_of(tier t) const noexcept {
         switch (t) {
@@ -266,6 +308,11 @@ private:
         case tier::other: return _cfg.compaction_reserve + _cfg.separator_reserve;
         }
         return _cfg.compaction_reserve + _cfg.separator_reserve;
+    }
+
+    // Returns the count of available segments that a consumer of tier `t` can use.
+    uint64_t available_segment_count(tier t) const noexcept {
+        return std::saturating_sub(available_segment_count(), reserve_of(t));
     }
 
     bool can_take(tier t) const noexcept {
@@ -287,9 +334,18 @@ private:
 
     future<seg_ptr> wait_for_segment(write_source src, abort_source* as);
 
+    // Starts the time bound of tier `t` again from now, if the tier has a bound.
+    void start_wait_bound(tier t) noexcept;
+
+    // Fails the consumers that wait in tier `t`, when the time bound of the tier ends.
+    void fail_waits_at_bound(tier t) noexcept;
+
     // Fails each consumer that waits for a segment now. A consumer that starts to wait after this
     // call is not failed.
     void fail_waiters(std::exception_ptr ex) noexcept;
+
+    // Fails each consumer that waits in tier `t` now.
+    void fail_waiters(tier t, std::exception_ptr ex) noexcept;
 };
 
 } // namespace replica::logstor
