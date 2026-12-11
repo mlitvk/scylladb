@@ -134,7 +134,7 @@ async def run_profile(manager: ScyllaClusterManager, profile: Profile, tmp_path,
     logger.info("Logstor fuzz run: %s", profile.describe())
     limits = profile.limits.for_mode(mode)
     logger.info("To run the same choices again, set LOGSTOR_FUZZ_SEED=%d", profile.seed)
-    logger.info("Planned utilization of a full-copy shard: %.2f (%d keys per table)",
+    logger.info("Planned space utilization of a full-copy shard: %.2f (%d keys per table)",
                 utilization_estimate(profile), profile.workload.keys)
     known = KnownIssues(profile.include_known)
     logger.info("Known issues (test/cluster/logstor_fuzz/known_issues.py):\n%s", known.summary())
@@ -156,7 +156,7 @@ async def run_profile(manager: ScyllaClusterManager, profile: Profile, tmp_path,
             await wl.create_table(cql)
             workloads.append(wl)
 
-        peaks = SegmentPeaks(store_bytes=c.logstor_disk_size_in_mb * 2**20)
+        peaks = SegmentPeaks()
         if w.preload:
             async with time_limit("the preload", limits.preload_s):
                 await asyncio.gather(*(preload(wl, cql) for wl in workloads))
