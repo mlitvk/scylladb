@@ -137,7 +137,7 @@ class FuzzContext:
     # The use of the store of each shard, which the monitor samples.
     peaks: SegmentPeaks = field(default_factory=SegmentPeaks)
     # A node operation and a fatal failure hold this lock, so that at most one
-    # node is down at a time.
+    # node is down at a time.  Another failure holds it while it picks its node.
     node_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
     def too_full(self) -> Optional[str]:
