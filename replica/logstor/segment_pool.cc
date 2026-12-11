@@ -111,6 +111,11 @@ segment_pool::segment_pool(config cfg, segment_allocator& allocator)
                 _cfg.capacity, _cfg.compaction_reserve, _cfg.separator_reserve));
     }
     _segments.reserve(_cfg.capacity);
+    for (size_t i = 0; i < tier_count; ++i) {
+        _wait_bounds[i].set_callback([this, t = tier(i)] {
+            fail_waits_at_bound(t);
+        });
+    }
 }
 
 void segment_pool::start() {
@@ -121,6 +126,9 @@ void segment_pool::start() {
 
 future<> segment_pool::stop() {
     _stopping = true;
+    for (auto& wait_bound : _wait_bounds) {
+        wait_bound.cancel();
+    }
     _refill_needed.signal();
     _refill_abort.request_abort();
     co_await std::move(_refill);
@@ -199,10 +207,15 @@ void segment_pool::put(seg_ptr seg) {
 void segment_pool::serve_waiters() noexcept {
     for (size_t i = 0; i < tier_count; ++i) {
         auto& waiters = _waiters[i];
+        bool served = false;
         while (!waiters.empty() && can_take(tier(i))) {
             auto& w = waiters.front();
             waiters.pop_front();
             w.pr.set_value(pop(w.src));
+            served = true;
+        }
+        if (served && !waiters.empty()) {
+            start_wait_bound(tier(i));
         }
     }
 }
@@ -216,7 +229,8 @@ seg_ptr segment_pool::pop(write_source src) noexcept {
 }
 
 future<seg_ptr> segment_pool::wait_for_segment(write_source src, abort_source* as) {
-    auto& waiters = _waiters[static_cast<size_t>(tier_of(src))];
+    const auto t = tier_of(src);
+    auto& waiters = _waiters[static_cast<size_t>(t)];
     waiter w(src);
     auto f = w.pr.get_future();
     seastar::optimized_optional<abort_source::subscription> abort_subscription;
@@ -231,17 +245,52 @@ future<seg_ptr> segment_pool::wait_for_segment(write_source src, abort_source* a
             co_await coroutine::return_exception(abort_requested_exception());
         }
     }
+    // A waiter that leaves by its abort does not stop the timer, so a timer can run while the queue
+    // is empty. The first waiter of an empty queue starts the timer again, so that it gets a full
+    // bound.
+    if (waiters.empty()) {
+        start_wait_bound(t);
+    }
     waiters.push_back(w);
     co_return co_await coroutine::try_future(std::move(f));
 }
 
+void segment_pool::start_wait_bound(tier t) noexcept {
+    if (_cfg.out_of_space_timeout && has_wait_bound(t)) {
+        _wait_bounds[static_cast<size_t>(t)].rearm(lowres_clock::now() + *_cfg.out_of_space_timeout);
+    }
+}
+
+void segment_pool::fail_waits_at_bound(tier t) noexcept {
+    auto& waiters = _waiters[static_cast<size_t>(t)];
+    if (waiters.empty()) {
+        return;
+    }
+    // The timer cannot handle a failed allocation of the exception or of the log text, so the
+    // allocations are critical.
+    memory::scoped_critical_alloc_section dfg;
+    const auto bound_seconds = std::chrono::duration<double>(*_cfg.out_of_space_timeout).count();
+    const uint64_t wait_count = waiters.size();
+    _stats.out_of_space += wait_count;
+    static thread_local logger::rate_limit out_of_space_rate_limit(std::chrono::seconds(10));
+    logstor_logger.log(log_level::warn, out_of_space_rate_limit,
+            "No segment reached {} waiting consumers for {} s, so their takes fail. The pool holds {} segments, and {} segments are available",
+            wait_count, bound_seconds, _segments.size(), available_segment_count());
+    fail_waiters(t, std::make_exception_ptr(out_of_space_error(fmt::format("No segment for {} s", bound_seconds))));
+}
+
 void segment_pool::fail_waiters(std::exception_ptr ex) noexcept {
-    for (auto& waiters : _waiters) {
-        while (!waiters.empty()) {
-            auto& w = waiters.front();
-            waiters.pop_front();
-            w.pr.set_exception(ex);
-        }
+    for (size_t i = 0; i < tier_count; ++i) {
+        fail_waiters(tier(i), ex);
+    }
+}
+
+void segment_pool::fail_waiters(tier t, std::exception_ptr ex) noexcept {
+    auto& waiters = _waiters[static_cast<size_t>(t)];
+    while (!waiters.empty()) {
+        auto& w = waiters.front();
+        waiters.pop_front();
+        w.pr.set_exception(ex);
     }
 }
 
