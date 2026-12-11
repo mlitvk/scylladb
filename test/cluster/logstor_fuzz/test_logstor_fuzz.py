@@ -24,6 +24,7 @@ import asyncio
 import dataclasses
 import logging
 import os
+import re
 import time
 from pathlib import Path
 
@@ -45,7 +46,7 @@ from test.cluster.logstor_fuzz.nemesis import (
 from test.cluster.logstor_fuzz.operations import EXCEPTION_POLICY, FuzzContext
 from test.cluster.logstor_fuzz.params import ENV_PREFIX, Profile, load_profile, utilization_estimate, workload_items
 from test.cluster.logstor_fuzz.results import FuzzFailure, RunResult, failure_of
-from test.cluster.logstor_fuzz.workload import LogstorWorkload, SegmentPeaks, preload, run_workloads
+from test.cluster.logstor_fuzz.workload import LogstorWorkload, SegmentPeaks, UnacceptedError, preload, run_workloads
 from test.cluster.strong_consistency.outcomes import strict
 from test.cluster.strong_consistency.register_workload import check_linearizable
 from test.cluster.util import new_test_keyspace
@@ -76,6 +77,30 @@ async def boot_cluster(manager: ScyllaClusterManager, profile: Profile) -> dict[
     return {s.server_id: rack for s, rack in zip(servers, racks)}
 
 
+# A replica that failed a request, and the reason that it gave, in the message of
+# a driver error: "Failed replicas: <host id> (CRITICAL_DISK_UTILIZATION)."
+_REPLICA_FAILURE_REASON = re.compile(r"\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12} \(([A-Z_]+)\)")
+
+
+def client_error(e: UnacceptedError) -> FuzzFailure:
+    """Returns the failure of a client error that no exception policy accepted.
+
+    The message starts with the type of the driver error, the reasons of the
+    replicas that failed and the activities that overlapped the request, for
+    example "WriteFailure CRITICAL_DISK_UTILIZATION during op:remove_node: ...".
+    The signature of a failure keeps only the start of the message, and the
+    reasons and the activities tell two failures apart.
+    """
+    cause = e.__cause__
+    head = type(cause).__name__ if cause is not None else "unknown"
+    reasons = sorted(set(_REPLICA_FAILURE_REASON.findall(str(cause)))) if cause is not None else []
+    if reasons:
+        head += " " + ",".join(reasons)
+    if e.during:
+        head += " during " + ",".join(e.during)
+    return FuzzFailure("client_error", f"{head}: {str(e).splitlines()[0]}")
+
+
 def primary_failure(task_errors: list[BaseException]) -> FuzzFailure:
     """Returns the failure of a run from the exceptions of its tasks.
 
@@ -86,8 +111,8 @@ def primary_failure(task_errors: list[BaseException]) -> FuzzFailure:
         if isinstance(e, FuzzFailure):
             return e
     for e in task_errors:
-        if isinstance(e, AssertionError) and "not accepted by the exception policy" in str(e):
-            return FuzzFailure("client_error", str(e).splitlines()[0])
+        if isinstance(e, UnacceptedError):
+            return client_error(e)
     kind, message = failure_of(task_errors[0])
     return FuzzFailure(kind, message)
 

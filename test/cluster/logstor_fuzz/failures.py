@@ -193,7 +193,7 @@ async def failure_task(ctx: FuzzContext, schedule: Sequence[ScheduledFailure], s
         await ctx.node_lock.acquire()
         locked = True
         try:
-            async with ctx.window(failure.window):
+            async with ctx.window(failure.window, f"failure:{failure.name}"):
                 step, timeout = "start", start_s
                 try:
                     server, duration = await asyncio.wait_for(start_failure(ctx, failure, rng, events), start_s)

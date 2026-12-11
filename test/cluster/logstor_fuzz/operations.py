@@ -161,13 +161,24 @@ class FuzzContext:
         return sizes
 
     @contextlib.asynccontextmanager
-    async def window(self, name: Optional[str]):
-        """Opens the disruption window ``name`` in each workload, or nothing for None."""
+    async def window(self, name: Optional[str], label: str):
+        """Records the activity ``label`` in each workload, and opens the disruption window ``name``.
+
+        A ``name`` of None opens no disruption window.
+        Yields a function that removes the activity again, for an operation that did nothing.
+        """
         async with contextlib.AsyncExitStack() as stack:
-            if name is not None:
-                for wl in self.workloads:
+            recorded = []
+            for wl in self.workloads:
+                recorded.append((wl, stack.enter_context(wl.activity(label))))
+                if name is not None:
                     await stack.enter_async_context(wl.disruption_window(name))
-            yield
+
+            def forget() -> None:
+                for wl, window in recorded:
+                    wl.activities = [w for w in wl.activities if w is not window]
+
+            yield forget
 
     async def wait_healthy(self) -> None:
         """Waits until all nodes see each other as up and the driver can use each of them."""
