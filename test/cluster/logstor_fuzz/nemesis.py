@@ -200,7 +200,7 @@ async def nemesis_task(ctx: FuzzContext, schedule: Sequence[ScheduledOp], stop: 
         start = time.monotonic()
         timeout = ctx.limits.op_s(op.kind)
         lock = ctx.node_lock if op.window == NODE_WINDOW else contextlib.nullcontext()
-        async with lock, ctx.window(op.window):
+        async with lock, ctx.window(op.window, f"op:{op.name}") as forget_activity:
             try:
                 skipped = await asyncio.wait_for(op.fn(ctx, rng), timeout)
             except asyncio.TimeoutError:
@@ -214,6 +214,9 @@ async def nemesis_task(ctx: FuzzContext, schedule: Sequence[ScheduledOp], stop: 
                 events.add("op_error", index=item.index, op=op.name, error=repr(e))
                 stop.set()
                 raise FuzzFailure("op_error", f"{op.name}: {type(e).__name__}: {e}") from e
+            if skipped is not None:
+                # A skipped operation changes nothing, so a failed request does not name it.
+                forget_activity()
         if skipped is not None:
             events.add("op_skip", index=item.index, op=op.name, reason=skipped)
         else:
