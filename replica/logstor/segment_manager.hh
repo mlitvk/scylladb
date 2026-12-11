@@ -64,6 +64,13 @@ struct segment_manager_config {
     // After the format of the next file fails, an allocation of the file starts the format again
     // only when this interval has passed.
     std::chrono::milliseconds format_retry_interval = std::chrono::seconds(1);
+    // A normal write or a stream that waits for a segment fails when no segment reaches it for this
+    // time. The time is meant to be longer than the longest gap between two segments of a healthy
+    // shard under load, which comes from the start of a compaction job, the format of a new file,
+    // a retry of the segment pool refill, or an I/O stall.
+    // Nothing enforces this, so a longer gap fails the waits as timeouts while segments are
+    // available, see segment_pool::config::out_of_space_timeout.
+    std::chrono::milliseconds out_of_space_timeout = std::chrono::seconds(10);
     bool compaction_enabled = true;
     // The space floor as a fraction of the disk, see compaction_space_floor().
     utils::updateable_value<double> compaction_space_floor{0.03};

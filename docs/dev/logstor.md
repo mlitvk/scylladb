@@ -227,6 +227,30 @@ The default leaves room for compaction: a compaction of `n` segments frees a seg
 than `1 - 1/n` of them is live, and a full segment can lose up to one frame or one 4 KiB block to
 packing.
 
+The level cannot prevent every full store. Large frames leave an unused end in each segment, a level
+of 1 or a smaller disk lets the live records take the whole store, and a compaction that is disabled
+or that fails reclaims nothing. So the segment pool also ends a wait for a segment: a normal write or
+a stream fails when no segment reaches it for 10 seconds, and the next take waits again. The bound
+measures the progress of the writes, not one wait, so it starts again each time that a normal write
+or a stream gets a segment, and a segment that compaction takes does not start it again.
+
+The end of the bound does not prove that the store is full, so the error depends on the segments
+that are available to the write at that time. With none, a normal write fails with the error of the
+level. With one or more, the refill of the pool is slow, for example during the format of a new
+file, and the write fails as a write timeout.
+
+The write timeout does not end this wait, because the timeout applies only while a write is in the
+queue, and a write whose record is in a buffer waits until the buffer is in a segment. So the bound
+ends such a write on each replica. A coordinator that is also a replica of the write replies to the
+client only at the bound, and each replica keeps the compaction group and the token metadata version
+of the write until the bound, so a tablet migration and the stop of the shard wait for the write for
+at most the bound.
+
+Compaction has no such bound, because it takes the segments that the pool reserves for it, and the
+abort of its job ends its wait. A separator flush has no bound either: a failed flush keeps its mixed
+segments until a restart, so a bound would lose space that compaction can reclaim. Thus the stop of a
+table on a full store can still wait for its separator flush.
+
 ## Tablet Streaming
 
 A tablet migration sends the live records of the tablet, not its segments, so the size of the

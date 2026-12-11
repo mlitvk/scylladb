@@ -22,6 +22,7 @@
 #include <seastar/core/byteorder.hh>
 #include <seastar/core/align.hh>
 #include <seastar/core/file.hh>
+#include <seastar/core/lowres_clock.hh>
 #include <seastar/core/memory.hh>
 #include <seastar/core/reactor.hh>
 #include <seastar/core/seastar.hh>
@@ -2183,8 +2184,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_and_separator_flush) {
     assert_that(*actual).is_equal_to(expected);
 }
 
-// A started store of the default test geometry with one group, whose space level the test changes
-// through `level`.
+// A started store with one group, whose space level the test changes through `level`. The other
+// parameters come from `params`.
 class space_level_test_store {
 public:
     schema_ptr schema;
@@ -2199,12 +2200,10 @@ public:
     int next_key = 0;
 
     // `table_schema` must have the columns of make_kv_schema().
-    explicit space_level_test_store(double initial_level, schema_ptr table_schema = make_kv_schema())
+    explicit space_level_test_store(double initial_level, logstor_params params = {}, schema_ptr table_schema = make_kv_schema())
         : schema(std::move(table_schema))
         , level(initial_level)
-        , ls(make_test_logstor_config(dir.path(), logstor_params{
-                .critical_disk_utilization_level = utils::updateable_value<double>(level),
-            }), cache.shared_tracker, no_tables) {
+        , ls(make_test_logstor_config(dir.path(), with_level(std::move(params), level)), cache.shared_tracker, no_tables) {
         ls.do_recovery().get();
         ls.start().get();
         cg.emplace(schema, ls);
@@ -2219,6 +2218,11 @@ public:
         run_teardown_step("flush the separator", [&] { cg->flush_separator().get(); });
         cg.reset();
         run_teardown_step("stop the store", [&] { ls.stop().get(); });
+    }
+
+    static logstor_params with_level(logstor_params params, utils::updateable_value_source<double>& level) {
+        params.critical_disk_utilization_level = utils::updateable_value<double>(level);
+        return params;
     }
 
     // Runs `step`, and reports its failure as a failed check, which does not throw.
@@ -2328,6 +2332,13 @@ static bool is_space_rejection(std::exception_ptr ep) {
     return ex && std::string_view(ex->what()).find("logstor store at") != std::string_view::npos;
 }
 
+// Returns true if `ep` is the error of a write that waited for a segment for the time bound of the
+// segment pool.
+static bool is_segment_wait_rejection(std::exception_ptr ep) {
+    auto* ex = try_catch<replica::critical_disk_utilization_exception>(ep);
+    return ex && std::string_view(ex->what()).find("no logstor segment for") != std::string_view::npos;
+}
+
 SEASTAR_THREAD_TEST_CASE(test_logstor_usable_capacity_leaves_out_the_pool_reserves) {
     space_level_test_store store(1.0);
     const logstor_params params;
@@ -2412,7 +2423,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_admits_a_write_over_the_space_level_that_a
 // when the merge of the two records has a larger frame than the stored record, although the record
 // of the write alone does not, and that the stored record stays.
 SEASTAR_THREAD_TEST_CASE(test_logstor_rejects_a_tied_write_over_the_space_level_whose_merge_adds_live_records) {
-    space_level_test_store store(1.0, make_two_column_schema());
+    space_level_test_store store(1.0, {}, make_two_column_schema());
     store.write_while_at_most(store.sm().usable_capacity() / 5);
     store.level.set(0.1);
 
@@ -5395,3 +5406,46 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_holds_its_target_until_it_ends)
 }
 
 #endif // SCYLLA_ENABLE_ERROR_INJECTION
+
+// Checks that a write that waits for a segment of a full store fails with the critical disk
+// utilization error when no segment comes for the time bound of the segment pool, and that the
+// next write that gets no segment waits for a full bound again and fails the same way.
+// The failure must throw no exception on its way to the write, because the write path gives a
+// failure as a failed future.
+// The store must stop: the separator takes its segments from its own reserve, which normal writes
+// do not take, so the separator flush of the teardown does not wait for the full store.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_to_a_full_store_fails_after_the_bound) {
+    constexpr auto bound = std::chrono::milliseconds(500);
+    // The space level of 1 does not reject a write, and nothing reclaims a segment without
+    // compaction, so the store fills.
+    space_level_test_store store(1.0, logstor_params{
+        .compaction_enabled = false,
+        .out_of_space_timeout = bound,
+    });
+
+    BOOST_REQUIRE(is_segment_wait_rejection(store.write_until_rejected()));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor_sm", "segment_pool_out_of_space"), 1);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 0);
+    // The write was admitted and then failed, so it counts as a failed write.
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "write_failures"), 1);
+
+    // The store is possibly not full after the first failure, because a separator flush that is in
+    // progress at the bound frees segments after the write fails. So the test writes until the next
+    // failure, and checks the write that failed.
+    for (;;) {
+        BOOST_REQUIRE_LT(store.next_key, 100000);
+        const auto exceptions_before = engine().cxx_exceptions();
+        const auto write_time = lowres_clock::now();
+        auto f = store.write_new_key();
+        f.wait();
+        if (!f.failed()) {
+            continue;
+        }
+        const auto ex = std::move(f).get_exception();
+        BOOST_REQUIRE(lowres_clock::now() >= write_time + bound);
+        BOOST_REQUIRE_EQUAL(engine().cxx_exceptions(), exceptions_before);
+        BOOST_REQUIRE(is_segment_wait_rejection(ex));
+        break;
+    }
+    BOOST_REQUIRE_EQUAL(read_metric("logstor_sm", "segment_pool_out_of_space"), 2);
+}
