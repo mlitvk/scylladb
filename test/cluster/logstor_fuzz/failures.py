@@ -21,8 +21,9 @@ one node for a while.  The kinds of failure:
 
 A failure keeps the invariant of the operations (see ``operations``): a fatal
 failure takes the node lock, as a node operation does, so that at most one
-node is down at a time.  The other failures do not lose an acknowledged write
-on a quorum: a failed write on one replica is not acknowledged by it.
+node is down at a time.  The other failures take the node lock only to pick a
+running node, and they do not lose an acknowledged write on a quorum: a
+failed write on one replica is not acknowledged by it.
 
 Each failure runs inside the disruption window ``failure`` (or ``node`` for a
 fatal one), and the exception policy accepts the timeouts and the write
@@ -32,7 +33,6 @@ failures of the window.  The injections exist in debug and dev builds only.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import random
 import time
@@ -41,6 +41,7 @@ from typing import Callable, Optional, Sequence
 
 from test.cluster.logstor_fuzz.operations import FAILURE_WINDOW, NODE_WINDOW, FuzzContext, start_node
 from test.cluster.logstor_fuzz.results import FuzzFailure, HangError
+from test.pylib.internal_types import ServerInfo
 
 logger = logging.getLogger(__name__)
 
@@ -144,14 +145,22 @@ async def _disable(ctx: FuzzContext, ip: str, injection: str) -> None:
         logger.info("Cannot disable %s on %s: %s", injection, ip, e)
 
 
-async def inject(ctx: FuzzContext, failure: Failure, rng: random.Random, events) -> None:
-    """Enables ``failure`` on a random node for its duration, then disables it or restarts the node."""
+async def start_failure(ctx: FuzzContext, failure: Failure, rng: random.Random, events) -> tuple[ServerInfo, float]:
+    """Enables ``failure`` on a random running node, and returns the node and the time that the failure lasts.
+
+    The caller must hold the node lock, so that no node operation stops the node meanwhile.
+    """
     server = rng.choice(await ctx.servers())
     params = failure.params(rng)
     duration = rng.uniform(*failure.duration)
     events.add("failure_start", failure=failure.name, node=server.ip_addr, params=params,
                duration_s=round(duration, 1))
     await ctx.manager.api.enable_injection(server.ip_addr, failure.injection, failure.one_shot, params)
+    return server, duration
+
+
+async def end_failure(ctx: FuzzContext, failure: Failure, server: ServerInfo, duration: float) -> None:
+    """Waits ``duration``, then disables ``failure`` on ``server``, or restarts it after a fatal failure."""
     try:
         await asyncio.sleep(duration)
     finally:
@@ -173,22 +182,38 @@ async def failure_task(ctx: FuzzContext, schedule: Sequence[ScheduledFailure], s
         failure = FAILURES[item.name]
         rng = random.Random(f"{ctx.profile.seed}/failures/{item.index}")
         start = time.monotonic()
+        # A node operation holds the node lock while its node is down.  A fatal
+        # failure holds the lock to its end, as a node operation does.  Another
+        # failure holds the lock only while it picks its node and enables the
+        # point, so that it never picks a node that a node operation stopped.
+        start_s = ctx.limits.op_s("quick")
         # The longest time that the point stays enabled, and then a quick request
         # (disable) or a restart of the node.
-        timeout = failure.duration[1] + ctx.limits.op_s("node" if failure.kind == "fatal" else "quick")
-        lock = ctx.node_lock if failure.kind == "fatal" else contextlib.nullcontext()
-        async with lock, ctx.window(failure.window):
-            try:
-                await asyncio.wait_for(inject(ctx, failure, rng, events), timeout)
-            except asyncio.TimeoutError:
-                reason = f"failure {item.index} {failure.name} did not finish in {timeout:.0f}s"
-                raise HangError(reason + await diagnostics(ctx, events, reason)) from None
-            except HangError as e:
-                await diagnostics(ctx, events, f"failure {item.index} {failure.name}: {e.message}")
-                raise
-            except Exception as e:
-                events.add("failure_error", index=item.index, failure=failure.name, error=repr(e))
-                stop.set()
-                raise FuzzFailure("op_error", f"failure {failure.name}: {type(e).__name__}: {e}") from e
+        end_s = failure.duration[1] + ctx.limits.op_s("node" if failure.kind == "fatal" else "quick")
+        await ctx.node_lock.acquire()
+        locked = True
+        try:
+            async with ctx.window(failure.window):
+                step, timeout = "start", start_s
+                try:
+                    server, duration = await asyncio.wait_for(start_failure(ctx, failure, rng, events), start_s)
+                    if failure.kind != "fatal":
+                        ctx.node_lock.release()
+                        locked = False
+                    step, timeout = "finish", end_s
+                    await asyncio.wait_for(end_failure(ctx, failure, server, duration), end_s)
+                except asyncio.TimeoutError:
+                    reason = f"failure {item.index} {failure.name} did not {step} in {timeout:.0f}s"
+                    raise HangError(reason + await diagnostics(ctx, events, reason)) from None
+                except HangError as e:
+                    await diagnostics(ctx, events, f"failure {item.index} {failure.name}: {e.message}")
+                    raise
+                except Exception as e:
+                    events.add("failure_error", index=item.index, failure=failure.name, error=repr(e))
+                    stop.set()
+                    raise FuzzFailure("op_error", f"failure {failure.name}: {type(e).__name__}: {e}") from e
+        finally:
+            if locked:
+                ctx.node_lock.release()
         events.add("failure_end", index=item.index, failure=failure.name,
                    duration_s=round(time.monotonic() - start, 1))
