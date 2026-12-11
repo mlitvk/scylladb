@@ -9,6 +9,7 @@
 #include "replica/logstor/segment_file.hh"
 #include "replica/logstor/segment_pool.hh"
 #include "replica/logstor/ondisk.hh"
+#include "replica/exceptions.hh"
 #include "replica/logstor/segment_io.hh"
 #include "exceptions/exceptions.hh"
 #include "replica/compaction_group.hh"
@@ -745,6 +746,7 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config)
             .compaction_reserve = compaction_segment_reserve,
             .separator_reserve = separator_segment_reserve,
             .refill_sg = config.compaction_sg,
+            .out_of_space_timeout = config.out_of_space_timeout,
       }, _allocator)
     // Compaction concurrency is limited by buffer availability. Normal compaction
     // uses one buffer; split compaction allocates two buffers. The buffers are built up front and
@@ -803,6 +805,8 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config)
                        sm::description("Counts number of times normal writes had to wait for a segment to become available in the segment pool.")),
         sm::make_counter("segment_pool_separator_segments_wait", _segment_pool.get_stats().segments_wait[static_cast<size_t>(write_source::separator)],
                        sm::description("Counts the times a separator flush waited for a segment from the segment pool.")),
+        sm::make_counter("segment_pool_out_of_space", _segment_pool.get_stats().out_of_space,
+                       sm::description("Counts the waits of normal writes and streams for a segment that failed, because no segment reached them for the time bound of the segment pool.")),
         sm::make_counter("bytes_written", _stats.bytes_written[static_cast<size_t>(write_source::normal)],
                        sm::description("Counts number of bytes written to the disk.")),
         sm::make_counter("data_bytes_written", _stats.data_bytes_written[static_cast<size_t>(write_source::normal)],
@@ -1000,7 +1004,7 @@ future<> segment_manager_impl::write(mixed_write_buffer& wb) {
 
     while (true) {
         if (!_active_segment) {
-            co_await request_segment_switch();
+            co_await coroutine::try_future(request_segment_switch());
             continue;
         }
 
@@ -1009,7 +1013,7 @@ future<> segment_manager_impl::write(mixed_write_buffer& wb) {
         auto appender = co_await seg->begin_append(chunk_size);
         if (!appender) {
             if (_active_segment == seg) {
-                co_await request_segment_switch();
+                co_await coroutine::try_future(request_segment_switch());
             }
             continue;
         }
@@ -1198,20 +1202,29 @@ future<> segment_manager_impl::request_segment_switch() {
     if (!_switch_segment_fut) {
         auto f = switch_active_segment();
         if (f.available()) {
-            f.get();
+            co_await coroutine::try_future(std::move(f));
             co_return;
         }
         _switch_segment_fut.emplace(f.discard_result().finally([this] {
             _switch_segment_fut.reset();
         }));
     }
-    co_await _switch_segment_fut->get_future();
+    co_await coroutine::try_future(_switch_segment_fut->get_future());
 }
 
 future<> segment_manager_impl::switch_active_segment() {
-    auto new_seg = co_await take_segment(write_source::normal);
+    auto take_result = co_await coroutine::as_future(take_segment(write_source::normal));
+    if (take_result.failed()) {
+        auto ex = take_result.get_exception();
+        // The client gets the error of the space level, which the client already knows.
+        if (try_catch<out_of_space_error>(ex)) {
+            ex = std::make_exception_ptr(replica::critical_disk_utilization_exception(fmt::format(
+                    "rejected write mutation: no logstor segment for {} s", std::chrono::duration<double>(_cfg.out_of_space_timeout).count())));
+        }
+        co_await coroutine::return_exception_ptr(std::move(ex));
+    }
 
-    _active_segment = std::move(new_seg);
+    _active_segment = take_result.get();
 
     // trigger separator flush for separator buffers that hold old segments
     auto u = std::max<size_t>(1, _geometry.segment_count() / 100);

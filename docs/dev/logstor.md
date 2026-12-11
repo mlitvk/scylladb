@@ -201,6 +201,21 @@ The default leaves room for compaction: a compaction of `n` segments frees a seg
 than `1 - 1/n` of them is live, and a full segment can lose up to one frame or one 4 KiB block to
 packing.
 
+The level cannot prevent every full store. Large frames leave an unused end in each segment, a level
+of 1 or a smaller disk lets the live records take the whole store, and a compaction that is disabled
+or that fails reclaims nothing. So the segment pool also ends a wait for a segment: a normal write or
+a stream fails when no segment reaches it for 10 seconds, and the next take waits again. The bound
+measures the progress of the writes, not one wait, so it starts again each time that a normal write
+or a stream gets a segment, and a segment that compaction takes does not start it again. A normal
+write fails with the error of the level. Its coordinator usually timed out before, but the write
+lets go of its compaction group, so that a tablet migration and the stop of the shard do not wait for
+it.
+
+Compaction has no such bound, because it takes the segments that the pool reserves for it, and the
+abort of its job ends its wait. A separator flush has no bound either: a failed flush keeps its mixed
+segments until a restart, so a bound would lose space that compaction can reclaim. Thus the stop of a
+table on a full store can still wait for its separator flush.
+
 ## Measuring Performance
 
 Two tests measure the cost of a logstor operation on one node, at two levels.
