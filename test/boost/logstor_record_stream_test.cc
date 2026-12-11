@@ -1110,6 +1110,43 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_source_sends_only_live_records) {
     BOOST_REQUIRE_EQUAL(segment_manager_metric("stream_records_sent"), live.size());
 }
 
+// The source reads the least utilized segments first, so that it releases first the segments that
+// compaction selects first.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_source_reads_the_least_utilized_segments_first) {
+    auto schema = make_schema();
+    logstor_env env;
+    test_logstor_group group(schema, env.ls);
+    auto compaction_guard = env.ls.get_compaction_manager().disable_compaction(group).get();
+
+    // The records are large, so that the utilizations of the segments fall in different buckets of
+    // the free space histogram.
+    const auto full = make_records(8, 10000);
+    const auto quarter_live = make_records(8, 10000, 8);
+    const auto three_quarters_live = make_records(8, 10000, 16);
+    write_segment(env.ls, group, schema, full);
+    write_segment(env.ls, group, schema, quarter_live);
+    write_segment(env.ls, group, schema, three_quarters_live);
+    auto overwritten = overwrite(std::span(quarter_live).first(6), 2000);
+    std::ranges::copy(overwrite(std::span(three_quarters_live).first(2), 3000), std::back_inserter(overwritten));
+    write_segment(env.ls, group, schema, overwritten);
+    BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 4);
+
+    auto source = env.ls.get_segment_manager().make_record_stream_source(group).get();
+    BOOST_REQUIRE(source);
+    const auto chunks = read_all(*source);
+
+    auto timestamps_in_chunk = [] (const temporary_buffer<char>& chunk) {
+        std::vector<temporary_buffer<char>> chunks;
+        chunks.push_back(copy_of(chunk));
+        return timestamps_in(chunks);
+    };
+    BOOST_REQUIRE_EQUAL(chunks.size(), 4);
+    BOOST_REQUIRE(timestamps_in_chunk(chunks[0]) == timestamps_of({std::span(quarter_live).subspan(6)}));
+    BOOST_REQUIRE(timestamps_in_chunk(chunks[1]) == timestamps_of({std::span(three_quarters_live).subspan(2)}));
+    BOOST_REQUIRE(timestamps_in(chunks) == timestamps_of({full, std::span(quarter_live).subspan(6),
+            std::span(three_quarters_live).subspan(2), overwritten}));
+}
+
 // The segment manager makes no source for a group that has no segment, or whose segments hold no
 // live record.
 SEASTAR_THREAD_TEST_CASE(test_logstor_record_source_is_not_made_for_a_group_without_live_records) {

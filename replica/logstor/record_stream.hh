@@ -83,7 +83,8 @@ public:
     // Returns true if the segment was freed and taken for another use after the source was made.
     using reuse_check = noncopyable_function<bool(log_segment_id)>;
 
-    // `segments` is the list, with the reference of the source to each segment.
+    // `segments` is the list, with the reference of the source to each segment, in the order in
+    // which the source reads the segments.
     record_stream_source(table_id table, const primary_index& index, utils::chunked_vector<segment_ref> segments,
             size_t segment_size, chunk_reader read_chunks, reuse_check is_reused, record_stream_stats& stats);
 
@@ -94,8 +95,8 @@ private:
     const primary_index& _index;
     // Holds the ids of the list in ascending order, so that should_send() can search them.
     utils::chunked_vector<log_segment_id> _segment_ids;
-    // Holds the reference to each segment of `_segment_ids`, at the same position, until the
-    // source has read the segment.
+    // Holds the reference to each segment of the list, in the read order, until the source has read
+    // the segment.
     utils::chunked_vector<segment_ref> _segment_refs;
     size_t _next_segment = 0;
     chunk_reader _read_chunks;

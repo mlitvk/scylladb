@@ -216,7 +216,9 @@ Compaction of the groups of the tablet is disabled only while the sources list t
 source owns a reference to each segment in its list until it has read the segment, so the segment is
 not freed and used again before the read. Compaction, a split compaction and a tablet merge can
 therefore run during the stream. They can move a record to a segment that no source reads, and a
-segment to another group, but each source still reads its segments as they were listed.
+segment to another group, but each source still reads its segments as they were listed. A source
+reads its segments in the order in which compaction selects segments, the least utilized first, so
+that the segments that compaction selects first are the first that the source releases.
 
 A write that comes during the stream also goes to a segment that the source does not read, and the
 write-both stage of the migration sends it to the new replica. The source still sends the record

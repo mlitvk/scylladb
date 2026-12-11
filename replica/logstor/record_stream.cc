@@ -36,20 +36,20 @@ record_stream_source::record_stream_source(table_id table, const primary_index& 
     , _stats(stats)
     , _buffer(segment_size, segment_kind::full)
 {
-    std::ranges::sort(_segment_refs, {}, &segment_ref::id);
     _segment_ids.reserve(_segment_refs.size());
     for (const auto& ref : _segment_refs) {
         _segment_ids.push_back(ref.id());
     }
+    std::ranges::sort(_segment_ids);
 }
 
 future<temporary_buffer<char>> record_stream_source::get() {
     co_await utils::get_local_injector().inject("logstor_record_source_wait", utils::wait_for_message(std::chrono::minutes(5)));
     // An empty buffer ends the stream, so a segment from which the source sends no record gives
     // no buffer.
-    while (_next_segment < _segment_ids.size()) {
+    while (_next_segment < _segment_refs.size()) {
         const auto i = _next_segment++;
-        co_await collect_records(_segment_ids[i]);
+        co_await collect_records(_segment_refs[i].id());
         // The records to send are in the buffer, so the segment can be freed from now on.
         _segment_refs[i] = {};
         if (_buffer.has_data()) {
