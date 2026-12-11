@@ -47,8 +47,8 @@ from cassandra.query import PreparedStatement
 
 from test.cluster.logstor_fuzz.model import Kind, Model, Status
 from test.cluster.logstor_fuzz.params import ValueSize, WorkloadParams
-from test.cluster.strong_consistency.outcomes import Outcome
-from test.cluster.strong_consistency.register_workload import RegisterWorkload
+from test.cluster.strong_consistency.outcomes import FailureContext, Outcome
+from test.cluster.strong_consistency.register_workload import DisruptionWindow, RegisterWorkload
 from test.pylib.rest_client import ScyllaMetricsLine
 
 logger = logging.getLogger(__name__)
@@ -69,6 +69,19 @@ _STATUS_OF_OUTCOME = {
 
 class CorruptValue(Exception):
     pass
+
+
+class UnacceptedError(AssertionError):
+    """The error of a failed request that the exception policy does not accept.
+
+    ``during`` names the nemesis operations and the injected failures that
+    overlapped the request, for example ``op:remove_node``, because the same
+    driver error can have different causes.
+    """
+
+    def __init__(self, message: str, during: Sequence[str]) -> None:
+        super().__init__(message)
+        self.during = tuple(during)
 
 
 def make_payload(seed: int, table: int, pk: int, seq: int, size: int) -> bytes:
@@ -173,6 +186,9 @@ class LogstorWorkload(RegisterWorkload):
     # The reads of ``v`` and one more column, by the column and by BYPASS CACHE.
     subset_read_stmts: dict[tuple[str, bool], PreparedStatement] = field(default_factory=dict, repr=False)
     subset_reads: int = 0
+    # The nemesis operations and the injected failures of the run, as windows
+    # named ``op:<name>`` and ``failure:<name>``.
+    activities: list[DisruptionWindow] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         self.num_keys = self.params.keys
@@ -278,6 +294,31 @@ class LogstorWorkload(RegisterWorkload):
         self.check_columns(pk, seq, {c.name: (getattr(row, c.name), getattr(row, f"writetime_{c.name}"))
                                      for c in columns})
         return seq
+
+    @contextlib.contextmanager
+    def activity(self, label: str):
+        """Records the activity ``label`` for as long as the body runs, and yields its window."""
+        window = DisruptionWindow(label, time.monotonic_ns())
+        self.activities.append(window)
+        try:
+            yield window
+        finally:
+            window.end_ns = time.monotonic_ns()
+
+    def activities_during(self, t_call_ns: int, t_return_ns: int) -> list[str]:
+        """Returns the sorted labels of the activities that overlap [t_call_ns, t_return_ns]."""
+        return sorted({w.name for w in self.activities if w.overlaps(t_call_ns, t_return_ns)})
+
+    def _classify(self, exc: BaseException, ctx: FailureContext) -> Outcome:
+        """Returns the outcome of a failed request, as RegisterWorkload._classify() does.
+
+        Raises UnacceptedError when the exception policy does not accept the
+        error.
+        """
+        try:
+            return super()._classify(exc, ctx)
+        except AssertionError as e:
+            raise UnacceptedError(str(e), self.activities_during(ctx.t_call_ns, ctx.t_return_ns)) from exc
 
     def violation(self, message: str) -> None:
         message = f"{self.fqtn}: {message}"

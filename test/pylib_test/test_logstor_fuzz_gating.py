@@ -47,6 +47,80 @@ def test_full_store_hang_needs_queued_writes():
     assert KnownIssues().match(signature("hang", "operation 4 remove_node did not finish in 240s")) is None
 
 
+def test_client_error_starts_with_the_replica_reason():
+    from cassandra import ReadTimeout, WriteFailure
+    from test.cluster.logstor_fuzz.params import WorkloadParams
+    from test.cluster.logstor_fuzz.test_logstor_fuzz import primary_failure
+    from test.cluster.logstor_fuzz.workload import LogstorWorkload, UnacceptedError
+    from test.cluster.strong_consistency.outcomes import FailureContext, strict
+    from test.cluster.strong_consistency.register_workload import DisruptionWindow
+
+    wl = LogstorWorkload(ks="ks", table_name="t0", name="t0", seed=5, params=WorkloadParams(keys=3),
+                         exception_policy=strict)
+    wl.activities = [DisruptionWindow("op:remove_node", 100, 200),
+                     DisruptionWindow("failure:delay_compaction", 150, 400),
+                     DisruptionWindow("failure:pause_separator_buffer_allocated", 300, 400)]
+
+    def unaccepted(cause, t_call_ns, t_return_ns):
+        # A read that no exception policy accepts, as in the Dec 11 2026 runs.
+        ctx = FailureContext(workload=wl, op="read", client_id=4, key=4770, t_call_ns=t_call_ns,
+                             t_return_ns=t_return_ns)
+        with pytest.raises(UnacceptedError) as info:
+            wl._classify(cause, ctx)
+        return info.value
+
+    def failure_of(cause, t_call_ns, t_return_ns):
+        failure = primary_failure([unaccepted(cause, t_call_ns, t_return_ns)])
+        return failure, KnownIssues().match(signature(failure.kind, failure.message))
+
+    full = WriteFailure('Error from server: code=1500 [Replica(s) failed to execute write] message="Critical disk '
+                        'utilization: rejected write mutation: logstor store at 90% of its space Failed replicas: '
+                        '55d38c87-30fa-439d-b2e1-ae559688a482 (CRITICAL_DISK_UTILIZATION)."')
+    failure, issue = failure_of(full, 120, 130)
+    assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION during op:remove_node: "
+                                      "read by client 4 for pk=4770")
+    assert issue.id == "logstor-shard-overfill-in-node-ops"
+    failure, issue = failure_of(full, 190, 210)
+    assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION "
+                                      "during failure:delay_compaction,op:remove_node: ")
+    assert issue.id == "logstor-shard-overfill-in-node-ops"
+    # A request that overlapped a failure that holds the writes of a node, but no remove_node.
+    failure, issue = failure_of(full, 350, 360)
+    assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION "
+                                      "during failure:delay_compaction,failure:pause_separator_buffer_allocated: ")
+    assert issue is None
+    failure, issue = failure_of(full, 500, 510)
+    assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION: read by client 4")
+    assert issue is None
+    failure, issue = failure_of(ReadTimeout("timed out"), 120, 130)
+    assert failure.message.startswith("ReadTimeout during op:remove_node: read by client 4")
+    assert issue is None
+
+
+def test_window_records_the_activity():
+    import asyncio
+    from test.cluster.logstor_fuzz.operations import FuzzContext
+    from test.cluster.logstor_fuzz.params import WorkloadParams, load_profile
+    from test.cluster.logstor_fuzz.workload import LogstorWorkload
+
+    wl = LogstorWorkload(ks="ks", table_name="t0", name="t0", seed=5, params=WorkloadParams(keys=3))
+    ctx = FuzzContext(manager=None, profile=load_profile("operations"), workloads=[wl], known=KnownIssues())
+
+    async def run():
+        async with ctx.window("node", "op:remove_node"):
+            pass
+        # A skipped operation forgets its activity.
+        async with ctx.window(None, "op:move_tablet") as forget_activity:
+            forget_activity()
+
+    asyncio.run(run())
+    assert [w.name for w in wl.activities] == ["op:remove_node"]
+    assert [w.name for w in wl.windows("node")] == ["node"]
+    start_ns, end_ns = wl.activities[0].span_ns
+    assert wl.activities_during(start_ns, end_ns) == ["op:remove_node"]
+    assert wl.activities_during(end_ns + 1, end_ns + 2) == []
+
+
 def test_node_log_failure_takes_the_first_error_line():
     text = ("Server 3: found 2 error(s) (log: /x/scylla-3.log)\n"
             "  ERROR 2026-11-14 13:47:48,072 [shard 0:main] logstor - first\n"

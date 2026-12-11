@@ -91,6 +91,24 @@ KNOWN_ISSUES: tuple[KnownIssue, ...] = (
                     "a tablet migration into a shard above its space level is refused (SCYLLADB-7110).",
     ),
     KnownIssue(
+        id="logstor-shard-overfill-in-node-ops",
+        kind="bug",
+        trackers=("SCYLLADB-7110", "no ticket yet: the tablet scheduler fills one shard during a node removal"),
+        summary="During a remove_node, the tablet scheduler rebuilds the tablets of the removed node "
+                "onto one shard of its rack peer and moves them to the other shard at the same time, so "
+                "one shard holds most of the tablets of the node for a while.  The streams do not check "
+                "the logstor space level, so the shard goes over it, and a read whose read repair writes "
+                "to that shard fails with CRITICAL_DISK_UTILIZATION.  Found in 4 of 46 runs in Dec 2026, "
+                "before the load was planned in the units of the space level.",
+        disables=(),
+        # The signature matches only a request that overlapped a remove_node,
+        # because a failure that holds the writes of a node can also take a
+        # shard over the level.
+        signatures=(r"^client_error: \w+ CRITICAL_DISK_UTILIZATION during (?:[\w:]+,)*op:remove_node[,:]",),
+        remove_when="The tablet scheduler does not move or rebuild a logstor tablet into a shard above "
+                    "its migration level (SCYLLADB-7110, with the balancer part).",
+    ),
+    KnownIssue(
         id="logstor-separator-flush-errors",
         kind="bug",
         trackers=("SCYLLADB-6608", "https://github.com/scylladb/scylladb/pull/33888"),
