@@ -182,8 +182,7 @@ async def failure_task(ctx: FuzzContext, schedule: Sequence[ScheduledFailure], s
                 await asyncio.wait_for(inject(ctx, failure, rng, events), timeout)
             except asyncio.TimeoutError:
                 reason = f"failure {item.index} {failure.name} did not finish in {timeout:.0f}s"
-                await diagnostics(ctx, events, reason)
-                raise HangError(reason) from None
+                raise HangError(reason + await diagnostics(ctx, events, reason)) from None
             except HangError as e:
                 await diagnostics(ctx, events, f"failure {item.index} {failure.name}: {e.message}")
                 raise
