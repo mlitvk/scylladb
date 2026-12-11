@@ -407,13 +407,11 @@ async def reader_task(wl: LogstorWorkload, cql, reader_id: int) -> None:
 class SegmentPeaks:
     """The use of the logstor store of each shard during a run: the last sample and the peaks."""
 
-    # The size of the store of a shard, in bytes.
-    store_bytes: float = 1.0
     # (node ip, shard) -> the highest segments_in_use seen.
     in_use: dict[tuple[str, str], float] = field(default_factory=lambda: defaultdict(float))
     # (node ip, shard) -> the lowest free_segments seen.
     free: dict[tuple[str, str], float] = field(default_factory=dict)
-    # (node ip, shard) -> live_record_bytes / store_bytes, at the last sample of the node.
+    # (node ip, shard) -> space_utilization, at the last sample of the node.
     utilization: dict[tuple[str, str], float] = field(default_factory=dict)
     # The highest utilization of a shard seen.
     peak_utilization: float = 0.0
@@ -428,8 +426,8 @@ class SegmentPeaks:
                 self.in_use[key] = max(self.in_use[key], m.value)
             elif m.name == "scylla_logstor_sm_free_segments":
                 self.free[key] = min(self.free.get(key, m.value), m.value)
-            elif m.name == "scylla_logstor_sm_live_record_bytes":
-                self.utilization[key] = m.value / self.store_bytes
+            elif m.name == "scylla_logstor_sm_space_utilization":
+                self.utilization[key] = m.value
                 self.peak_utilization = max(self.peak_utilization, self.utilization[key])
 
     def max_utilization(self) -> float:
