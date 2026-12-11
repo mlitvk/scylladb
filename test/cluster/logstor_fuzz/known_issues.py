@@ -93,14 +93,14 @@ KNOWN_ISSUES: tuple[KnownIssue, ...] = (
     KnownIssue(
         id="logstor-separator-flush-errors",
         kind="bug",
-        trackers=("no ticket yet: the branch logstor_separator_flush_errors",),
-        summary="A failed separator flush keeps its records in the mixed segment and not in the "
-                "segments of their compaction group, and nothing reports the failure, so a later "
-                "tablet migration or flush can miss the records.  A failed segment write can be "
-                "the write of a separator flush.",
+        trackers=("SCYLLADB-6608", "https://github.com/scylladb/scylladb/pull/33888"),
+        summary="A failed separator flush or separator task leaves its records in their mixed "
+                "segments until a restart, and the next flush of the group returns with no error, so "
+                "a later tablet migration or merge can miss the records.  A failed segment write can "
+                "be the write of a separator flush.",
         disables=("failure:fail_separator_flush", "failure:fail_segment_write"),
-        remove_when="A failed separator flush is reported and its records are separated again "
-                    "(the branch logstor_separator_flush_errors and the logstor re-separation plan).",
+        remove_when="A failed separator flush is tried again until it succeeds, as a failed memtable "
+                    "flush is (SCYLLADB-6608, PR 33888).",
     ),
     KnownIssue(
         id="logstor-partial-insert",
