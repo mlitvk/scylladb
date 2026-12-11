@@ -241,6 +241,30 @@ The memory default does not protect a very small shard. Each shard has fixed mem
 shrink with the shard, so a shard of 256 MiB can run out of memory before logstor reaches the level.
 Use shards of at least 512 MiB, and set a lower level on small shards.
 
+The space level cannot prevent every full store. Large frames leave an unused end in each segment, a
+space level of 1 or a smaller disk lets the live records take the whole store, and a compaction that
+is disabled or that fails reclaims nothing. So the segment pool also ends a wait for a segment: a
+normal write or a stream fails when no segment reaches it for 10 seconds, and the next take waits
+again. The bound measures the progress of the writes, not one wait, so it starts again each time
+that a normal write or a stream gets a segment, and a segment that compaction takes does not start
+it again.
+
+The end of the bound does not prove that the store is full, so the error depends on the segments
+that are available to the write at that time. With none, a normal write fails with the error of the
+space level. With one or more, the refill of the pool is slow, for example during the format of a
+new file, and the write fails as a write timeout.
+
+The write timeout does not end this wait, because the timeout applies only while a write is in the
+queue, and a write whose record is in a buffer waits until the buffer is in a segment. So the bound
+ends such a write on each replica. A coordinator that is also a replica of the write replies to the
+client only at the bound, and each replica keeps the compaction group and the token metadata version
+of the write until the bound, so a tablet migration and the stop of the shard wait for the write for
+at most the bound.
+
+Compaction has no such bound, because it takes the segments that the pool reserves for it, and the
+abort of its job ends its wait. A separator flush has no bound either, so the stop of a table on a
+full store can still wait for its separator flush.
+
 ## Tablet Streaming
 
 A tablet migration sends the live records of the tablet, not its segments, so the size of the

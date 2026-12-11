@@ -168,6 +168,9 @@ struct logstor_params {
     // the level is a fraction of, and a value of an updateable_value_source, to change the level.
     size_t available_memory = 0;
     utils::updateable_value<double> critical_memory_utilization_level{1.0};
+    // The production value, because a short bound would fail the waits of the tests that fill a
+    // store in debug mode. A test of the bound gives a short one.
+    std::chrono::milliseconds out_of_space_timeout = replica::logstor::segment_manager_config{}.out_of_space_timeout;
 };
 
 inline replica::logstor::logstor_config make_test_logstor_config(const std::filesystem::path& base_dir, logstor_params params = {}) {
@@ -180,6 +183,7 @@ inline replica::logstor::logstor_config make_test_logstor_config(const std::file
             .format_on_startup = params.format_on_startup,
             .sparse_files = params.sparse_files,
             .format_retry_interval = params.format_retry_interval,
+            .out_of_space_timeout = params.out_of_space_timeout,
             .compaction_enabled = params.compaction_enabled,
             .compaction_min_utilization_threshold = utils::updateable_value<double>(params.compaction_min_utilization_threshold),
             .compaction_sg = seastar::current_scheduling_group(),
