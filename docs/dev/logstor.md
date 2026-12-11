@@ -67,7 +67,8 @@ Only step 4 writes to the disk - all other steps only update in-memory metadata.
 2. A segment set from a single compaction group is submitted for compaction.
 3. Compaction picks segments for compaction from the segment set. It chooses segments with the lowest utilization such that compacting them results in net gain of free segments.
 4. It reads the segments, finding all live records, and writing them into a write buffer. When the buffer is full it is flushed into a new segment, and for each recording updating the index location to the new location.
-5. Compaction frees each old segment as soon as all its live records are in new segments that are written and in the index, after the reads that use the old locations. A segment without live records is freed before the compaction writes anything. So a normal compaction holds at most one new segment that the old segments it freed do not make up for, and it can run on the segments that the segment pool reserves for compaction. A split compaction frees an old segment only when both of its buffers wrote the records of the segment.
+5. Compaction does not pick a segment that another reference holds, for example a record stream source, because it cannot free the segment until the reference is released, and the copies of the records of the segment take new segments until then.
+6. Compaction frees each old segment as soon as all its live records are in new segments that are written and in the index, after the reads that use the old locations. A segment without live records is freed before the compaction writes anything. So a normal compaction holds at most one new segment that the old segments it freed do not make up for, and it can run on the segments that the segment pool reserves for compaction. A split compaction frees an old segment only when both of its buffers wrote the records of the segment.
 
 **Automatic compaction:**
 1. A segment is a candidate when its utilization (live record bytes / segment size) is at most the utilization threshold, `logstor_compaction_utilization_threshold` (default 0.5).
@@ -215,18 +216,20 @@ stream must carry.
 Compaction of the groups of the tablet is disabled only while the sources list their segments. A
 source owns a reference to each segment in its list until it has read the segment, so the segment is
 not freed and used again before the read. Compaction, a split compaction and a tablet merge can
-therefore run during the stream. They can move a record to a segment that no source reads, and a
-segment to another group, but each source still reads its segments as they were listed. A source
-reads its segments in the order in which compaction selects segments, the least utilized first, so
-that the segments that compaction selects first are the first that the source releases.
+therefore run during the stream. Compaction does not pick a segment that a source holds, but a
+split compaction can move a record of such a segment to a segment that no source reads, and a
+tablet merge can move such a segment to another group. Each source still reads its segments as
+they were listed. A source reads its segments in the order in which compaction selects segments,
+the least utilized first, so that the segments that compaction selects first are the first that
+the source releases.
 
 A write that comes during the stream also goes to a segment that the source does not read, and the
 write-both stage of the migration sends it to the new replica. The source still sends the record
 that such a write replaced, because the write can fail on the new replica, and the new replica must
-then have the older record. The source also sends a record that compaction moved, because the
-stream does not carry the new copy. So the source leaves out a record only when its key has no index
-entry, or when the index points at another record of the key in a segment that the source reads. The
-new replica keeps the newer of two records of a key.
+then have the older record. The source also sends a record that a split compaction moved, because
+the stream does not carry the new copy. So the source leaves out a record only when its key has no
+index entry, or when the index points at another record of the key in a segment that the source
+reads. The new replica keeps the newer of two records of a key.
 
 A segment that the source has read can be freed and used again during the stream. A record in its
 new use is not in the list of the source, so the source compares the `segment_seq` of the segment

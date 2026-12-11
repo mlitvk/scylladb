@@ -60,13 +60,14 @@ struct record_stream_stats {
 //
 // The source owns a reference to each segment in its list until it has read the segment, so the
 // segment is not freed and used again before the read. Compaction of the group runs during the
-// stream. It can move a record out of a listed segment, and a split or a merge can move a listed
-// segment to another group, but the source reads each listed segment as it was listed.
+// stream, but it does not select a segment that the source holds. A split compaction can move a
+// record out of a listed segment, and a split or a merge can move a listed segment to another
+// group, but the source reads each listed segment as it was listed.
 //
 // The source sends a record when the index points at it. It also sends a record when the index
 // points at a record of the same key that is not in the list, because a write replaced the listed
-// record or compaction moved it after the source was made, and the stream does not carry the new
-// record. The receiver then keeps the newer of the two records.
+// record or a split compaction moved it after the source was made, and the stream does not carry
+// the new record. The receiver then keeps the newer of the two records.
 // The source does not send a record whose key has no index entry, or whose key has its entry at
 // another record in the list, because the stream carries that record.
 // A segment that the source has read can be freed and used again during the stream. A record in
