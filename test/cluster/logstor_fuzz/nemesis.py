@@ -138,20 +138,30 @@ async def _wait_or_stop(stop: asyncio.Event, seconds: float) -> bool:
 DIAGNOSTICS_LIMIT_S = 60
 
 
-async def diagnostics(ctx: FuzzContext, events: EventLog, reason: str) -> None:
-    """Logs the state of the cluster for a hang."""
+async def diagnostics(ctx: FuzzContext, events: EventLog, reason: str) -> str:
+    """Logs the state of the cluster for a hang, and returns a note for the reason of the hang.
+
+    The note names the shard with the most queued writes, because writes stay
+    in the queue when the shard has no free segment for them.  The note is
+    empty when no shard has a queued write.
+    """
     logger.error("Hang: %s. Diagnostics follow.", reason)
+    note = ""
     try:
         async with asyncio.timeout(DIAGNOSTICS_LIMIT_S):
-            await _log_cluster_state(ctx)
+            note = await _log_cluster_state(ctx)
     except TimeoutError:
         logger.error("The diagnostics did not finish in %ds", DIAGNOSTICS_LIMIT_S)
     for record in events.recent[-20:]:
         logger.error("Recent event: %s", record)
-    events.add("hang", reason=reason)
+    events.add("hang", reason=reason + note)
+    return note
 
 
-async def _log_cluster_state(ctx: FuzzContext) -> None:
+async def _log_cluster_state(ctx: FuzzContext) -> str:
+    """Logs the state of the cluster, and returns the note of ``diagnostics()``."""
+    note = ""
+    most_queued = 0.0
     for server in await ctx.manager.running_servers():
         try:
             metrics = await ctx.manager.metrics.query(server.ip_addr)
@@ -161,6 +171,12 @@ async def _log_cluster_state(ctx: FuzzContext) -> None:
                 if m is not None and m.name in DIAGNOSTIC_METRICS:
                     values.setdefault(m.name, {})[m.labels.get("shard", "?")] = m.value
             logger.error("Logstor metrics of %s: %s", server.ip_addr, values)
+            for shard, queued in values.get("scylla_logstor_queued_write_count", {}).items():
+                if queued > most_queued:
+                    most_queued = queued
+                    free = values.get("scylla_logstor_sm_free_segments", {}).get(shard, float("nan"))
+                    note = (f"; writes wait in the queue of {server.ip_addr} shard {shard} "
+                            f"({queued:.0f} queued writes, {free:.0f} free segments)")
         except Exception as e:
             logger.error("Metrics of %s are not available: %s", server.ip_addr, e)
     try:
@@ -170,6 +186,7 @@ async def _log_cluster_state(ctx: FuzzContext) -> None:
         logger.error("Tablets in transition (%d): %s", len(moving), moving[:20])
     except Exception as e:
         logger.error("system.tablets is not available: %s", e)
+    return note
 
 
 async def nemesis_task(ctx: FuzzContext, schedule: Sequence[ScheduledOp], stop: asyncio.Event,
@@ -188,8 +205,7 @@ async def nemesis_task(ctx: FuzzContext, schedule: Sequence[ScheduledOp], stop: 
                 skipped = await asyncio.wait_for(op.fn(ctx, rng), timeout)
             except asyncio.TimeoutError:
                 reason = f"operation {item.index} {op.name} did not finish in {timeout:.0f}s"
-                await diagnostics(ctx, events, reason)
-                raise HangError(reason) from None
+                raise HangError(reason + await diagnostics(ctx, events, reason)) from None
             except HangError as e:
                 # A step of the operation has a limit of its own, for example the start of a node.
                 await diagnostics(ctx, events, f"operation {item.index} {op.name}: {e.message}")
@@ -215,6 +231,6 @@ async def watchdog_task(ctx: FuzzContext, stop: asyncio.Event, events: EventLog)
             if now - last > stall_ns:
                 reason = (f"no write of {wl.table_name} was acknowledged for "
                           f"{(now - last) / 1e9:.0f}s")
-                await diagnostics(ctx, events, reason)
+                note = await diagnostics(ctx, events, reason)
                 stop.set()
-                raise HangError(reason)
+                raise HangError(reason + note)

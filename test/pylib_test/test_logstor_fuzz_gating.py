@@ -39,6 +39,14 @@ def test_signature_drops_a_time_limit():
     assert signature("hang", "a delay of 250ms") == "hang: a delay of <n>ms"
 
 
+def test_full_store_hang_needs_queued_writes():
+    # The reason of a remove_node hang of the restack check of Dec 9 2026, with the note of the diagnostics.
+    full = ("operation 4 remove_node did not finish in 240s; writes wait in the queue of 127.7.255.2 shard 1 "
+            "(12237 queued writes, 16 free segments)")
+    assert KnownIssues().match(signature("hang", full)).id == "logstor-full-store-hang"
+    assert KnownIssues().match(signature("hang", "operation 4 remove_node did not finish in 240s")) is None
+
+
 def test_node_log_failure_takes_the_first_error_line():
     text = ("Server 3: found 2 error(s) (log: /x/scylla-3.log)\n"
             "  ERROR 2026-11-14 13:47:48,072 [shard 0:main] logstor - first\n"
