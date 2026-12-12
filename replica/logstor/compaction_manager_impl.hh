@@ -29,6 +29,10 @@
 #include "utils/observable.hh"
 #include "utils/updateable_value.hh"
 
+// An internal header of the segment manager. It holds compaction_manager_impl, which implements
+// the compaction_manager interface of compaction.hh. Only the source files of the segment manager
+// include this header.
+
 namespace replica::logstor {
 
 class segment_manager_impl;
