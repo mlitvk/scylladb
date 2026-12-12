@@ -344,8 +344,11 @@ A record frame holds one record and has these parts, in this order:
 - zero padding to a multiple of `ondisk::record_alignment`.
 
 The value of a record is encoded and decoded by `encode_record_value()` and `decode_record_value()`
-in [replica/logstor/record_value.hh](../../replica/logstor/record_value.hh). All other code copies
-the value as bytes, for example compaction, the separator and tablet streaming.
+in [replica/logstor/record_value.hh](../../replica/logstor/record_value.hh). The format version does
+not cover the encoding of the values, so a record with a later encoding of its value has a flag for
+the encoding in its frame header, and a reader fails on a record with such a flag that it does not
+know. All other code copies the value as bytes, for example compaction, the separator and tablet
+streaming.
 
 For each record, the index holds a `record_location`, which points at the start of the record frame
 and gives the frame size, so one read at that location returns the whole record. The position of a
