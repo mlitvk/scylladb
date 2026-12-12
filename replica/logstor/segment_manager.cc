@@ -130,32 +130,7 @@ private:
     compaction_driver _driver;
 
 public:
-    compaction_manager_impl(segment_manager_impl& sm, compaction_config cfg)
-        : _sm(sm)
-        , _cfg(std::move(cfg))
-        , _shares_controller(
-                _cfg.compaction_sg,
-                _cfg.compaction_static_shares.get(),
-                _cfg.compaction_max_shares.get(),
-                compaction_rate_control_period,
-                [this] {
-                    return float(_driver.shares_demand());
-                }
-            )
-        , _compaction_static_shares_observer(_cfg.compaction_static_shares.observe([this] (float new_shares) {
-            return _shares_controller.update_static_shares(new_shares);
-        }))
-        , _compaction_max_shares_observer(_cfg.compaction_max_shares.observe([this] (float new_max_shares) {
-            logstor_logger.info("Updating logstor compaction max shares to {}", new_max_shares);
-            _shares_controller.set_max_shares(new_max_shares);
-        }))
-        , _driver(*this, compaction_driver::config{
-                .space_floor = _cfg.compaction_space_floor,
-                .utilization_threshold = _cfg.compaction_utilization_threshold,
-                .min_utilization_threshold = _cfg.compaction_min_utilization_threshold,
-                .sg = _cfg.compaction_sg,
-            })
-    {}
+    compaction_manager_impl(segment_manager_impl& sm, compaction_config cfg);
 
     future<> start();
     future<> stop();
@@ -212,6 +187,33 @@ private:
     compaction_reenabler hold_compaction_disabled(logstor_group&, group_compaction_state&);
 
 };
+
+compaction_manager_impl::compaction_manager_impl(segment_manager_impl& sm, compaction_config cfg)
+    : _sm(sm)
+    , _cfg(std::move(cfg))
+    , _shares_controller(
+            _cfg.compaction_sg,
+            _cfg.compaction_static_shares.get(),
+            _cfg.compaction_max_shares.get(),
+            compaction_rate_control_period,
+            [this] {
+                return float(_driver.shares_demand());
+            }
+        )
+    , _compaction_static_shares_observer(_cfg.compaction_static_shares.observe([this] (float new_shares) {
+        return _shares_controller.update_static_shares(new_shares);
+    }))
+    , _compaction_max_shares_observer(_cfg.compaction_max_shares.observe([this] (float new_max_shares) {
+        logstor_logger.info("Updating logstor compaction max shares to {}", new_max_shares);
+        _shares_controller.set_max_shares(new_max_shares);
+    }))
+    , _driver(*this, compaction_driver::config{
+            .space_floor = _cfg.compaction_space_floor,
+            .utilization_threshold = _cfg.compaction_utilization_threshold,
+            .min_utilization_threshold = _cfg.compaction_min_utilization_threshold,
+            .sg = _cfg.compaction_sg,
+        })
+{}
 
 future<> compaction_manager_impl::stop() {
     if (_admission_closed) {
