@@ -770,37 +770,7 @@ private:
         return listed_segment{make_segment_ref(segment_id), segment_use(desc.seq, segment_id, desc.seq)};
     }
 
-    segment_ref make_segment_ref(log_segment_id seg_id) {
-        // The construction of the reference allocates memory and can fail, so the reference count
-        // of the segment goes up only after the reference exists.
-        auto ref = segment_ref(seg_id,
-            [this, seg_id] {
-                auto& desc = get_segment_descriptor(seg_id);
-                --desc.ref_count;
-                if (desc.ref_count == 0 && !desc.kept) {
-                    free_segment(seg_id);
-                } else if (desc.ref_count == 1 && desc.owner) {
-                    desc.owner->on_hold_released();
-                }
-            },
-            [this, seg_id] {
-                auto& desc = get_segment_descriptor(seg_id);
-                // Compaction and split free the segments of a group without a check of the mark.
-                if (desc.owner) {
-                    on_fatal_internal_error(logstor_logger, fmt::format("Keeping {}, which a compaction group owns", seg_id));
-                }
-                if (desc.kept) {
-                    return;
-                }
-                desc.kept = true;
-                ++_stats.kept_segments;
-                logstor_logger.log(log_level::warn, kept_segment_rate_limit,
-                        "Cannot free {} until the node restarts, because records in it can still be needed", seg_id);
-            }
-        );
-        ++get_segment_descriptor(seg_id).ref_count;
-        return ref;
-    }
+    segment_ref make_segment_ref(log_segment_id seg_id);
 
     future<seg_ptr> take_segment(write_source src, abort_source* as = nullptr) {
         if (src != write_source::compaction && _segment_pool.available_segment_count(src) == 0) {
@@ -1506,6 +1476,38 @@ future<seg_ptr> segment_manager_impl::open_segment(log_segment_id seg_id) {
     seg->set_ref(make_segment_ref(seg_id));
     _stats.segments_allocated++;
     co_return std::move(seg);
+}
+
+segment_ref segment_manager_impl::make_segment_ref(log_segment_id seg_id) {
+    // The construction of the reference allocates memory and can fail, so the reference count
+    // of the segment goes up only after the reference exists.
+    auto ref = segment_ref(seg_id,
+        [this, seg_id] {
+            auto& desc = get_segment_descriptor(seg_id);
+            --desc.ref_count;
+            if (desc.ref_count == 0 && !desc.kept) {
+                free_segment(seg_id);
+            } else if (desc.ref_count == 1 && desc.owner) {
+                desc.owner->on_hold_released();
+            }
+        },
+        [this, seg_id] {
+            auto& desc = get_segment_descriptor(seg_id);
+            // Compaction and split free the segments of a group without a check of the mark.
+            if (desc.owner) {
+                on_fatal_internal_error(logstor_logger, fmt::format("Keeping {}, which a compaction group owns", seg_id));
+            }
+            if (desc.kept) {
+                return;
+            }
+            desc.kept = true;
+            ++_stats.kept_segments;
+            logstor_logger.log(log_level::warn, kept_segment_rate_limit,
+                    "Cannot free {} until the node restarts, because records in it can still be needed", seg_id);
+        }
+    );
+    ++get_segment_descriptor(seg_id).ref_count;
+    return ref;
 }
 
 void segment_manager_impl::free_segment(log_segment_id segment_id) noexcept {
