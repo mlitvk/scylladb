@@ -500,6 +500,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_invalid_header) {
     auto h = good;
     h.flags = ~ondisk::known_record_flags;
     BOOST_REQUIRE_THROW(read_with_header(h), std::runtime_error);
+    h.flags = ~ondisk::required_flags;
+    BOOST_REQUIRE(read_with_header(h).value == record.value);
 
     for (int delta : {-1, 1}) {
         h = good;
@@ -559,6 +561,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_parse_record_frame) {
     // Bytes that are not a valid frame do not cause the unknown-flag error, whatever their flags
     // field holds.
     BOOST_REQUIRE(!parses_with_header(frame, {.key_size = key_size, .flags = uint16_t(~ondisk::known_record_flags), .value_size = uint32_t(frame.size())}));
+    // A frame with an unknown flag that is not required parses, because a later release can set
+    // such a flag.
+    BOOST_REQUIRE(parses_with_header(frame, {.key_size = key_size, .flags = uint16_t(~ondisk::required_flags), .value_size = value_size}));
 }
 
 // Checks that read_record_header() returns the record header that write_record_header() wrote,
@@ -1635,6 +1640,22 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_a_chunk_of_another_f
 
 SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_a_chunk_with_an_unknown_flag) {
     require_segment_read_fails([] (ondisk::chunk_header_common& ch) { ch.flags = ~ondisk::known_chunk_flags; }, "has flags");
+}
+
+// A chunk with an unknown flag that is not required is read as other chunks are, because a later
+// release can set such a flag.
+SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_ignores_an_unknown_flag_that_is_not_required) {
+    auto schema = make_kv_schema();
+
+    chunk_builder wb(64 * 1024, segment_kind::mixed);
+    wb.append(make_writer(make_log_record(schema, "pk0", "value0", api::timestamp_type(71))));
+
+    auto serialized = copy_chunk(wb.seal(segment_sequence{81}));
+    rewrite_chunk_header(serialized, [] (ondisk::chunk_header_common& ch) { ch.flags = ~ondisk::required_flags; });
+
+    BOOST_REQUIRE(read_chunk_info_from_bytes(serialized));
+    BOOST_REQUIRE_EQUAL(scan_buffer_records(serialized, log_segment_id{7}).size(), 1u);
+    BOOST_REQUIRE_NO_THROW(rewrite_streamed_segment(log_segment_id{9}, segment_sequence{91}, std::span(&serialized, 1)));
 }
 
 // A flag that a bit flip set fails the CRC check, so the scan ends as it does for other corruption,

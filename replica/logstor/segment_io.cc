@@ -72,7 +72,7 @@ future<std::optional<ondisk::chunk_header>> read_chunk_header(segment_reader& re
     if (!ch) {
         co_return std::nullopt;
     }
-    if (const auto unknown = ondisk::unknown_chunk_flags(*ch)) {
+    if (const auto unknown = ondisk::unknown_required_chunk_flags(*ch)) {
         throw std::runtime_error(fmt::format("Chunk at offset {} of {} has flags {:#x} that this release does not define",
                 position, segment_id, unknown));
     }
@@ -320,7 +320,7 @@ void streamed_segment_rewriter::rewrite_chunk_header() {
     if (!ch) {
         throw std::runtime_error("Invalid streamed logstor chunk header");
     }
-    if (const auto unknown = ondisk::unknown_chunk_flags(*ch)) {
+    if (const auto unknown = ondisk::unknown_required_chunk_flags(*ch)) {
         throw std::runtime_error(fmt::format("Streamed logstor chunk has flags {:#x} that this release does not define", unknown));
     }
 
