@@ -328,7 +328,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
         .key_size = 0x0a0b,
         .flags = 0x0c0d,
         .value_size = 0xcafebabe,
-    }, "0b0a" "0d0c" "bebafeca");
+        .crc = 0xfeedface,
+    }, "0b0a" "0d0c" "bebafeca" "cefaedfe");
+
+    // The record CRC covers the bytes of the frame before the crc field and after it.
+    std::array<char, ondisk::record_frame_header_size + 8> frame_bytes;
+    std::iota(frame_bytes.begin(), frame_bytes.end(), char(0x10));
+    BOOST_REQUIRE_EQUAL(ondisk::calculate_record_crc(frame_bytes), 0x590cd39eu);
 
     check_ondisk_layout("schema_table_entry_fixed", ondisk::schema_table_entry_fixed {
         .table = table,
@@ -408,10 +414,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
 std::vector<char> serialize_record_frame(const log_record& record) {
     const auto expected_size = ondisk::record_frame_size(record);
 
-    seastar::measuring_output_stream ms;
-    ondisk::write_record_frame(ms, record.header, record.value);
-    BOOST_REQUIRE_EQUAL(ms.size(), expected_size);
-
     std::vector<char> buf(expected_size);
     seastar::simple_memory_output_stream out(buf.data(), buf.size());
     ondisk::write_record_frame(out, record.header, record.value);
@@ -463,13 +465,14 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_round_trip) {
         };
         BOOST_REQUIRE(copy_frame(frame) == frame);
 
-        // The copy keeps the flags of the frame header, which the sizes do not give.
+        // The copy keeps the fields of the frame header that the sizes do not give.
         auto flagged = frame;
         seastar::simple_memory_output_stream flags_out(flagged.data(), ondisk::record_frame_header_size);
         ser::serializer<ondisk::record_frame_header>::write(flags_out, ondisk::record_frame_header {
             .key_size = uint16_t(record.header.key.key().representation().size()),
             .flags = 0x8001,
             .value_size = uint32_t(value_size),
+            .crc = 0x12345678,
         });
         BOOST_REQUIRE(copy_frame(flagged) == flagged);
     }
@@ -487,10 +490,13 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_invalid_header) {
         .value_size = uint32_t(record.value.size()),
     };
 
+    // The frame gets a valid CRC for the new header, so that only the sizes and the flags can fail
+    // the read.
     auto read_with_header = [&] (ondisk::record_frame_header h) {
         auto corrupt = frame;
         seastar::simple_memory_output_stream out(corrupt.data(), ondisk::record_frame_header_size);
         ser::serializer<ondisk::record_frame_header>::write(out, h);
+        ondisk::write_record_crc(std::span(corrupt));
         seastar::simple_memory_input_stream in(corrupt.data(), corrupt.size());
         return ondisk::read_record_frame(in);
     };
@@ -512,6 +518,40 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_invalid_header) {
         h.value_size += delta;
         BOOST_REQUIRE_THROW(read_with_header(h), std::runtime_error);
     }
+}
+
+// Checks that a point read fails at a record frame with any changed byte, because the CRC of the
+// frame covers every byte of the frame.
+// Also checks that ondisk::parse_record_frame(), which a scan uses, reads a frame with a changed value
+// byte, because a scan does not check the CRC of a frame, and the body CRC of the chunk covers the
+// frames.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_crc) {
+    auto schema = make_kv_schema();
+    auto record = make_log_record(schema, "pk0", "a-value-of-some-length", api::timestamp_type(1));
+    const auto frame = serialize_record_frame(record);
+
+    for (size_t i = 0; i < frame.size(); ++i) {
+        BOOST_TEST_CONTEXT("byte " << i) {
+            auto corrupt = frame;
+            corrupt[i] ^= 0x01;
+            seastar::simple_memory_input_stream in(corrupt.data(), corrupt.size());
+            BOOST_REQUIRE_THROW(ondisk::read_record_frame(in), std::runtime_error);
+            BOOST_REQUIRE_EQUAL(in.size(), corrupt.size());
+        }
+    }
+
+    // A bit flip in a required flag fails as corruption, and not as a flag from another release,
+    // because the point read checks the CRC first. flags is the 16-bit field at offset 2.
+    auto flipped_flag = frame;
+    flipped_flag[2] ^= 0x01;
+    seastar::simple_memory_input_stream flag_in(flipped_flag.data(), flipped_flag.size());
+    BOOST_REQUIRE_EXCEPTION(ondisk::read_record_frame(flag_in), std::runtime_error,
+            exception_predicate::message_contains("is corrupt"));
+
+    auto corrupt = frame;
+    corrupt.back() ^= 0x01;
+    seastar::simple_memory_input_stream in(corrupt.data(), corrupt.size());
+    BOOST_REQUIRE(ondisk::parse_record_frame(in));
 }
 
 // Checks that ondisk::parse_record_frame() reads a frame at the start of a longer buffer, as a scan

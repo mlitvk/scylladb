@@ -1390,7 +1390,12 @@ future<log_record> segment_manager_impl::read(record_location location) noexcept
         }
         _stats.data_bytes_read += location.size;
         auto frame = simple_memory_input_stream(buf.begin(), location.size);
-        return make_ready_future<log_record>(ondisk::read_record_frame(frame));
+        try {
+            return make_ready_future<log_record>(ondisk::read_record_frame(frame));
+        } catch (const std::runtime_error& e) {
+            // The error of the frame read has no location, so this error adds the location.
+            return make_exception_future<log_record>(std::runtime_error(fmt::format("Cannot read the record at {}: {}", location, e.what())));
+        }
     };
 
     return read.then([this, location, offset, front, parse_record, file = std::move(file), buf = std::move(buf),

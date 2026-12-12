@@ -172,4 +172,34 @@ void throw_unknown_record_flags(uint16_t unknown) {
     throw std::runtime_error(fmt::format("Record frame has unknown flags {:#x}", unknown));
 }
 
+namespace {
+
+static_assert(offsetof(record_frame_header, crc) + sizeof(record_frame_header::crc) == sizeof(record_frame_header),
+        "crc must be the last field of record_frame_header, because the CRC covers the bytes before it");
+constexpr size_t record_crc_offset = record_frame_header_size - sizeof(record_frame_header::crc);
+
+uint32_t stored_record_crc(std::span<const char> frame) noexcept {
+    return seastar::read_le<uint32_t>(frame.data() + record_crc_offset);
+}
+
+} // anonymous namespace
+
+uint32_t calculate_record_crc(std::span<const char> frame) noexcept {
+    utils::crc32 c;
+    c.process(reinterpret_cast<const uint8_t*>(frame.data()), record_crc_offset);
+    c.process(reinterpret_cast<const uint8_t*>(frame.data()) + record_frame_header_size, frame.size() - record_frame_header_size);
+    return c.get();
+}
+
+void write_record_crc(std::span<char> frame) noexcept {
+    seastar::write_le<uint32_t>(frame.data() + record_crc_offset, calculate_record_crc(frame));
+}
+
+void check_record_crc(std::span<const char> frame) {
+    const auto expected = calculate_record_crc(frame);
+    if (const auto crc = stored_record_crc(frame); crc != expected) [[unlikely]] {
+        throw std::runtime_error(fmt::format("Record frame of {} bytes is corrupt: crc {:#x}, expected {:#x}", frame.size(), crc, expected));
+    }
+}
+
 } // namespace replica::logstor::ondisk

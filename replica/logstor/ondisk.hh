@@ -197,10 +197,10 @@ struct chunk_header_full_part : fixed_layout {
 //
 // The record frame header, little-endian:
 //
-//   0          2         4                     8
-//   +----------+---------+---------------------+
-//   | key_size |  flags  |     value_size      |
-//   +----------+---------+---------------------+
+//   0          2         4                     8                    12
+//   +----------+---------+---------------------+--------------------+
+//   | key_size |  flags  |     value_size      |        crc         |
+//   +----------+---------+---------------------+--------------------+
 struct record_frame_header : fixed_layout {
     // key_size is the size of the partition key in the record_header that follows. 16 bits are
     // enough for max_key_size.
@@ -209,6 +209,8 @@ struct record_frame_header : fixed_layout {
     // that a reader must know.
     uint16_t flags;
     uint32_t value_size; // size of the record value that follows the record_header
+    // crc covers the frame without its padding, except the crc field itself.
+    uint32_t crc;
 
     bool operator==(const record_frame_header& other) const noexcept = default;
 };
@@ -371,6 +373,18 @@ inline uint16_t unknown_required_record_flags(const record_frame_header& frame_h
 [[noreturn]] void throw_invalid_record_frame(std::span<const char> frame);
 [[noreturn]] void throw_unknown_record_flags(uint16_t unknown);
 
+// Returns the CRC that the crc field of the record frame in `frame` must hold. `frame` holds the
+// frame without its padding.
+uint32_t calculate_record_crc(std::span<const char> frame) noexcept;
+
+// Writes the CRC of the record frame in `frame` to its crc field. `frame` holds the frame without its
+// padding, and the other bytes of the frame must already be written.
+void write_record_crc(std::span<char> frame) noexcept;
+
+// Throws std::runtime_error if the crc field of the record frame in `frame` does not hold the CRC of
+// the frame. `frame` holds the frame without its padding.
+void check_record_crc(std::span<const char> frame);
+
 constexpr size_t record_header_size(size_t key_size) noexcept {
     return record_header_fixed_size + key_size;
 }
@@ -424,11 +438,11 @@ inline record_header read_record_header(bytes_view header) {
 
 // A record frame, as write_record_frame() writes it and parse_record_frame() reads it:
 //
-//   0              8                    8 + header_size      frame_size
+//   0              12                   12 + header_size     frame_size
 //   +--------------+--------------------+--------------------+.............+
 //   | frame header |   record header    |    record value    |   padding   :
 //   +--------------+--------------------+--------------------+.............+
-//   |<- 8 bytes -->|<-- header_size --->|<--- value_size --->|
+//   |<- 12 bytes ->|<-- header_size --->|<--- value_size --->|
 //   |<--------------------- frame_size --------------------->|
 //
 // A record_location points at the start of the frame. The write buffer pads each frame to
@@ -448,22 +462,26 @@ constexpr size_t padded_frame_size(size_t frame_size) noexcept {
     return seastar::align_up(frame_size, record_alignment);
 }
 
-template <typename Output>
-void write_record_frame(Output& out, const record_header& header, const record_value& value) {
+// Writes the record frame of `header` and `value`, without its padding. The function reads back the
+// bytes that it wrote to `out` to calculate the CRC, so `out` is a memory stream.
+inline void write_record_frame(seastar::simple_memory_output_stream& out, const record_header& header, const record_value& value) {
+    char* const frame = out.begin();
     const size_t header_size = record_header_size(header);
     ser::serializer<record_frame_header>::write(out, record_frame_header {
         .key_size = static_cast<uint16_t>(record_key_size(header_size)),
         .flags = 0,
         .value_size = static_cast<uint32_t>(value.size()),
+        .crc = 0,
     });
     write_record_header(out, header);
     for (bytes_view frag : value.representation().fragments()) {
         out.write(reinterpret_cast<const char*>(frag.data()), frag.size());
     }
+    write_record_crc(std::span(frame, record_frame_size(header_size, value.size())));
 }
 
-// Writes again a record frame that parse_record_frame() read. The frame header is copied as it is,
-// so that the copy keeps its flags.
+// Writes a copy of a record frame that parse_record_frame() read. The function copies the frame
+// header as it is, so that the copy keeps the flags and a valid CRC.
 template <typename Output>
 void write_record_frame(Output& out, log_record_bytes_view record_view) {
     out.write(reinterpret_cast<const char*>(record_view.frame_header.data()), record_view.frame_header.size());
@@ -506,9 +524,16 @@ inline std::optional<log_record_bytes_view> parse_record_frame(seastar::simple_m
     };
 }
 
-// Reads a record frame that fills all of `in`, as a record_location gives it. Throws, and leaves
-// `in` as it was, if the frame is invalid or does not fill all of `in`.
+// Reads a record frame that fills all of `in`, as a record_location gives it.
+// Throws std::runtime_error, and leaves `in` as it was, if the CRC of the frame does not match, if
+// the frame is invalid or if the frame does not fill all of `in`.
+// The function checks the CRC before the sizes and the flags, so that corrupt bytes fail as
+// corruption and not as a frame from another release.
 inline log_record read_record_frame(seastar::simple_memory_input_stream& in) {
+    if (in.size() < min_record_frame_size) [[unlikely]] {
+        throw_invalid_record_frame(std::span(in.begin(), in.size()));
+    }
+    check_record_crc(std::span(in.begin(), in.size()));
     auto rest = in;
     auto bytes = parse_record_frame(rest);
     if (!bytes || rest.size() != 0) [[unlikely]] {
