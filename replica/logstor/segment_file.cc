@@ -30,6 +30,7 @@
 #include <seastar/coroutine/try_future.hh>
 
 #include "exceptions/exceptions.hh"
+#include "replica/logstor/manifest.hh"
 #include "replica/logstor/ondisk.hh"
 #include "utils/checked-file-impl.hh"
 #include "utils/disk-error-handler.hh"
@@ -77,6 +78,7 @@ static constexpr std::string_view file_name_prefix = "logstor";
 static std::string_view component_name(file_name::component c) {
     switch (c) {
     case file_name::component::data: return "Data";
+    case file_name::component::manifest: return "Manifest";
     }
     on_internal_error(logstor_logger, fmt::format("Unknown file component {}", static_cast<int>(c)));
 }
@@ -113,6 +115,9 @@ std::optional<file_name> file_name::parse(std::string_view name) {
     unsigned shard;
     if (!consume(file_name_prefix) || !consume("-") || !consume_number(shard) || !consume("-")) {
         return std::nullopt;
+    }
+    if (name == component_name(component::manifest)) {
+        return file_name(shard, component::manifest, std::nullopt, tmp);
     }
     file_id_t file_id;
     if (consume(component_name(component::data)) && consume("-") && consume_number(file_id) && name.empty()) {
@@ -189,10 +194,10 @@ future<file_id_t> file_manager::recovery::open_found_files() {
     co_await lister::scan_dir(files._cfg.base_dir, lister::dir_entry_types::of<directory_entry_type::regular>(),
             [&] (fs::path dir, directory_entry de) {
         const auto name = file_name::parse(de.name);
-        if (name && name->shard() == files._cfg.shard && name->kind() == file_name::component::data) {
+        if (name && name->shard() == files._cfg.shard) {
             if (name->is_tmp()) {
                 temporary_files.push_back((dir / de.name).string());
-            } else {
+            } else if (name->kind() == file_name::component::data) {
                 found_file_ids.insert(*name->file_id());
             }
         }
@@ -200,11 +205,17 @@ future<file_id_t> file_manager::recovery::open_found_files() {
     });
     logstor_logger.info("Recovery: found {} files for shard {} in {}", found_file_ids.size(), files._cfg.shard, files._cfg.base_dir.string());
 
-    // A temporary file is a format that did not finish. format_file() makes a new one.
+    // A temporary file is from a format or a manifest write that did not finish. The next format or
+    // manifest write makes a new temporary file.
     co_await coroutine::parallel_for_each(temporary_files.begin(), temporary_files.end(), [] (const sstring& path) {
         logstor_logger.info("Recovery: removing leftover temp file {}", path);
         return seastar::remove_file(path);
     });
+    if (found_file_ids.empty()) {
+        co_await files.write_new_manifest();
+    } else {
+        co_await files.check_manifest();
+    }
     // A format can rename a file and then stop before it syncs the directory. Recovery allocates
     // that file, so its name must be durable before a segment write to it.
     co_await seastar::sync_directory(files._cfg.base_dir.string());
@@ -221,21 +232,59 @@ future<file_id_t> file_manager::recovery::open_found_files() {
     files._allocated_file_count = found_file_count;
     co_await files.open_allocated_files();
 
-    // Check that each found file has the configured size, because the segment manager calculates
-    // the number of segments in a file from the configured size. With a file of another size,
+    // Check that each found file has the file size of the store, because the segment manager
+    // calculates the number of segments in a file from that size. With a file of another size,
     // recovery would not scan the end of the file, or would read past the end of the file.
+    // The configuration has the file size of the manifest here, so a file of another size is
+    // damaged or is not a file of this store.
     co_await max_concurrent_for_each(std::views::iota(file_id_t(0), found_file_count), 32, [&files] (file_id_t file_id) -> future<> {
         const auto size = co_await files._open_files[file_id].size();
         if (size != files._cfg.file_size) {
-            throw std::runtime_error(fmt::format("Logstor file {} is {} bytes, but the configured file size is {} bytes. "
-                    "The size of a logstor file cannot change after the file is created, so set logstor_file_size_in_mb "
-                    "back to the value that created the files.",
+            throw std::runtime_error(fmt::format("Logstor file {} is {} bytes, but the file size of its store is {} bytes. "
+                    "The file is damaged or is not a file of this store.",
                     files.file_path(file_id).string(), size, files._cfg.file_size));
         }
     });
 
     files._recovery_step = recovery_step::opened;
     co_return found_file_count;
+}
+
+future<> file_manager::write_new_manifest() {
+    const auto manifest = make_store_manifest(_cfg.file_size, _cfg.segment_size);
+    co_await write_store_manifest(file_name::manifest(_cfg.shard).in(_cfg.base_dir), manifest);
+    logstor_logger.info("Created store {:016x} of shard {} in {}", manifest.store_id, _cfg.shard, _cfg.base_dir.string());
+}
+
+future<> file_manager::check_manifest() {
+    const auto path = file_name::manifest(_cfg.shard).in(_cfg.base_dir);
+    const auto manifest = co_await read_store_manifest(path);
+    if (!manifest) {
+        throw std::runtime_error(fmt::format("The logstor files of shard {} in {} have no manifest {}. "
+                "The files are from a release that did not write a manifest, and this release cannot read them.",
+                _cfg.shard, _cfg.base_dir.string(), path.string()));
+    }
+    if (manifest->file_size != _cfg.file_size) {
+        throw std::runtime_error(fmt::format("The logstor store of shard {} in {} was created with a file size of {} bytes, "
+                "but the configured file size is {} bytes. The file size cannot change after the store is created, "
+                "so set logstor_file_size_in_mb back to the value that created the store.",
+                _cfg.shard, _cfg.base_dir.string(), manifest->file_size, _cfg.file_size));
+    }
+    if (manifest->segment_size != _cfg.segment_size) {
+        throw std::runtime_error(fmt::format("The logstor store of shard {} in {} was created with a segment size of {} bytes, "
+                "but the configured segment size is {} bytes. The segment size cannot change after the store is created.",
+                _cfg.shard, _cfg.base_dir.string(), manifest->segment_size, _cfg.segment_size));
+    }
+    auto check_alignment = [&] (std::string_view name, uint32_t value, size_t expected) {
+        if (value != expected) {
+            throw std::runtime_error(fmt::format("The logstor store of shard {} in {} was created with a {} of {} bytes, "
+                    "but this release uses a {} of {} bytes.",
+                    _cfg.shard, _cfg.base_dir.string(), name, value, name, expected));
+        }
+    };
+    check_alignment("block alignment", manifest->block_alignment, ondisk::block_alignment);
+    check_alignment("record alignment", manifest->record_alignment, ondisk::record_alignment);
+    logstor_logger.info("Recovery: found store {:016x} of shard {} in {}", manifest->store_id, _cfg.shard, _cfg.base_dir.string());
 }
 
 // Opens every file that recovery found, so that no read opens one. A file that is allocated later
