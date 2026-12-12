@@ -294,7 +294,7 @@ void check_ondisk_layout(const char* name, const T& value, std::string_view expe
 SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
     auto table = table_id(utils::UUID(int64_t(0x1122334455667788), int64_t(0x99aabbccddeeff00)));
 
-    std::array<char, 28> reserved;
+    std::array<char, 27> reserved;
     std::iota(reserved.begin(), reserved.end(), char(0x40));
 
     check_ondisk_layout("chunk_header_common", ondisk::chunk_header_common {
@@ -307,10 +307,11 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
         .body_crc = 0x0badf00d,
         .schema_table_size = 0x5eed1e55,
         .segment_id = log_segment_id{0x0c0ffee0},
+        .value_format = ondisk::record_value_format(0x3c),
         .reserved = reserved,
         .crc = 0xfeedface,
     }, "4253474c" "01" "02" "3412" "0807060504030201" "efbeadde" "0df0ad0b" "551eed5e" "e0fe0f0c"
-       "404142434445464748494a4b4c4d4e4f505152535455565758595a5b" "cefaedfe");
+       "3c" "404142434445464748494a4b4c4d4e4f505152535455565758595a" "cefaedfe");
 
     std::array<char, 32> full_part_reserved;
     std::iota(full_part_reserved.begin(), full_part_reserved.end(), char(0x70));
@@ -369,15 +370,16 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
         .body_crc = 0x0badf00d,
         .schema_table_size = 0x5eed1e55,
         .segment_id = log_segment_id{0x0c0ffee0},
+        .value_format = ondisk::record_value_format(0x3c),
         .reserved = reserved,
         .crc = 0xfeedface,
     };
-    BOOST_REQUIRE_EQUAL(ondisk::calculate_chunk_header_crc(common, {}), 0x3d8756aau);
+    BOOST_REQUIRE_EQUAL(ondisk::calculate_chunk_header_crc(common, {}), 0x8c5a3b09u);
     common.kind = segment_kind::full;
     std::array<char, ondisk::chunk_header_full_part_size> full_part_bytes;
     seastar::simple_memory_output_stream full_part_out(full_part_bytes.data(), full_part_bytes.size());
     ser::serialize(full_part_out, full_part);
-    BOOST_REQUIRE_EQUAL(ondisk::calculate_chunk_header_crc(common, full_part_bytes), 0xedc426c8u);
+    BOOST_REQUIRE_EQUAL(ondisk::calculate_chunk_header_crc(common, full_part_bytes), 0x875b54a3u);
 
     // write_chunk_header() writes the fields of chunk_header, and parse_chunk_header() reads them back.
     auto mixed_ch = ondisk::chunk_header {
@@ -402,6 +404,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
 
         seastar::simple_memory_input_stream in(buf.data(), buf.size());
         const auto read_common = ser::deserialize(in, std::type_identity<ondisk::chunk_header_common>{});
+        BOOST_REQUIRE(read_common.value_format == ondisk::current_value_format);
         BOOST_REQUIRE(read_common.reserved == decltype(read_common.reserved){});
         if (ch.kind() == segment_kind::full) {
             // The reserved bytes of chunk_header_full_part are the last bytes of the header.
@@ -1687,6 +1690,11 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_a_chunk_with_an_unkn
     require_segment_read_fails([] (ondisk::chunk_header_common& ch) { ch.flags = ~ondisk::known_chunk_flags; }, "has flags");
 }
 
+SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_fails_on_a_chunk_of_another_record_value_format) {
+    require_segment_read_fails([] (ondisk::chunk_header_common& ch) { ch.value_format = ondisk::record_value_format(0); }, "has record value format 0");
+    require_segment_read_fails([] (ondisk::chunk_header_common& ch) { ch.value_format = ondisk::record_value_format(2); }, "has record value format 2");
+}
+
 // Checks that the read of a chunk header and the scan fail at a chunk whose header gives another
 // segment than the segment that holds the chunk. Such a chunk is from a write to a wrong position or
 // from a wrong file.
@@ -1734,9 +1742,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_stops_on_a_corrupt_flag) {
     BOOST_REQUIRE(scan_buffer_records(serialized, log_segment_id{7}).empty());
 }
 
-// After its first chunk, a reused segment still holds the chunks of an earlier use of the segment,
-// and those chunks can have a format version or flags that this code does not read. The scan checks
-// segment_seq before the version and the flags, so it ends at such a chunk and does not fail.
+// Checks that a scan ends, and does not fail, at a stale chunk with a format version, flags and a
+// record value format that this code does not read.
+// After its first chunk, a reused segment can still hold the chunks of an earlier use, and the scan
+// checks segment_seq before the other fields of the chunk header.
 SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_stops_on_a_stale_chunk_of_another_format_version) {
     auto schema = make_kv_schema();
 
@@ -1752,6 +1761,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_stops_on_a_stale_chunk_of_ano
     rewrite_chunk_header(serialized1, [] (ondisk::chunk_header_common& ch) {
         ch.version = ondisk::current_version + 1;
         ch.flags = ~ondisk::known_chunk_flags;
+        ch.value_format = ondisk::record_value_format(2);
     });
 
     auto segment = concat_chunks({&serialized0, &serialized1});

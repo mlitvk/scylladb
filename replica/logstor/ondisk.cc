@@ -147,6 +147,7 @@ void write_chunk_header(seastar::simple_memory_output_stream& out, const chunk_h
         .body_crc = ch.body_crc,
         .schema_table_size = ch.schema_table_size,
         .segment_id = ch.segment_id,
+        .value_format = current_value_format,
         .reserved = {},
         .crc = 0,
     };

@@ -13,6 +13,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 #include <fmt/format.h>
 
@@ -34,9 +35,9 @@ namespace {
 // chunk is from an earlier use of the segment (its segment_seq is not `expected_seq`), or if the
 // header is invalid.
 //
-// Throws std::runtime_error at a chunk with a format version that this code does not read or with
-// an unknown flag. Such a chunk is from another release and does not mark the end of the segment,
-// so recovery must not handle the segment as empty.
+// Throws std::runtime_error at a chunk with a format version, an unknown flag or a record value
+// format that this code does not read. Such a chunk is from another release and does not mark the
+// end of the segment, so recovery must not handle the segment as empty.
 // Throws std::runtime_error also at a chunk that was written to another segment than `segment_id`.
 // Such a chunk is from a write to a wrong position or from a wrong file, and its records must not
 // be read as records of `segment_id`.
@@ -49,8 +50,8 @@ namespace {
 // a result, a bit flip in the version byte makes this function throw, and does not end the scan as
 // other corruption does.
 //
-// The function checks the flags and the segment id after the CRC, which covers them, so that a bit
-// flip in them ends the scan as other corruption does.
+// The function checks the flags, the value format and the segment id after the CRC, which covers
+// them, so that a bit flip in them ends the scan as other corruption does.
 future<std::optional<ondisk::chunk_header>> read_chunk_header(segment_reader& reader, log_segment_id segment_id,
         std::optional<segment_sequence> expected_seq) {
     const auto position = reader.position();
@@ -78,6 +79,10 @@ future<std::optional<ondisk::chunk_header>> read_chunk_header(segment_reader& re
     if (const auto unknown = ondisk::unknown_required_chunk_flags(*ch)) {
         throw std::runtime_error(fmt::format("Chunk at offset {} of {} has flags {:#x} that this release does not define",
                 position, segment_id, unknown));
+    }
+    if (!ondisk::can_read_value_format(common->value_format)) {
+        throw std::runtime_error(fmt::format("Chunk at offset {} of {} has record value format {}, which this release does not read",
+                position, segment_id, std::to_underlying(common->value_format)));
     }
     if (ch->segment_id != segment_id) {
         throw std::runtime_error(fmt::format("Chunk at offset {} of {} was written to {}", position, segment_id, ch->segment_id));
@@ -328,6 +333,10 @@ void streamed_segment_rewriter::rewrite_chunk_header() {
     }
     if (const auto unknown = ondisk::unknown_required_chunk_flags(*ch)) {
         throw std::runtime_error(fmt::format("Streamed logstor chunk has flags {:#x} that this release does not define", unknown));
+    }
+    if (!ondisk::can_read_value_format(common.value_format)) {
+        throw std::runtime_error(fmt::format("Streamed logstor chunk has record value format {}, which this release does not read",
+                std::to_underlying(common.value_format)));
     }
 
     logstor_logger.trace("Rewriting chunk header for segment {} seq {} with seq {}", _target_segment, common.segment_seq, _target_seq);
