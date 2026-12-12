@@ -605,9 +605,7 @@ public:
     // timestamp.
     future<index_segment_result> index_segment_records(log_segment_id, const tie_rule& candidate_wins_tie, const index_resolver&);
 
-    future<> rebuild_index_from_disk(index_resolver resolve) {
-        co_await rebuild_index(_file_mgr.allocated_file_count() * _geometry.segments_per_file(), resolve);
-    }
+    future<> rebuild_index_from_disk(index_resolver resolve);
 
     compaction_manager& get_compaction_manager() noexcept {
         return _compaction_mgr;
@@ -2586,6 +2584,10 @@ segment_manager_impl::index_resolver segment_manager_impl::make_index_resolver(r
         }
         return index;
     };
+}
+
+future<> segment_manager_impl::rebuild_index_from_disk(index_resolver resolve) {
+    co_await rebuild_index(_file_mgr.allocated_file_count() * _geometry.segments_per_file(), resolve);
 }
 
 future<segment_manager_impl::rebuild_index_result> segment_manager_impl::rebuild_index(uint64_t segment_count, const index_resolver& resolve) {
