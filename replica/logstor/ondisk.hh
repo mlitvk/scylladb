@@ -72,6 +72,22 @@ enum class segment_kind : uint8_t {
 template <>
 struct field<segment_kind> : enum_field<segment_kind, uint8_t> {};
 
+// record_value_format is the encoding of the record values of a chunk. The chunk header holds the
+// encoding, and the format version does not cover the encoding, so a later release can add an
+// encoding and keep the format version.
+// A reader fails on a chunk of an encoding that it does not know, because it cannot decode the
+// records of such a chunk.
+enum class record_value_format : uint8_t {
+    // The value is a mutation_partition in the IDL serialization (see record_value.cc).
+    mutation_partition = 1,
+};
+
+template <>
+struct field<record_value_format> : enum_field<record_value_format, uint8_t> {};
+
+// current_value_format is the record value format that this code writes.
+static constexpr record_value_format current_value_format = record_value_format::mutation_partition;
+
 template <>
 struct field<segment_sequence> : projected_field<uint64_t, &segment_sequence::value> {};
 
@@ -132,8 +148,8 @@ static_assert(std::is_same_v<api::timestamp_type, int64_t>, "The timestamp must 
 //       +-------------------+----+----+---------+-------------------+-------------------+
 //   16  |    records_size   |      body_crc     | schema_table_size |     segment_id    |
 //       +-------------------+-------------------+-------------------+-------------------+
-//   32  |                                    reserved                                   |
-//       +-----------------------------------------------------------+-------------------+
+//   32  |val |                               reserved                                   |
+//       +----+------------------------------------------------------+-------------------+
 //   48  |                          reserved                         |        crc        |
 //       +-----------------------------------------------------------+-------------------+
 //
@@ -160,9 +176,11 @@ struct chunk_header_common : fixed_layout {
     // segment is from a write to a wrong position or from a wrong file, so a reader fails on such a
     // chunk.
     log_segment_id segment_id;
+    // value_format is the encoding of the record values of the chunk (`val` in the diagram).
+    record_value_format value_format;
     // The writer sets these bytes to zero. A new field uses part of these bytes, so that the header
     // keeps its size.
-    std::array<char, 28> reserved;
+    std::array<char, 27> reserved;
     // crc is the CRC32 of the fields above it and, in a full segment, of chunk_header_full_part.
     // crc must stay the last field, because calculate_chunk_header_crc() covers the serialized
     // bytes before crc.
@@ -310,9 +328,10 @@ struct segment_info {
     bool operator==(const segment_info& other) const noexcept = default;
 };
 
-// chunk_header holds a chunk header in memory. It does not hold the magic, the format version, the
-// reserved bytes and the CRC, because write_chunk_header() writes them, and parse_chunk_header()
-// checks the magic, the version and the CRC and ignores the reserved bytes.
+// chunk_header holds a chunk header in memory, without the fields that write_chunk_header() sets: the
+// magic, the format version, the record value format, the reserved bytes and the CRC.
+// parse_chunk_header() checks the magic, the version and the CRC, and ignores the reserved bytes. A
+// reader of the records checks the record value format (see can_read_value_format()).
 struct chunk_header {
     segment_info segment;
     uint16_t flags;
@@ -333,6 +352,18 @@ constexpr bool can_read_version(uint8_t v) noexcept {
     return v >= min_read_version && v <= current_version;
 }
 
+// Returns true if this code decodes the record values of a chunk of value format `f`.
+constexpr bool can_read_value_format(record_value_format f) noexcept {
+    // The switch has no default, so that the build fails here at a new record value format until this
+    // function handles it. A value from disk that record_value_format does not define goes past the
+    // switch.
+    switch (f) {
+    case record_value_format::mutation_partition:
+        return true;
+    }
+    return false;
+}
+
 // Returns true if `common` has the magic, a valid kind and a version that this code reads. The kind
 // gives the size of the header. This function does not check the CRC, because the CRC also covers
 // the bytes of the header after `common`.
@@ -348,8 +379,8 @@ uint32_t calculate_chunk_header_crc(const chunk_header_common& common, std::span
 // the size that the kind gives, or if the CRC does not match.
 std::optional<chunk_header> parse_chunk_header(const chunk_header_common& common, std::span<const char> rest);
 
-// Writes `ch` in chunk_header_size(ch.kind()) bytes, with the magic, the current format version,
-// zero reserved bytes and the CRC.
+// Writes `ch` in chunk_header_size(ch.kind()) bytes, with the magic, the current format version, the
+// current record value format, zero reserved bytes and the CRC.
 void write_chunk_header(seastar::simple_memory_output_stream& out, const chunk_header& ch);
 
 // Returns the required flags of `ch` that are not in known_chunk_flags (see required_flags). A chunk
