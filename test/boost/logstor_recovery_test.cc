@@ -887,9 +887,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_lifecycle_misuse_is_an_internal_error) {
     });
 }
 
-// The segment manager calculates the number of segments in a file from the configured file size,
-// so recovery refuses a file of another size, and the error tells the user to restore the size.
-SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_rejects_a_file_of_another_size) {
+// Checks that recovery fails when the configuration gives another file size than the manifest, and
+// that the error tells the user to set the file size back.
+// The segment manager calculates the number of segments in a file from the configured file size.
+SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_rejects_a_configuration_of_another_file_size) {
     constexpr size_t segment_size = 128 * 1024;
     const logstor_params written{
         .segment_size = segment_size,
@@ -914,6 +915,6 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_rejects_a_file_of_another_size) {
     auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
     test_recovery_catalog no_tables;
     BOOST_REQUIRE_EXCEPTION(ls.do_recovery(no_tables).get(), std::runtime_error,
-            exception_predicate::message_matches(".*is 2097152 bytes, but the configured file size is 1048576 bytes.*"
-                    "set logstor_file_size_in_mb back to the value that created the files.*"));
+            exception_predicate::message_matches(".*was created with a file size of 2097152 bytes, but the configured file size is 1048576 bytes.*"
+                    "set logstor_file_size_in_mb back to the value that created the store.*"));
 }

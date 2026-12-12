@@ -123,10 +123,16 @@ public:
     enum class component : uint8_t {
         // A data file holds segments and has a file id.
         data,
+        // The manifest of the store of the shard (see store_manifest).
+        manifest,
     };
 
     static file_name data(unsigned shard, file_id_t file_id) noexcept {
         return file_name(shard, component::data, file_id, false);
+    }
+
+    static file_name manifest(unsigned shard) noexcept {
+        return file_name(shard, component::manifest, std::nullopt, false);
     }
 
     // Returns the parsed `name`, or nullopt when `name` is not a logstor file name.
@@ -169,6 +175,8 @@ struct file_manager_config {
     // only the files of this shard, so that the files of all the shards can share the base directory.
     unsigned shard;
     uint64_t file_size;
+    // The file manager only checks the segment size against the manifest of the store.
+    uint64_t segment_size;
     // The file count of the configuration. A new file is allocated only below it. Recovery can
     // find more files, from an earlier, larger configuration.
     uint64_t file_count;
@@ -234,8 +242,11 @@ public:
         recovery(const recovery&) = delete;
         recovery(recovery&&) = delete;
 
-        // Scans the base directory, removes the temporary files of formats that did not finish,
-        // checks that the found files are 0..N-1, and opens them as allocated. Returns N.
+        // Scans the base directory, removes the temporary files of the shard, checks the manifest
+        // of the store, checks that the found files are 0..N-1, and opens them as allocated. Returns N.
+        // When the shard has no data file, writes the manifest of a new store.
+        // Throws std::runtime_error if the shard has data files and either no manifest or a manifest
+        // of another geometry than the configuration.
         future<file_id_t> open_found_files();
 
         // Removes the found files at or above the configured count that hold no used segment, from
@@ -309,6 +320,21 @@ private:
 
     // Fails with an internal error when the recovery is not at the expected step.
     void check_recovery_step(recovery_step expected, std::string_view call) const;
+
+    // Writes the manifest of a new store with the configured geometry, also over a manifest that the
+    // shard already has. The function does not read the old manifest, so a corrupt manifest or a
+    // manifest of another geometry does not fail the start.
+    // The caller must have found no data file of the shard. Such a shard can have a manifest from a
+    // creation of the store that stopped before the first data file, and no segment depends on that
+    // manifest.
+    future<> write_new_manifest();
+
+    // Reads the manifest of the store and checks it against the configuration and the constants of
+    // the code.
+    // Throws std::runtime_error if the shard has no manifest, or a manifest of another geometry than
+    // the configuration or of other alignments than the code.
+    // The caller must have found a data file of the shard.
+    future<> check_manifest();
 
     future<> open_allocated_files();
 
