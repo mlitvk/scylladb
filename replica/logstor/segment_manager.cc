@@ -633,16 +633,7 @@ private:
 
     segment_ref make_segment_ref(log_segment_id seg_id);
 
-    future<seg_ptr> take_segment(write_source src, abort_source* as = nullptr) {
-        if (src != write_source::compaction && _segment_pool.available_segment_count(src) == 0) {
-            _compaction_mgr.notify_segment_wait();
-        }
-        seg_ptr seg = co_await coroutine::try_future(_segment_pool.take(src, as));
-        auto& desc = get_segment_descriptor(seg->id());
-        desc.seq = allocate_segment_seq();
-        seg->set_seq_num(desc.seq);
-        co_return seg;
-    }
+    future<seg_ptr> take_segment(write_source src, abort_source* as = nullptr);
 
     void free_segment(log_segment_id) noexcept;
 
@@ -1255,6 +1246,17 @@ future<seg_ptr> segment_manager_impl::open_segment(log_segment_id seg_id) {
     seg->set_ref(make_segment_ref(seg_id));
     _stats.segments_allocated++;
     co_return std::move(seg);
+}
+
+future<seg_ptr> segment_manager_impl::take_segment(write_source src, abort_source* as) {
+    if (src != write_source::compaction && _segment_pool.available_segment_count(src) == 0) {
+        _compaction_mgr.notify_segment_wait();
+    }
+    seg_ptr seg = co_await coroutine::try_future(_segment_pool.take(src, as));
+    auto& desc = get_segment_descriptor(seg->id());
+    desc.seq = allocate_segment_seq();
+    seg->set_seq_num(desc.seq);
+    co_return seg;
 }
 
 segment_ref segment_manager_impl::make_segment_ref(log_segment_id seg_id) {
