@@ -52,6 +52,11 @@
 #include "utils/phased_barrier.hh"
 #include "utils/small_vector.hh"
 
+// An internal header of the segment manager. It holds segment_manager_impl, to which the public
+// segment_manager of segment_manager.hh forwards its calls, so that more than one source file can
+// define the members of the class. Only the source files of the segment manager include this
+// header.
+
 namespace replica::logstor {
 
 struct separator_task {
