@@ -22,7 +22,9 @@
 
 #include <seastar/core/align.hh>
 #include <seastar/core/aligned_buffer.hh>
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/coroutine.hh>
+#include <seastar/core/fstream.hh>
 #include <seastar/core/gate.hh>
 #include <seastar/core/on_internal_error.hh>
 #include <seastar/core/seastar.hh>
@@ -31,12 +33,16 @@
 #include <seastar/testing/thread_test_case.hh>
 #include <seastar/util/defer.hh>
 
+#include "bytes.hh"
 #include "exceptions/exceptions.hh"
+#include "replica/logstor/manifest.hh"
 #include "replica/logstor/ondisk.hh"
 #include "replica/logstor/segment_file.hh"
 #include "test/lib/eventually.hh"
+#include "test/lib/exception_utils.hh"
 #include "test/lib/tmpdir.hh"
 #include "utils/checked-file-impl.hh"
+#include "utils/crc.hh"
 #include "utils/disk-error-handler.hh"
 #include "utils/error_injection.hh"
 #include "utils/exceptions.hh"
@@ -46,6 +52,7 @@ using namespace replica::logstor;
 namespace {
 
 constexpr uint64_t test_file_size = 256 * 1024;
+constexpr uint64_t configured_segment_size = 128 * 1024;
 
 file_manager_config make_config(const tmpdir& dir, uint64_t file_count, bool format_on_startup, bool sparse_files = true,
         uint64_t file_size = test_file_size) {
@@ -53,6 +60,7 @@ file_manager_config make_config(const tmpdir& dir, uint64_t file_count, bool for
         .base_dir = dir.path(),
         .shard = this_shard_id(),
         .file_size = file_size,
+        .segment_size = configured_segment_size,
         .file_count = file_count,
         .format_sg = default_scheduling_group(),
         .format_on_startup = format_on_startup,
@@ -74,10 +82,35 @@ bool on_disk(const std::filesystem::path& path) {
     return seastar::file_exists(path.string()).get();
 }
 
-void make_file(const std::filesystem::path& path) {
+void make_file(const std::filesystem::path& path, uint64_t size = test_file_size) {
     auto f = seastar::open_file_dma(path.string(), open_flags::rw | open_flags::create | open_flags::truncate).get();
-    f.truncate(test_file_size).get();
+    f.truncate(size).get();
     f.close().get();
+}
+
+std::filesystem::path manifest_path(const tmpdir& dir, unsigned shard = this_shard_id()) {
+    return file_name::manifest(shard).in(dir.path());
+}
+
+// Writes the manifest of a store that the test prepares with make_file(), as the creation of the
+// store does before its first data file.
+void make_manifest(const tmpdir& dir, unsigned shard = this_shard_id()) {
+    write_store_manifest(manifest_path(dir, shard), make_store_manifest(test_file_size, configured_segment_size)).get();
+}
+
+std::vector<char> read_bytes(const std::filesystem::path& path) {
+    auto f = seastar::open_file_dma(path.string(), open_flags::ro).get();
+    auto close = defer([&f] noexcept { f.close().get(); });
+    const auto buf = f.dma_read_bulk<char>(0, f.size().get()).get();
+    return std::vector<char>(buf.begin(), buf.end());
+}
+
+void write_bytes(const std::filesystem::path& path, const std::vector<char>& bytes) {
+    auto f = seastar::open_file_dma(path.string(), open_flags::rw | open_flags::create | open_flags::truncate).get();
+    auto out = seastar::make_file_output_stream(std::move(f)).get();
+    out.write(bytes.data(), bytes.size()).get();
+    out.flush().get();
+    out.close().get();
 }
 
 } // anonymous namespace
@@ -169,8 +202,11 @@ BOOST_AUTO_TEST_CASE(test_segment_geometry_refuses_an_invalid_configuration) {
 SEASTAR_THREAD_TEST_CASE(test_file_name) {
     BOOST_REQUIRE_EQUAL(file_name::data(3, 17).str(), "logstor-3-Data-17.db");
     BOOST_REQUIRE_EQUAL(file_name::data(3, 17).tmp().str(), "logstor-3-Data-17.db.tmp");
+    BOOST_REQUIRE_EQUAL(file_name::manifest(3).str(), "logstor-3-Manifest.db");
+    BOOST_REQUIRE_EQUAL(file_name::manifest(3).tmp().str(), "logstor-3-Manifest.db.tmp");
 
-    for (const auto& name : {file_name::data(0, 0), file_name::data(3, 17), file_name::data(3, 17).tmp()}) {
+    for (const auto& name : {file_name::data(0, 0), file_name::data(3, 17), file_name::data(3, 17).tmp(),
+            file_name::manifest(3), file_name::manifest(3).tmp()}) {
         BOOST_REQUIRE(file_name::parse(name.str()) == name);
     }
     const auto data = file_name::parse("logstor-3-Data-17.db.tmp");
@@ -183,7 +219,8 @@ SEASTAR_THREAD_TEST_CASE(test_file_name) {
     for (std::string_view name : {"", "logstor-3-Data-17", "logstor-3-Data-17.db.tmp.tmp", "logstor-3-Data.db",
             "logstor-3-Data-.db", "logstor-3-Data-1x.db", "logstor-3-Data-017.db", "logstor-03-Data-17.db",
             "logstor--1-Data-17.db", "logstor-3-17-Data.db", "logstor_3-Data-17.db", "ls-3-Data-17.db",
-            "logstor-3-Other-17.db", "logstor-3-Data-18446744073709551616.db", "me-1-big-Data.db"}) {
+            "logstor-3-Other-17.db", "logstor-3-Data-18446744073709551616.db", "me-1-big-Data.db",
+            "logstor-3-Manifest-1.db", "logstor-3-Manifest", "logstor-3-Manifestx.db"}) {
         BOOST_REQUIRE_MESSAGE(!file_name::parse(name), name);
     }
 }
@@ -233,6 +270,7 @@ SEASTAR_THREAD_TEST_CASE(test_file_manager_recovers_a_prepared_directory) {
     auto path = [&] (std::string_view name) { return dir.path() / name; };
     auto name = [] (unsigned shard, file_id_t file_id) { return file_name::data(shard, file_id).str(); };
 
+    make_manifest(dir);
     for (file_id_t file_id = 0; file_id < 4; ++file_id) {
         make_file(path(name(this_shard_id(), file_id)));
     }
@@ -285,6 +323,192 @@ SEASTAR_THREAD_TEST_CASE(test_file_manager_recovers_a_prepared_directory) {
         auto recovery = files.start_recovery();
         BOOST_REQUIRE_THROW(recovery.open_found_files().get(), std::runtime_error);
     }
+}
+
+// Checks that the recovery of a shard with no files creates the manifest of a new store with the
+// configured geometry, before any data file, and that a recovery of the shard with its first data
+// file keeps the store.
+// Also checks that the recovery removes a leftover temporary file of a manifest write.
+SEASTAR_THREAD_TEST_CASE(test_file_manager_creates_the_manifest_of_a_new_store) {
+    tmpdir dir;
+    const auto leftover = file_name::manifest(this_shard_id()).tmp().in(dir.path());
+    make_file(leftover, 7);
+
+    std::optional<store_manifest> created;
+    {
+        file_manager files(make_config(dir, 2, false));
+        auto stop = defer([&files] noexcept { files.stop().get(); });
+        auto recovery = files.start_recovery();
+        BOOST_REQUIRE_EQUAL(recovery.open_found_files().get(), 0);
+        BOOST_REQUIRE(!on_disk(files.file_path(0)));
+        created = read_store_manifest(manifest_path(dir)).get();
+        recovery.retire_unused_files(0).get();
+        recovery.finish().get();
+    }
+    BOOST_REQUIRE(!on_disk(leftover));
+    BOOST_REQUIRE(created);
+    BOOST_REQUIRE_NE(created->store_id, 0u);
+    BOOST_REQUIRE_EQUAL(created->file_size, test_file_size);
+    BOOST_REQUIRE_EQUAL(created->segment_size, configured_segment_size);
+
+    // The stop waited for the format of file 0, which the end of the recovery started.
+    BOOST_REQUIRE(on_disk(file_name::data(this_shard_id(), 0).in(dir.path())));
+    {
+        file_manager files(make_config(dir, 2, false));
+        auto stop = defer([&files] noexcept { files.stop().get(); });
+        recover(files);
+    }
+    BOOST_REQUIRE(read_store_manifest(manifest_path(dir)).get() == created);
+}
+
+// Checks that the recovery fails on data files without a manifest, which are from a release that did
+// not write a manifest, on data files with a manifest of another geometry than the configuration, and
+// on data files with a manifest of other alignments than the code.
+// Also checks that the recovery fails on a data file of another size than the manifest gives.
+SEASTAR_THREAD_TEST_CASE(test_file_manager_refuses_a_store_that_the_manifest_does_not_describe) {
+    auto require_recovery_fails = [] (const tmpdir& dir, file_manager_config cfg, sstring expected) {
+        file_manager files(std::move(cfg));
+        auto stop = defer([&files] noexcept { files.stop().get(); });
+        auto recovery = files.start_recovery();
+        BOOST_REQUIRE_EXCEPTION(recovery.open_found_files().get(), std::runtime_error, exception_predicate::message_contains(expected));
+    };
+
+    {
+        tmpdir dir;
+        make_file(file_name::data(this_shard_id(), 0).in(dir.path()));
+        require_recovery_fails(dir, make_config(dir, 2, false), "have no manifest");
+        BOOST_REQUIRE(!on_disk(manifest_path(dir)));
+    }
+    {
+        tmpdir dir;
+        make_manifest(dir);
+        make_file(file_name::data(this_shard_id(), 0).in(dir.path()));
+        require_recovery_fails(dir, make_config(dir, 2, false, true, 2 * test_file_size),
+                fmt::format("was created with a file size of {} bytes, but the configured file size is {} bytes", test_file_size, 2 * test_file_size));
+        auto cfg = make_config(dir, 2, false);
+        cfg.segment_size = configured_segment_size / 2;
+        require_recovery_fails(dir, cfg,
+                fmt::format("was created with a segment size of {} bytes, but the configured segment size is {} bytes", configured_segment_size, configured_segment_size / 2));
+
+        auto manifest = make_store_manifest(test_file_size, configured_segment_size);
+        manifest.block_alignment = 2 * ondisk::block_alignment;
+        write_store_manifest(manifest_path(dir), manifest).get();
+        require_recovery_fails(dir, make_config(dir, 2, false),
+                fmt::format("was created with a block alignment of {} bytes, but this release uses a block alignment of {} bytes", 2 * ondisk::block_alignment, ondisk::block_alignment));
+        manifest = make_store_manifest(test_file_size, configured_segment_size);
+        manifest.record_alignment = 2 * ondisk::record_alignment;
+        write_store_manifest(manifest_path(dir), manifest).get();
+        require_recovery_fails(dir, make_config(dir, 2, false),
+                fmt::format("was created with a record alignment of {} bytes, but this release uses a record alignment of {} bytes", 2 * ondisk::record_alignment, ondisk::record_alignment));
+    }
+    {
+        tmpdir dir;
+        make_manifest(dir);
+        make_file(file_name::data(this_shard_id(), 0).in(dir.path()), 2 * test_file_size);
+        require_recovery_fails(dir, make_config(dir, 2, false),
+                fmt::format("is {} bytes, but the file size of its store is {} bytes", 2 * test_file_size, test_file_size));
+    }
+}
+
+// Checks that the recovery of a shard that has a manifest and no data file creates a new store with
+// the configured geometry, also when the manifest has another geometry or is corrupt.
+// Such a manifest is from a creation that stopped before its first data file, so no segment depends
+// on the manifest.
+SEASTAR_THREAD_TEST_CASE(test_file_manager_creates_a_new_store_when_the_shard_has_no_data_file) {
+    tmpdir dir;
+    // The recovery stops after open_found_files(), so that no data file is formatted.
+    auto require_new_store = [&dir] (file_manager_config cfg) {
+        {
+            file_manager files(cfg);
+            auto stop = defer([&files] noexcept { files.stop().get(); });
+            auto recovery = files.start_recovery();
+            BOOST_REQUIRE_EQUAL(recovery.open_found_files().get(), 0);
+        }
+        const auto manifest = read_store_manifest(manifest_path(dir)).get();
+        BOOST_REQUIRE(manifest);
+        BOOST_REQUIRE_EQUAL(manifest->file_size, cfg.file_size);
+        BOOST_REQUIRE_EQUAL(manifest->segment_size, cfg.segment_size);
+    };
+
+    make_manifest(dir);
+    require_new_store(make_config(dir, 2, false, true, 2 * test_file_size));
+
+    auto cfg = make_config(dir, 2, false);
+    cfg.segment_size = configured_segment_size / 2;
+    require_new_store(cfg);
+
+    auto corrupt = read_bytes(manifest_path(dir));
+    corrupt[10] ^= 0x01;
+    write_bytes(manifest_path(dir), corrupt);
+    require_new_store(make_config(dir, 2, false));
+}
+
+// Checks the exact bytes of a manifest file, and that read_store_manifest() reads back what
+// write_store_manifest() wrote.
+SEASTAR_THREAD_TEST_CASE(test_store_manifest_layout) {
+    tmpdir dir;
+    const auto manifest = store_manifest{
+        .store_id = 0x0102030405060708,
+        .version = ondisk::current_version,
+        .file_size = 0x1112131415161718,
+        .segment_size = 0x21222324,
+        .block_alignment = 0x31323334,
+        .record_alignment = 0x41424344,
+    };
+    write_store_manifest(manifest_path(dir), manifest).get();
+    BOOST_REQUIRE(read_store_manifest(manifest_path(dir)).get() == manifest);
+
+    const auto bytes = read_bytes(manifest_path(dir));
+    BOOST_REQUIRE_EQUAL(bytes.size(), 64u);
+    const auto hex = to_hex(bytes_view(reinterpret_cast<const int8_t*>(bytes.data()), bytes.size()));
+    // The comparison leaves out the CRC, which is the last 4 bytes. The next test checks that the read
+    // checks the CRC.
+    BOOST_REQUIRE_EQUAL(hex.substr(0, 120), sstring(
+            "4d53474c" "01" "000000" "0807060504030201"
+            "1817161514131211" "24232221" "34333231"
+            "44434241" "00000000" "0000000000000000"
+            "000000000000000000000000"));
+}
+
+// Checks that read_store_manifest() fails on a manifest that is corrupt or that has another format
+// version, and that it reads a manifest with reserved bytes that are not zero, because a later
+// release can use them.
+SEASTAR_THREAD_TEST_CASE(test_store_manifest_rejects_a_manifest_that_this_release_cannot_read) {
+    tmpdir dir;
+    write_store_manifest(manifest_path(dir), make_store_manifest(test_file_size, configured_segment_size)).get();
+    const auto good = read_bytes(manifest_path(dir));
+
+    // Changes the byte at `offset` and writes the file with a valid CRC, so that only the change can
+    // fail the read.
+    auto read_with_byte = [&] (size_t offset, char value) {
+        auto bytes = good;
+        bytes[offset] = value;
+        utils::crc32 crc;
+        crc.process(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size() - 4);
+        write_le<uint32_t>(bytes.data() + bytes.size() - 4, crc.get());
+        write_bytes(manifest_path(dir), bytes);
+        return read_store_manifest(manifest_path(dir)).get();
+    };
+    auto require_read_fails = [&] (sstring expected) {
+        BOOST_REQUIRE_EXCEPTION(read_store_manifest(manifest_path(dir)).get(), std::runtime_error, exception_predicate::message_contains(expected));
+    };
+
+    // The format version is the byte at offset 4.
+    BOOST_REQUIRE_EXCEPTION(read_with_byte(4, ondisk::current_version + 1), std::runtime_error, exception_predicate::message_contains("has format version"));
+    BOOST_REQUIRE(read_with_byte(40, 1));
+
+    auto corrupt = good;
+    corrupt[10] ^= 0x01;
+    write_bytes(manifest_path(dir), corrupt);
+    require_read_fails("crc");
+
+    corrupt = good;
+    corrupt[0] ^= 0x01;
+    write_bytes(manifest_path(dir), corrupt);
+    require_read_fails("magic");
+
+    write_bytes(manifest_path(dir), std::vector<char>(good.begin(), good.begin() + 40));
+    require_read_fails("size 40");
 }
 
 // Checks that two file managers of different shards share the base directory, and that each file
@@ -351,6 +575,7 @@ SEASTAR_THREAD_TEST_CASE(test_file_manager_formats_the_missing_files_on_startup)
     tmpdir dir;
     file_manager files(make_config(dir, 3, true));
     auto stop = defer([&files] noexcept { files.stop().get(); });
+    make_manifest(dir);
     make_file(files.file_path(0));
 
     BOOST_REQUIRE_EQUAL(recover(files, 1), 1);
@@ -368,6 +593,7 @@ SEASTAR_THREAD_TEST_CASE(test_file_manager_recovered_files_are_writable) {
     tmpdir dir;
     file_manager files(make_config(dir, 2, false));
     auto stop = defer([&files] noexcept { files.stop().get(); });
+    make_manifest(dir);
     make_file(files.file_path(0));
     BOOST_REQUIRE_EQUAL(recover(files, 1), 1);
 
@@ -401,6 +627,7 @@ SEASTAR_THREAD_TEST_CASE(test_file_manager_allocates_no_file_above_a_smaller_con
         tmpdir dir;
         file_manager files(make_config(dir, 2, false));
         auto stop = defer([&files] noexcept { files.stop().get(); });
+        make_manifest(dir);
         for (file_id_t file_id = 0; file_id < 4; ++file_id) {
             make_file(files.file_path(file_id));
         }

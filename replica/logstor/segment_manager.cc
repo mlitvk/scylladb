@@ -917,6 +917,7 @@ static file_manager_config make_file_manager_config(const segment_manager_config
         .base_dir = config.base_dir,
         .shard = this_shard_id(),
         .file_size = config.file_size,
+        .segment_size = config.segment_size,
         .file_count = geometry.file_count(),
         // The format of a file is background work of the store, not of a write.
         .format_sg = config.compaction_sg,

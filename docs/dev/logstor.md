@@ -241,6 +241,13 @@ Each shard keeps its segments in large files (default 32MB), named
 `logstor-{shard}-Data-{file_id}.db`. A file holds a fixed number of segments, and logstor
 pre-formats the file (fills it with zeros) before use.
 
+Each shard also has a manifest, `logstor-{shard}-Manifest.db`, which identifies the store of the
+shard and records the properties of the store that the files do not show, for example the geometry
+of the files. Logstor writes the manifest when it creates the store, and recovery checks the
+configuration against it, so that a start with a configuration that does not match the files fails
+and does not read the segments at wrong positions. The layout is in
+[replica/logstor/manifest.cc](../../replica/logstor/manifest.cc).
+
 ### Segments
 
 A segment is a fixed-size region of a file (default 128KB), and it is the unit of space that
