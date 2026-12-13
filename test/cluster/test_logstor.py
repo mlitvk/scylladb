@@ -1283,6 +1283,57 @@ async def test_tablet_split_and_merge(manager: ScyllaClusterManager):
 
         await check()
 
+@pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
+async def test_writes_continue_while_tablet_merge_completes(manager: ScyllaClusterManager):
+    """
+    After a tablet merge, the writes of the merged tablet go to the new compaction group before
+    the merge completion fiber moves the segments of the merging groups into it. The test holds
+    the fiber and overwrites a few keys of the merged tablet many times, so the store fills up
+    unless the logstor compaction frees the dead records of the new group while the fiber waits.
+    """
+    cmdline = ['--logger-log-level', 'table=debug', '--smp=1']
+    cfg = {
+        'tablet_load_stats_refresh_interval_in_seconds': 1,
+    }
+    server = await manager.server_add(cmdline=cmdline, config=cfg)
+    cql = manager.get_cql()
+
+    async def tablet_count_is(count: int):
+        async def check():
+            if await get_tablet_count(manager, server, ks, 'test') == count:
+                return True
+        await wait_for(check, time.time() + 60)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 1}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v blob) WITH storage_engine = 'logstor' AND tablets = {{'min_tablet_count': 2}}")
+        await tablet_count_is(2)
+
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        keys = range(4)
+        for pk in keys:
+            await cql.run_async(insert, [pk, random.randbytes(30 * 1024)])
+
+        await manager.api.enable_injection(server.ip_addr, "merge_completion_fiber", one_shot=True)
+        await cql.run_async(f"ALTER TABLE {ks}.test WITH tablets = {{'min_tablet_count': 1}}")
+
+        await tablet_count_is(1)
+        await manager.api.wait_for_injection_enter(server.ip_addr, "merge_completion_fiber")
+
+        try:
+            # The store of the node has 64 segments of 128 KiB, and 16 of them are for compaction
+            # only. A segment holds 4 records of 30 KiB, so the 240 overwrites take about 60
+            # segments for their records in the new group, and more for their mixed copies.
+            # Without compaction of the new group, the writes wait for free segments and time out.
+            values = {}
+            for _ in range(60):
+                values = {pk: random.randbytes(30 * 1024) for pk in keys}
+                await asyncio.gather(*[cql.run_async(insert, [pk, v]) for pk, v in values.items()])
+        finally:
+            await manager.api.message_injection(server.ip_addr, "merge_completion_fiber")
+
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test")
+        assert {row.pk: row.v for row in rows} == values
+
 async def test_tablet_migration(manager: ScyllaClusterManager):
     """
     Test tablet migration
