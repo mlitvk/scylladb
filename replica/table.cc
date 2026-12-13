@@ -926,7 +926,6 @@ class tablet_storage_group_manager final : public storage_group_manager {
     std::optional<utils::phased_barrier::operation> _pending_merge_fiber_work;
     // Holds compaction reenabler which disables compaction temporarily during tablet merge
     std::vector<background_merge_guard> _compaction_reenablers_for_merging;
-    std::vector<logstor::compaction_reenabler> _compaction_reenablers_for_logstor_merging;
 private:
     const schema_ptr& schema() const {
         return _t.schema();
@@ -3044,7 +3043,12 @@ compaction_group::merge_logstor_segments_from(compaction_group& group) {
     if (!_t.uses_logstor()) {
         co_return;
     }
+    // The permit keeps the move apart from table::take_logstor_snapshot(), which walks this group
+    // and then `group`.
     auto permit = co_await _t.get_sstable_list_permit();
+    // The disable is a precaution, because merge() only appends to the set of this group between
+    // its yields.
+    auto compaction_disabled = co_await get_logstor_compaction_manager().disable_compaction(as_logstor_group());
     co_await logstor_segments().merge(group.logstor_segments());
 }
 
@@ -4398,7 +4402,6 @@ future<> tablet_storage_group_manager::merge_completion_fiber() {
             auto cf_name = schema()->cf_name();
             // Enable compaction after merge is done.
             auto cres = std::exchange(_compaction_reenablers_for_merging, {});
-            auto logstor_cres = std::exchange(_compaction_reenablers_for_logstor_merging, {});
             co_await for_each_storage_group_gently([ks_name, cf_name] (storage_group& sg) -> future<> {
                 auto main_group = sg.main_compaction_group();
                 tlogger.debug("Merge compaction groups for table={}.{} group_id={} range={} started",
@@ -4463,10 +4466,9 @@ void tablet_storage_group_manager::handle_tablet_merge_completion(locator::effec
             auto cre = _t.get_compaction_manager().stop_and_disable_compaction_no_wait(*view, "tablet merging");
             _compaction_reenablers_for_merging.push_back(background_merge_guard{std::move(cre), old_erm});
         }
-        if (_t.uses_logstor()) {
-            _compaction_reenablers_for_logstor_merging.push_back(
-                    _t.get_logstor_compaction_manager().disable_compaction_no_wait(new_sg->main_compaction_group()->as_logstor_group()));
-        }
+        // The logstor compaction of the new group stays enabled, because the writes of the merged
+        // tablet go to the group from now on and need the compaction to free space, and the merge
+        // completion fiber can wait for these writes. merge_logstor_segments_from() disables it.
     };
 
     auto seal_new_group = [&] {
