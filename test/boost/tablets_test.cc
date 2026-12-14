@@ -24,6 +24,7 @@
 #include <seastar/testing/thread_test_case.hh>
 #include <seastar/testing/on_internal_error.hh>
 #include <seastar/core/metrics_api.hh>
+#include <seastar/util/later.hh>
 #include "test/lib/cql_test_env.hh"
 #include "test/lib/cql_assertions.hh"
 #include "message/messaging_service.hh"
@@ -7668,6 +7669,138 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_split_after_revoked_split_decision) {
     }, std::move(cfg)).get();
 }
 #endif // SCYLLA_ENABLE_ERROR_INJECTION
+
+#ifdef SCYLLA_ENABLE_ERROR_INJECTION
+// A split compaction of a logstor table that runs while the compaction of its group is disabled,
+// with the split in its wait.
+struct logstor_split_in_wait {
+    std::vector<logstor::compaction_reenabler> compaction_disabled;
+    future<> split;
+};
+
+static constexpr std::string_view logstor_split_wait_injection = "logstor_compaction_job_waits_while_disabled";
+
+// Disables the logstor compaction of each group of the table, starts a split of the table and
+// returns when the split waits for the compaction to be enabled again.
+// Fails the test if the split ends before it waits.
+static future<logstor_split_in_wait> start_logstor_split_in_wait(replica::table& table) {
+    logstor_split_in_wait result{.split = make_ready_future<>()};
+    co_await table.parallel_foreach_logstor_compaction_group([&] (replica::compaction_group& cg) -> future<> {
+        result.compaction_disabled.push_back(co_await table.get_logstor_compaction_manager().disable_compaction(cg.as_logstor_group()));
+    });
+    BOOST_REQUIRE(!result.compaction_disabled.empty());
+
+    auto& injector = utils::get_local_injector();
+    injector.enable(logstor_split_wait_injection);
+    result.split = table.split_all_storage_groups(tasks::make_empty_task_info()).discard_result();
+    while (!result.split.available() && injector.enter_count(logstor_split_wait_injection) == 0) {
+        co_await seastar::yield();
+    }
+    injector.disable(logstor_split_wait_injection);
+    if (result.split.available()) {
+        // Rethrows the error of a split that failed.
+        co_await std::move(result.split);
+        BOOST_FAIL("The split ended while the logstor compaction of its group was disabled");
+    }
+    co_return result;
+}
+
+static void make_logstor_table_for_split(cql_test_env& e) {
+    e.execute_cql("CREATE TABLE cf (pk int PRIMARY KEY, v int) WITH storage_engine = 'logstor'").get();
+    for (int pk = 0; pk < 100; ++pk) {
+        e.execute_cql(format("INSERT INTO cf (pk, v) VALUES ({}, 0)", pk)).get();
+    }
+    e.db().invoke_on_all([] (replica::database& db) {
+        return db.find_column_family("ks", "cf").flush();
+    }).get();
+}
+
+// Gives the table ks.cf a split decision, which wakes the split monitor of the replica. The split
+// monitor then splits the storage groups of the table.
+// A split request moves data to both sides only under a split decision. With no decision, it
+// puts every token of a tablet on one side.
+static void decide_split_of_table(cql_test_env& e) {
+    auto table = e.local_db().find_column_family("ks", "cf").schema()->id();
+    e.execute_cql("ALTER TABLE ks.cf WITH tablets = {'min_tablet_count': '2'}").get();
+    auto& stm = e.shared_token_metadata().local();
+    shared_load_stats load_stats;
+    stm.get()->get_topology().for_each_node([&] (const locator::node& node) {
+        load_stats.set_capacity(node.host_id(), service::default_target_tablet_size * node.get_shard_count());
+    });
+    load_stats.set_tablet_sizes(stm.get(), table, service::default_target_tablet_size);
+    apply_resize_decisions(e, load_stats);
+    BOOST_REQUIRE(stm.get()->tablets().get_tablet_map(table).needs_split());
+}
+
+// Gives the table ks.cf a split decision while the split monitor waits in an injection, so that
+// only the test starts a split of the table.
+// The split monitor continues when the returned action is destroyed.
+[[nodiscard]] static auto decide_split_and_hold_split_monitor(cql_test_env& e) {
+    static constexpr std::string_view split_monitor_wait_injection = "tablet_split_monitor_wait";
+    auto& injector = utils::get_local_injector();
+    injector.enable(split_monitor_wait_injection);
+    auto release_split_monitor = seastar::defer([&injector] noexcept {
+        injector.disable(split_monitor_wait_injection);
+    });
+    decide_split_of_table(e);
+    return release_split_monitor;
+}
+
+static cql_test_config logstor_split_test_config() {
+    auto cfg = tablet_cql_test_config();
+    cfg.initial_tablets = 1;
+    cfg.db_config->experimental_features({db::experimental_features_t::feature::LOGSTOR});
+    cfg.db_config->logstor_disk_size_in_mb(20);
+    cfg.db_config->logstor_file_size_in_mb(1);
+    return cfg;
+}
+
+// A split compaction of a logstor group must wait while something keeps the compaction of the
+// group disabled, for example the segment snapshot of a migration of the tablet, and then split
+// the group.
+SEASTAR_THREAD_TEST_CASE(test_logstor_split_waits_while_compaction_is_disabled) {
+    do_with_cql_env_thread([] (cql_test_env& e) {
+        make_logstor_table_for_split(e);
+        auto split_monitor_held = decide_split_and_hold_split_monitor(e);
+
+        const auto split_shards = e.db().map_reduce0([] (replica::database& db) -> future<int> {
+            auto& table = db.find_column_family("ks", "cf");
+            if (table.get_stats().tablet_count == 0) {
+                co_return 0;
+            }
+            auto split = co_await start_logstor_split_in_wait(table);
+            split.compaction_disabled.clear();
+            co_await std::move(split.split);
+            BOOST_REQUIRE(table.all_storage_groups_split());
+            co_return 1;
+        }, 0, std::plus<int>()).get();
+        BOOST_REQUIRE_EQUAL(split_shards, 1);
+    }, logstor_split_test_config()).get();
+}
+
+// The cleanup of a tablet stops its compaction groups, and the stop waits for a split of the
+// group. A split that waits while the compaction of the group is disabled must end at the stop,
+// so that the cleanup does not also wait for the holder of the disable.
+SEASTAR_THREAD_TEST_CASE(test_logstor_tablet_cleanup_ends_a_split_that_waits_while_compaction_is_disabled) {
+    do_with_cql_env_thread([] (cql_test_env& e) {
+        make_logstor_table_for_split(e);
+        auto split_monitor_held = decide_split_and_hold_split_monitor(e);
+
+        const auto cleanup_shards = e.db().map_reduce0([&e] (replica::database& db) -> future<int> {
+            auto& table = db.find_column_family("ks", "cf");
+            if (table.get_stats().tablet_count == 0) {
+                co_return 0;
+            }
+            auto split = co_await start_logstor_split_in_wait(table);
+            co_await table.cleanup_tablet(db, e.get_system_keyspace().local(), locator::tablet_id(0));
+            co_await std::move(split.split);
+            BOOST_REQUIRE_EQUAL(table.logstor_segment_count(), 0);
+            co_return 1;
+        }, 0, std::plus<int>()).get();
+        BOOST_REQUIRE_EQUAL(cleanup_shards, 1);
+    }, logstor_split_test_config()).get();
+}
+#endif
 
 // Compaction groups created after the table was started must contribute to the
 // compaction backlog.
