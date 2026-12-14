@@ -18,6 +18,7 @@
 #include "utils/error_injection.hh"
 #include "utils/pretty_printers.hh"
 #include "replica/compaction_group.hh"
+#include "replica/logstor/compaction.hh"
 
 using namespace std::chrono_literals;
 
@@ -343,28 +344,52 @@ future<> run_keyspace_tasks(replica::database& db, std::vector<keyspace_tasks_in
     }
 }
 
-static future<uint64_t> get_table_task_workload(replica::database& db, std::string keyspace, const table_info& ti) {
+// Says if a workload counts the segments of the logstor tables. Only the workload of the global
+// major compaction task counts them, because the other major compaction tasks of a logstor table
+// take their total from their children, see takes_total_from_children().
+using with_logstor_segments = bool_class<struct with_logstor_segments_tag>;
+
+static future<uint64_t> get_table_task_workload(replica::database& db, std::string keyspace, const table_info& ti,
+        with_logstor_segments logstor = with_logstor_segments::no) {
     uint64_t bytes = 0;
-    co_await run_on_table("find_compaction_task_progress", db, keyspace, ti, [&bytes] (replica::table& t) -> future<> {
+    co_await run_on_table("find_compaction_task_progress", db, keyspace, ti, [&bytes, logstor] (replica::table& t) -> future<> {
         co_await t.parallel_foreach_compaction_group_view(coroutine::lambda([&bytes, &t] (compaction::compaction_group_view& view) -> future<> {
             bytes += co_await t.get_compaction_manager().get_candidates_size(view);
         }));
+        if (logstor) {
+            bytes += t.logstor_disk_space_used();
+        }
     });
     co_return bytes;
 }
 
-static future<uint64_t> get_shard_task_workload(replica::database& db, std::string keyspace, const std::vector<table_info>& tables) {
+static future<uint64_t> get_shard_task_workload(replica::database& db, std::string keyspace, const std::vector<table_info>& tables,
+        with_logstor_segments logstor = with_logstor_segments::no) {
     uint64_t bytes = 0;
     for (const auto& ti : tables) {
-        bytes += co_await get_table_task_workload(db, keyspace, ti);
+        bytes += co_await get_table_task_workload(db, keyspace, ti, logstor);
     }
     co_return bytes;
 }
 
-static future<uint64_t> get_keyspace_task_workload(sharded<replica::database>& db, std::string keyspace, const std::vector<table_info>& tables) {
-    return db.map_reduce0([keyspace = std::move(keyspace), &tables] (replica::database& local_db) {
-        return get_shard_task_workload(local_db, keyspace, tables);
+static future<uint64_t> get_keyspace_task_workload(sharded<replica::database>& db, std::string keyspace, const std::vector<table_info>& tables,
+        with_logstor_segments logstor = with_logstor_segments::no) {
+    return db.map_reduce0([keyspace = std::move(keyspace), &tables, logstor] (replica::database& local_db) {
+        return get_shard_task_workload(local_db, keyspace, tables, logstor);
     }, uint64_t{0}, std::plus<uint64_t>{});
+}
+
+static bool is_logstor_table(const replica::database& db, const table_info& ti) {
+    auto t = db.get_tables_metadata().get_table_if_exists(ti.id);
+    return t && t->uses_logstor();
+}
+
+// Says if a major compaction task of the tables gets no workload function. The total of such a task
+// is then the sum of the totals of its children. The major compaction of a logstor table counts its
+// segments when it reads its cutoff, which is the exact total, and a workload that the task reads
+// before or after that is not exact.
+static bool takes_total_from_children(const replica::database& db, const std::vector<table_info>& tables) {
+    return std::ranges::any_of(tables, [&db] (const table_info& ti) { return is_logstor_table(db, ti); });
 }
 
 static std::vector<table_info> get_table_infos(const replica::database& db, const std::string& keyspace, const std::vector<sstring>& column_families) {
@@ -436,7 +461,7 @@ static future<std::optional<double>> get_global_major_compaction_workload(sharde
     uint64_t bytes = 0;
     auto tables_by_keyspace = get_tables_by_keyspace(db.local());
     for (const auto& [ks, table_infos] : tables_by_keyspace) {
-        bytes += co_await get_keyspace_task_workload(db, ks, table_infos);
+        bytes += co_await get_keyspace_task_workload(db, ks, table_infos, with_logstor_segments::yes);
     }
     co_return bytes;
 }
@@ -495,10 +520,12 @@ future<tasks::task_manager::task_ptr> task_manager_module::start_major_keyspace_
                 .set_progress_units("bytes")
                 .set_parent_info(parent_info)
                 .set_is_abortable(tasks::is_abortable{!parent_info})
-                .set_is_user_task(tasks::is_user_task{!parent_info})
-                .set_workload_fn([&db, keyspace, tables] () -> future<std::optional<double>> {
-                    co_return co_await get_keyspace_task_workload(db, keyspace, *tables);
-                });
+                .set_is_user_task(tasks::is_user_task{!parent_info});
+    if (!takes_total_from_children(db.local(), *tables)) {
+        task_builder.set_workload_fn([&db, keyspace, tables] () -> future<std::optional<double>> {
+            co_return co_await get_keyspace_task_workload(db, keyspace, *tables);
+        });
+    }
     if (!parent_info) {
         task_builder.set_sequence_number(new_sequence_number());
     }
@@ -529,22 +556,44 @@ future<tasks::task_manager::task_ptr> task_manager_module::start_shard_major_com
     task_builder.set_scope("shard")
                 .set_keyspace(keyspace)
                 .set_progress_units("bytes")
-                .set_parent_info(parent_info)
-                .set_workload_fn([&db, keyspace, tables] () -> future<std::optional<double>> {
-                    co_return co_await get_shard_task_workload(db, keyspace, *tables);
-                });
+                .set_parent_info(parent_info);
+    if (!takes_total_from_children(db, *tables)) {
+        task_builder.set_workload_fn([&db, keyspace, tables] () -> future<std::optional<double>> {
+            co_return co_await get_shard_task_workload(db, keyspace, *tables);
+        });
+    }
     return std::move(task_builder).build([this, &db, keyspace = std::move(keyspace), tables, fm, consider_only_existing_data] (tasks::task_manager::task::impl& self) {
         return run_shard_major_compaction(*this, db, keyspace, tables, fm, consider_only_existing_data, self.info());
     });
 }
 
-static future<> run_table_major_compaction(replica::database& db, std::string keyspace, lw_shared_ptr<table_info> ti, compaction_turn& turn, flush_mode fm, bool consider_only_existing_data, tasks::task_info task_info) {
+// Returns the progress of the major compaction of a logstor table on this shard, in bytes of
+// segments. Before the cutoff, the total is the space of the segments of the table now, and nothing
+// is done.
+static tasks::task_manager::task::progress get_logstor_table_progress(const replica::database& db, const table_info& ti,
+        const replica::logstor::major_compaction_progress& progress) {
+    const auto total = progress.total_bytes();
+    if (!total) {
+        auto t = db.get_tables_metadata().get_table_if_exists(ti.id);
+        return {.completed = 0, .total = double(t ? t->logstor_disk_space_used() : 0)};
+    }
+    return {.completed = double(progress.completed_bytes()), .total = double(*total)};
+}
+
+static future<> run_table_major_compaction(replica::database& db, std::string keyspace, lw_shared_ptr<table_info> ti, compaction_turn& turn, flush_mode fm, bool consider_only_existing_data,
+        lw_shared_ptr<replica::logstor::major_compaction_progress> logstor_progress, tasks::task_manager::task::impl& self) {
+    const auto task_info = self.info();
     co_await wait_for_your_turn(turn.cv, turn.current_task, task_info.get_id());
     // already_flushed only says that the database-wide flush is done; this table is still
     // flushed here, right before its compaction, so that the compaction's input set is as
     // complete as it is on any other path.
     replica::table::do_flush do_flush(fm != flush_mode::skip);
-    co_await run_on_table("force_keyspace_compaction", db, keyspace, *ti, [task_info, do_flush, consider_only_existing_data] (replica::table& t) {
+    co_await run_on_table("force_keyspace_compaction", db, keyspace, *ti, [&] (replica::table& t) {
+        if (t.uses_logstor()) {
+            // A logstor table has no sstables. Its major compaction has no child tasks, so it
+            // takes the abort source of this task.
+            return t.major_compact_logstor(do_flush, self.get_abort_source(), *logstor_progress);
+        }
         return t.compact_all_sstables(task_info, do_flush, consider_only_existing_data);
     });
 
@@ -555,17 +604,25 @@ static future<> run_table_major_compaction(replica::database& db, std::string ke
 
 future<tasks::task_manager::task_ptr> task_manager_module::start_table_major_compaction(replica::database& db, std::string keyspace, const table_info& info, compaction_turn& turn, flush_mode fm, bool consider_only_existing_data, tasks::task_info parent_info) {
     auto ti = make_lw_shared<table_info>(info);
+    auto logstor_progress = make_lw_shared<replica::logstor::major_compaction_progress>();
     tasks::task_manager::task_builder task_builder{shared_from_this(), major_compaction_task_type};
     task_builder.set_scope("table")
                 .set_keyspace(keyspace)
                 .set_table(ti->name)
                 .set_progress_units("bytes")
-                .set_parent_info(parent_info)
-                .set_workload_fn([&db, keyspace, ti] () -> future<std::optional<double>> {
-                    co_return co_await get_table_task_workload(db, keyspace, *ti);
-                });
-    return std::move(task_builder).build([&db, keyspace = std::move(keyspace), ti, &turn, fm, consider_only_existing_data] (tasks::task_manager::task::impl& self) {
-        return run_table_major_compaction(db, keyspace, ti, turn, fm, consider_only_existing_data, self.info());
+                .set_parent_info(parent_info);
+    if (is_logstor_table(db, *ti)) {
+        // The major compaction of a logstor table has no child tasks to take its progress from.
+        task_builder.set_progress_fn([&db, ti, logstor_progress] (const tasks::task_manager::task::impl&) {
+            return make_ready_future<tasks::task_manager::task::progress>(get_logstor_table_progress(db, *ti, *logstor_progress));
+        });
+    } else {
+        task_builder.set_workload_fn([&db, keyspace, ti] () -> future<std::optional<double>> {
+            co_return co_await get_table_task_workload(db, keyspace, *ti);
+        });
+    }
+    return std::move(task_builder).build([&db, keyspace = std::move(keyspace), ti, &turn, fm, consider_only_existing_data, logstor_progress] (tasks::task_manager::task::impl& self) {
+        return run_table_major_compaction(db, keyspace, ti, turn, fm, consider_only_existing_data, logstor_progress, self);
     });
 }
 

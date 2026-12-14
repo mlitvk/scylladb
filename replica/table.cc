@@ -3315,6 +3315,40 @@ table::compact_all_sstables(tasks::task_info info, do_flush do_flush, bool consi
     });
 }
 
+future<> table::major_compact_logstor(do_flush do_flush, abort_source& as, logstor::major_compaction_progress& progress) {
+    // Gives a major compaction the compaction groups of this table on this shard.
+    class table_logstor_groups final : public logstor::table_groups {
+        table& _t;
+
+    public:
+        explicit table_logstor_groups(table& t) noexcept
+            : _t(t)
+        {}
+
+        sstring table_name() const override {
+            return fmt::format("{}.{}", _t.schema()->ks_name(), _t.schema()->cf_name());
+        }
+
+        // Walks the storage groups and not the compaction groups of the table, because
+        // table::for_each_compaction_group() skips a stopped group, and a stopped group keeps its
+        // segments until a tablet merge moves them or a tablet cleanup frees them.
+        void for_each_group(noncopyable_function<void (logstor::logstor_group&)> fn) override {
+            _t.async_gate().check();
+            _t._sg_manager->for_each_storage_group([&fn] (size_t, storage_group& sg) {
+                sg.for_each_compaction_group([&fn] (const compaction_group_ptr& cg) {
+                    fn(cg->as_logstor_group());
+                });
+            });
+        }
+    };
+
+    if (do_flush) {
+        co_await flush();
+    }
+    table_logstor_groups groups(*this);
+    co_await get_logstor_compaction_manager().major_compact(groups, as, progress);
+}
+
 void table::start_compaction() {
     set_compaction_strategy(_schema->compaction_strategy());
 }
