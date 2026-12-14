@@ -1433,6 +1433,10 @@ future<> storage_group::split(compaction::compaction_type_options::split opt, ta
     if (set_split_mode()) {
         co_return;
     }
+    // set_split_mode() made no split-ready groups, so a split has no group to move the data to.
+    if (!splitting_mode()) {
+        co_return;
+    }
     co_await utils::get_local_injector().inject("delay_split_compaction", 5s);
 
     if (split_unready_groups_are_empty()) {
