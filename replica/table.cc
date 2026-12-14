@@ -3933,6 +3933,11 @@ future<> compaction_group::stop(sstring reason) noexcept {
     // this group is being stopped, aborting the currently registered task merely lets
     // them start a new one for the next view, and the gate never drains.
     auto closed_gate_fut = _async_gate.close();
+    if (_t.uses_logstor()) {
+        // A split compaction of the group holds the gate, and it can wait while the logstor
+        // compaction of the group is disabled, so end that wait before the wait for the gate.
+        get_logstor_compaction_manager().begin_remove(as_logstor_group());
+    }
     for (auto view : all_views()) {
         co_await _t._compaction_manager.stop_ongoing_compactions(reason, view);
     }

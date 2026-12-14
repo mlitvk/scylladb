@@ -153,6 +153,8 @@ private:
         shared_future<> completion{make_ready_future<>()};
         abort_source as;
         int compaction_disabled_counter{0};
+        // Set when the removal of the group starts, see begin_remove().
+        bool removing{false};
 
         bool running() const noexcept {
             return !completion.available();
@@ -161,6 +163,10 @@ private:
 
     using group_compaction_state_map = absl::flat_hash_map<logstor_group*, std::unique_ptr<group_compaction_state>>;
     group_compaction_state_map _groups;
+    // Signaled when the compaction of a group is enabled again, when the removal of a group
+    // starts, and at stop. A job that waits while the compaction of its group is disabled waits
+    // on it, and then checks its group again.
+    condition_variable _compaction_enabled;
 
     schema_table_size_estimator _schema_table_sizes;
 
@@ -210,6 +216,7 @@ public:
     void submit(logstor_group&) override;
     void on_automatic_compaction_enabled() noexcept override;
     future<> stop_ongoing_compactions(logstor_group&) override;
+    void begin_remove(logstor_group&) noexcept override;
     future<> remove(logstor_group&) override;
     future<compaction_reenabler> disable_compaction(logstor_group&) override;
     compaction_reenabler disable_compaction_no_wait(logstor_group&) override;
@@ -238,7 +245,13 @@ private:
     bool can_start(const logstor_group*) const noexcept override;
     compaction_driver::shard_sample sample() const noexcept override;
 
-    future<> submit_group_compaction(logstor_group&, std::function<future<>(group_compaction_state&)>, scheduling_group);
+    using wait_while_disabled = bool_class<class wait_while_disabled_tag>;
+    // Runs `op` on the group when no other compaction of the group runs.
+    // With `wait_while_disabled`, the job waits while the compaction of the group is disabled, and
+    // it returns without running `op` when the removal of the group starts during that wait.
+    // Without it, the job fails at once while the compaction of the group is disabled.
+    future<> submit_group_compaction(logstor_group&, std::function<future<>(group_compaction_state&)>, scheduling_group,
+            wait_while_disabled);
     future<> do_compaction(logstor_group&, compaction_batch_limits, abort_source&);
     future<> do_split_compaction(logstor_group&, mutation_writer::classify_by_token_group, split_target_group, abort_source&);
 
@@ -256,6 +269,7 @@ future<> compaction_manager_impl::stop() {
     }
     _admission_closed = true;
     _driver.request_stop();
+    _compaction_enabled.broadcast();
 
     for (auto& [cg, state] : _groups) {
         state->as.request_abort();
@@ -1663,7 +1677,8 @@ segment_manager_impl::with_segment_input_stream(log_segment_id segment_id, size_
     });
 }
 
-future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std::function<future<>(group_compaction_state&)> op, scheduling_group sg) {
+future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std::function<future<>(group_compaction_state&)> op, scheduling_group sg,
+        wait_while_disabled wait) {
     while (can_submit_compaction()) {
         auto* state = find_group_state(cg);
         if (!state) {
@@ -1678,7 +1693,16 @@ future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std
         }
 
         if (state->compaction_disabled_counter > 0) {
-            co_await coroutine::return_exception(std::runtime_error("logstor group submitted for compaction but compaction is disabled"));
+            if (!wait) {
+                co_await coroutine::return_exception(std::runtime_error("logstor group submitted for compaction but compaction is disabled"));
+            }
+            if (state->removing) {
+                logstor_logger.debug("A compaction job of table {} does not run, because the removal of its group started", cg.table_id());
+                co_return;
+            }
+            utils::get_local_injector().inject("logstor_compaction_job_waits_while_disabled", [] {});
+            co_await _compaction_enabled.wait();
+            continue;
         }
 
         state->as = {};
@@ -1700,13 +1724,13 @@ future<> compaction_manager_impl::submit_group_compaction(logstor_group& cg, std
 future<> compaction_manager_impl::submit_normal_compaction(logstor_group& cg, compaction_batch_limits limits) {
     co_await submit_group_compaction(cg, [this, &cg, limits] (group_compaction_state& state) {
         return do_compaction(cg, limits, state.as);
-    }, _cfg.compaction_sg);
+    }, _cfg.compaction_sg, wait_while_disabled::no);
 }
 
 future<> compaction_manager_impl::submit_split_compaction(logstor_group& src, mutation_writer::classify_by_token_group classifier, split_target_group target_group) {
     co_await submit_group_compaction(src, [this, &src, classifier = std::move(classifier), target_group = std::move(target_group)] (group_compaction_state& state) mutable {
         return do_split_compaction(src, std::move(classifier), std::move(target_group), state.as);
-    }, _cfg.split_compaction_sg);
+    }, _cfg.split_compaction_sg, wait_while_disabled::yes);
 }
 
 void compaction_manager_impl::submit(logstor_group& cg) {
@@ -1723,6 +1747,13 @@ future<> compaction_manager_impl::stop_ongoing_compactions(logstor_group& cg) {
     auto reenabler = co_await disable_compaction(cg);
 }
 
+void compaction_manager_impl::begin_remove(logstor_group& cg) noexcept {
+    if (auto* state = find_group_state(cg)) {
+        state->removing = true;
+        _compaction_enabled.broadcast();
+    }
+}
+
 future<> compaction_manager_impl::remove(logstor_group& cg) {
     auto it = _groups.find(&cg);
     if (it == _groups.end()) {
@@ -1731,6 +1762,8 @@ future<> compaction_manager_impl::remove(logstor_group& cg) {
 
     auto state = std::move(it->second);
     _groups.erase(it);
+    // A job that waits while the compaction of the group is disabled finds no group and fails.
+    _compaction_enabled.broadcast();
 
     auto close_result = co_await coroutine::as_future(cg.close_separator());
     if (close_result.failed()) {
@@ -1773,6 +1806,7 @@ compaction_reenabler compaction_manager_impl::hold_compaction_disabled(logstor_g
         auto it = _groups.find(&cg);
         if (it != _groups.end() && --it->second->compaction_disabled_counter == 0) {
             _driver.notify_group_idle();
+            _compaction_enabled.broadcast();
         }
     });
 }
