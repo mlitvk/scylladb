@@ -423,6 +423,10 @@ public:
     virtual future<owned_write_buffer> allocate_separator_buffer() = 0;
 
     virtual void add(logstor_group&) = 0;
+    // Starts the removal of the group, before remove(). A split compaction that waits while the
+    // compaction of the group is disabled returns without a split, so that the stop of a group
+    // that waits for the split does not also wait for the holder of the disable.
+    virtual void begin_remove(logstor_group&) noexcept = 0;
     virtual future<> remove(logstor_group&) = 0;
 
     virtual void submit(logstor_group&) = 0;
