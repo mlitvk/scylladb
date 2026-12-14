@@ -218,8 +218,10 @@ private:
     struct groups_below_cutoff {
         // The registered groups, each with its state.
         utils::chunked_vector<std::pair<logstor_group*, lw_shared_ptr<group_compaction_state>>> registered;
-        // The groups that are not registered, because they stopped.
+        // The groups that are not registered, because they stopped, and the segments that these
+        // groups hold.
         size_t stopped_groups{0};
+        uint64_t stopped_group_segments{0};
 
         bool empty() const noexcept {
             return registered.empty() && stopped_groups == 0;
@@ -2376,6 +2378,11 @@ uint64_t major_compaction_progress::completed_bytes() const noexcept {
 // tablet operation that stopped the group.
 static constexpr auto major_compaction_retry_delay = std::chrono::milliseconds(100);
 
+// The time after which a major compaction warns that only stopped groups can still hold a segment
+// below the cutoff. A tablet merge moves the segments of a group a few seconds after it stops the
+// group, so a longer wait shows that the merge failed.
+static constexpr auto major_compaction_stopped_groups_warning_delay = std::chrono::seconds(60);
+
 [[noreturn]] static void throw_major_compaction_closed() {
     throw std::runtime_error("Cannot run a logstor major compaction, because logstor compaction is off or it stops");
 }
@@ -2397,6 +2404,9 @@ future<> compaction_manager_impl::major_compact(table_groups& table, abort_sourc
     // can replace the groups. So the major compaction ends only when no group of the table can hold
     // a segment below the cutoff.
     bool logged_another_round = false;
+    // The time since which only stopped groups can hold a segment below the cutoff.
+    std::optional<lowres_clock::time_point> only_stopped_groups_since;
+    bool warned_stopped_groups = false;
     for (bool first_round = true; ; first_round = false) {
         as.check();
         auto groups = find_groups_below(table, cutoff);
@@ -2418,7 +2428,17 @@ future<> compaction_manager_impl::major_compact(table_groups& table, abort_sourc
             co_await rewrite_segments_below(*cg, std::move(state), cutoff, as, progress);
         }
         if (!groups.registered.empty()) {
+            only_stopped_groups_since.reset();
             continue;
+        }
+        if (!only_stopped_groups_since) {
+            only_stopped_groups_since = lowres_clock::now();
+        } else if (!warned_stopped_groups
+                && lowres_clock::now() - *only_stopped_groups_since >= major_compaction_stopped_groups_warning_delay) {
+            warned_stopped_groups = true;
+            logstor_logger.warn("Major compaction of table {} waits for {} stopped compaction groups with {} segments, because their segments can be below sequence {}. "
+                    "A tablet merge or a restart moves their segments, a tablet cleanup frees them, and an abort of the task ends the major compaction",
+                    table.table_name(), groups.stopped_groups, groups.stopped_group_segments, cutoff.value);
         }
         // Only stopped groups can hold a segment below the cutoff, and the major compaction cannot
         // rewrite their segments. An abort ends the sleep with an error, and the check at the start
@@ -2447,6 +2467,7 @@ compaction_manager_impl::groups_below_cutoff compaction_manager_impl::find_group
             groups.registered.emplace_back(&cg, std::move(state));
         } else {
             ++groups.stopped_groups;
+            groups.stopped_group_segments += segments.segment_count();
         }
     });
     return groups;
