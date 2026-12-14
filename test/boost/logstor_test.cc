@@ -2732,6 +2732,59 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_separator_close_waits_for_a_flush_that_sta
     }
 }
 
+// A mixed segment holds records of many groups, and the separator buffer of each group keeps the
+// mixed segment until the buffer is flushed. A new mixed segment flushes the buffers that keep a
+// mixed segment from before the window of the last 5 mixed segments (a store of less than 200
+// segments has steps of one mixed segment). The window counts the mixed segments only, so the
+// segments that the separator flushes take do not make the window shorter, also when the store has
+// more groups than the window has mixed segments.
+SEASTAR_THREAD_TEST_CASE(test_logstor_separator_window_counts_mixed_segments) {
+    constexpr size_t group_count = 12;
+    constexpr size_t window = 5;
+    constexpr size_t mixed_segment_count = 10;
+
+    // 192 segments, and no compaction, which would also take segments.
+    logstor_params params{
+        .file_size = 16 * 128 * 1024,
+        .disk_size = 12 * 16 * 128 * 1024,
+        .compaction_enabled = false,
+    };
+    auto schema = make_kv_schema();
+    tmpdir dir;
+
+    shared_logstor_cache cache;
+    logstor ls(make_test_logstor_config(dir.path(), params), cache.shared_tracker);
+    test_recovery_catalog no_tables;
+    ls.do_recovery(no_tables).get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    std::vector<std::unique_ptr<test_logstor_group>> groups;
+    for (size_t i = 0; i < group_count; ++i) {
+        groups.push_back(std::make_unique<test_logstor_group>(schema, ls));
+    }
+
+    // Each round writes one record to each group, so each mixed segment holds records of all the
+    // groups. The first mixed segment is taken at the start of the store.
+    size_t key = 0;
+    while (read_segment_manager_metric("segment_pool_normal_segments_get") < 1 + mixed_segment_count) {
+        parallel_for_each(groups, [&] (auto& group) {
+            auto m = make_kv_mutation_of_record_size(schema, format("pk{}", key++), 1024);
+            return ls.write(m, write_target(group.get(), {}), db::no_timeout);
+        }).get();
+    }
+
+    // The window flushed the buffer of each group once, when the 6th mixed segment came, and not
+    // at each new mixed segment.
+    const auto flushes = read_segment_manager_metric("separator_buffer_flushed");
+    BOOST_REQUIRE_GE(flushes, group_count);
+    BOOST_REQUIRE_LE(flushes, 2 * group_count);
+    for (auto& group : groups) {
+        // The flush of the last step can still run, so a buffer can keep one more mixed segment.
+        BOOST_REQUIRE_LE(group->separator_held_segment_count(), window + 2);
+    }
+}
+
 #endif // SCYLLA_ENABLE_ERROR_INJECTION
 
 // The live bytes of a segment set are maintained as segments are linked, freed from and unlinked,

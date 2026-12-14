@@ -477,6 +477,14 @@ class segment_manager_impl {
     segment_pool _segment_pool;
     std::optional<shared_future<>> _switch_segment_fut;
     segment_sequence _next_segment_seq{1};
+    // The separator window, see flush_old_separator_buffers(). A step is about 1% of the segments
+    // of the store, and the window is 5 steps, so the separator buffers keep about 5% of the store
+    // in mixed segments at most.
+    static constexpr size_t separator_window_steps = 5;
+    uint64_t _mixed_segment_count = 0;
+    // The segment_seq of the active segment at each of the last `separator_window_steps` steps, in
+    // a ring that the step number indexes.
+    std::array<segment_sequence, separator_window_steps> _separator_window_starts{};
 
     seastar::gate _async_gate;
     // The reserve replenisher keeps `_segment_pool` full.
@@ -790,6 +798,7 @@ private:
 
     future<> request_segment_switch();
     future<> switch_active_segment();
+    void flush_old_separator_buffers();
     segment_sequence allocate_segment_seq() noexcept {
         return _next_segment_seq++;
     }
@@ -1440,13 +1449,29 @@ future<> segment_manager_impl::switch_active_segment() {
         (void)old_seg->stop().finally([old_seg] {}).handle_exception([] (std::exception_ptr) {});
     }
 
-    // trigger separator flush for separator buffers that hold old segments
-    auto u = std::max<size_t>(1, _geometry.segment_count() / 100);
-    if (_next_segment_seq.value % u == 0 && _next_segment_seq.value > 5*u) {
-        (void)_compaction_mgr.flush_all_separator_buffers(segment_sequence(_next_segment_seq.value - 5*u)).handle_exception([] (std::exception_ptr) {});
-    }
+    flush_old_separator_buffers();
 
     logstor_logger.trace("Switched active segment to {} seq {}", _active_segment->id(), _active_segment->seq_num());
+}
+
+// Counts the new active segment, and at each step of the separator window flushes the separator
+// buffers that hold a record of a mixed segment from before the window.
+// The window counts mixed segments only. The separator, compaction and streams take a segment_seq
+// too, so a window of segment_seq values gets shorter as they take more segments, and with many
+// groups one round of separator flushes takes more values than the whole window holds. Then each
+// new mixed segment flushes each separator buffer, and each flush fills a full segment only a little.
+void segment_manager_impl::flush_old_separator_buffers() {
+    const size_t step = std::max<size_t>(1, _geometry.segment_count() / 100);
+    if (++_mixed_segment_count % step != 0) {
+        return;
+    }
+    const auto step_number = _mixed_segment_count / step;
+    // The ring holds the start of this window at the place of this step.
+    const auto window_start = std::exchange(_separator_window_starts[step_number % separator_window_steps],
+            _active_segment->seq_num());
+    if (step_number > separator_window_steps) {
+        (void)_compaction_mgr.flush_all_separator_buffers(window_start).handle_exception([] (std::exception_ptr) {});
+    }
 }
 
 // Allocates segments into the pool until the replenisher must stop. At a stop, the allocation in

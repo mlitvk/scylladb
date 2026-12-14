@@ -68,7 +68,7 @@ Only step 4 writes to the disk - all other steps only update in-memory metadata.
 
 **Separator:**
 1. When a record is written to the active segment, it is also written to its compaction group's separator buffer. The separator buffer holds a reference to the original segment.
-2. The separator buffer is flushed when it's full, or requested to flush for other reason. It is written into a new segment in the compaction group, and it updates the location of the records from the original mixed segments to the new segments in the compaction group.
+2. The separator buffer is flushed when it's full, when it holds a record of a mixed segment that is older than the last mixed segments of about 5% of the store, or when a flush is requested for another reason. The separator buffers keep their mixed segments until the flush, so the window bounds the store space that they keep. The flush writes the buffer into a new segment in the compaction group, and it updates the location of the records from the original mixed segments to the new segments in the compaction group.
 3. After the separator buffer is flushed and all records from the original segment are moved, it releases the reference of the segment. When there are no more reference to the segment it is freed.
 
 **Compaction:**
