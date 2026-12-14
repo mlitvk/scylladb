@@ -7172,6 +7172,75 @@ SEASTAR_THREAD_TEST_CASE(basic_tablet_storage_splitting_test) {
     }, std::move(cfg)).get();
 }
 
+// Gives the table ks.cf a split decision, which wakes the split monitor of the replica. The split
+// monitor then splits the storage groups of the table.
+// A split request moves data to both sides only under a split decision. With no decision, it
+// puts every token of a tablet on one side.
+static void decide_split_of_table(cql_test_env& e) {
+    auto table = e.local_db().find_column_family("ks", "cf").schema()->id();
+    e.execute_cql("ALTER TABLE ks.cf WITH tablets = {'min_tablet_count': '2'}").get();
+    auto& stm = e.shared_token_metadata().local();
+    shared_load_stats load_stats;
+    stm.get()->get_topology().for_each_node([&] (const locator::node& node) {
+        load_stats.set_capacity(node.host_id(), service::default_target_tablet_size * node.get_shard_count());
+    });
+    load_stats.set_tablet_sizes(stm.get(), table, service::default_target_tablet_size);
+    apply_resize_decisions(e, load_stats);
+    BOOST_REQUIRE(stm.get()->tablets().get_tablet_map(table).needs_split());
+}
+
+// A split request can reach a storage group that is not in split mode, because set_split_mode()
+// makes no split-ready groups while the sstable compaction of the main group is disabled, as it
+// is during a truncate and while a tablet merge completes.
+// The request must leave the segments of a logstor table in the main group, because the split
+// compaction has no group to move them to.
+SEASTAR_THREAD_TEST_CASE(test_logstor_split_request_without_split_mode) {
+    auto cfg = tablet_cql_test_config();
+    cfg.initial_tablets = 1;
+    cfg.db_config->experimental_features({db::experimental_features_t::feature::LOGSTOR});
+    cfg.db_config->logstor_disk_size_in_mb(20);
+    cfg.db_config->logstor_file_size_in_mb(1);
+    do_with_cql_env_thread([] (cql_test_env& e) {
+        e.execute_cql("CREATE TABLE cf (pk int PRIMARY KEY, v int) WITH storage_engine = 'logstor'").get();
+
+        for (int pk = 0; pk < 100; ++pk) {
+            e.execute_cql(format("INSERT INTO cf (pk, v) VALUES ({}, 0)", pk)).get();
+        }
+
+        auto segment_count = [&e] {
+            return e.db().map_reduce0([] (replica::database& db) {
+                return db.find_column_family("ks", "cf").logstor_segment_count();
+            }, uint64_t(0), std::plus<uint64_t>()).get();
+        };
+
+        e.db().invoke_on_all([] (replica::database& db) {
+            return db.find_column_family("ks", "cf").flush();
+        }).get();
+        const auto segments_before = segment_count();
+        BOOST_REQUIRE_GT(segments_before, 0);
+
+        e.db().invoke_on_all([] (replica::database& db) -> future<> {
+            auto& table = db.find_column_family("ks", "cf");
+            std::vector<compaction::compaction_reenabler> compaction_disabled;
+            co_await table.parallel_foreach_compaction_group_view([&] (compaction::compaction_group_view& view) -> future<> {
+                compaction_disabled.push_back(co_await db.get_compaction_manager().stop_and_disable_compaction("test", view));
+            });
+            co_await table.split_all_storage_groups(tasks::make_empty_task_info());
+        }).get();
+        BOOST_REQUIRE_EQUAL(segment_count(), segments_before);
+
+        // With the sstable compaction enabled again, a split decision splits the table.
+        decide_split_of_table(e);
+        const auto deadline = lowres_clock::now() + std::chrono::minutes(1);
+        while (!e.db().map_reduce0([] (replica::database& db) {
+                    return make_ready_future<bool>(db.find_column_family("ks", "cf").all_storage_groups_split());
+                }, true, std::logical_and<bool>()).get()) {
+            BOOST_REQUIRE(lowres_clock::now() < deadline);
+            seastar::sleep(std::chrono::milliseconds(100)).get();
+        }
+    }, std::move(cfg)).get();
+}
+
 // Compaction groups created after the table was started must contribute to the
 // compaction backlog.
 //
