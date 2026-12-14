@@ -174,7 +174,11 @@ size_t estimate_required_segments(size_t record_bytes, size_t record_count, size
     }
 
     const auto usable_bytes = segment_size - fixed_overhead;
-    auto records_per_segment = (usable_bytes * record_count) / record_bytes;
+    // A record frame takes up to record_alignment - 1 bytes of padding in the segment, which
+    // `record_bytes` does not count. Without the padding, a batch whose frames only just fit in
+    // fewer segments gets one segment more than the estimate, and so it frees nothing.
+    const auto padded_record_bytes = record_bytes + record_count * (ondisk::record_alignment - 1);
+    auto records_per_segment = (usable_bytes * record_count) / padded_record_bytes;
     if (records_per_segment == 0) {
         records_per_segment = 1;
     }

@@ -25,6 +25,7 @@
 #include "replica/logstor/compaction.hh"
 #include "replica/logstor/compaction_policy.hh"
 #include "replica/logstor/compaction_rate_controller.hh"
+#include "replica/logstor/ondisk.hh"
 
 using namespace replica::logstor;
 
@@ -229,6 +230,33 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_select_compaction_batch) {
     // An empty group has nothing to compact.
     segment_set empty{segment_size};
     BOOST_REQUIRE(!select_compaction_batch(empty, segment_size, any_batch(min_segments_per_compaction), schema_table_size));
+}
+
+// A record frame takes up to record_alignment - 1 bytes of padding in a segment. Two segments whose
+// frames fit in one segment only without their padding are rewritten into two segments, so the
+// selection must not take them as a batch that frees a segment. Otherwise the compaction takes such
+// a batch again and again, because its output is the same two segments.
+SEASTAR_THREAD_TEST_CASE(test_logstor_select_compaction_batch_counts_frame_padding) {
+    constexpr uint64_t segment_size = 128 * 1024;
+    // A frame of this size takes the most padding.
+    constexpr size_t frame_size = 1001;
+    static_assert(ondisk::padded_frame_size(frame_size) == frame_size + ondisk::record_alignment - 1);
+    const size_t usable_bytes = segment_size - ondisk::chunk_header_size(segment_kind::full);
+    // The most frames that fit in one segment without their padding, as an even count.
+    const size_t record_count = usable_bytes / frame_size / 2 * 2;
+    BOOST_REQUIRE_GT(record_count * ondisk::padded_frame_size(frame_size), usable_bytes);
+
+    BOOST_REQUIRE_EQUAL(estimate_required_segments(record_count * frame_size, record_count, segment_size, 0), 2u);
+
+    std::deque<segment_descriptor> descs;
+    segment_set segments{segment_size};
+    for (size_t i = 0; i < 2; ++i) {
+        auto& desc = descs.emplace_back();
+        desc.reset(segment_size);
+        desc.on_write(record_count / 2 * frame_size, record_count / 2);
+        segments.add_segment(desc);
+    }
+    BOOST_REQUIRE(!select_compaction_batch(segments, segment_size, any_batch(min_segments_per_compaction), 0));
 }
 
 // A job next to a job in flight starts only if its batch reclaims nearly as well as the best batch.
