@@ -19,6 +19,7 @@ class primary_index;
 class logstor_group;
 class segment_manager;
 class compaction_manager;
+class major_compaction_progress;
 class segment_set;
 class table_catalog;
 struct write_target;
