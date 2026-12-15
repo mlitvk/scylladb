@@ -205,10 +205,11 @@ public:
     // the table are removed and no write, stream or read of the table is left.
     void drop_table_state(table_id table) noexcept;
 
+    // Writes the record of a mutation under the current schema of the table.
     future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
-    // Writes a frozen mutation without unfreezing it. s must be the schema version that the
-    // mutation was frozen with.
+    // Writes the record of a frozen mutation under the current schema of the table.
+    // `s` must be the schema version that the mutation was frozen with.
     future<> write(const frozen_mutation&, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Creates a mutation reader for a partition range.
@@ -258,6 +259,9 @@ private:
     future<std::expected<bool, std::exception_ptr>> try_write_tied(const log_record& incoming, const schema_mapping& incoming_mapping,
             const primary_index_key& key, index_entry stored,
             const write_target& target, db::timeout_clock::time_point timeout, std::optional<space_check::pending_frame>& pending);
+
+    // Upgrades `m` to the current schema of the table and writes it.
+    future<> write_upgraded(mutation m, write_target target, db::timeout_clock::time_point timeout);
 };
 
 } // namespace logstor
