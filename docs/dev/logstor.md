@@ -52,7 +52,9 @@ The `column_mapping_registry` keeps in memory the column mapping of each schema 
 
 **Write Path:**
 1. Application writes mutation to logstor
-2. Mutation is converted to a log record
+2. Mutation is converted to a log record under the current schema of the table. A mutation of
+   another schema version, from a coordinator whose schema is not up to date, is upgraded first,
+   as a memtable does
 3. Record is written to write buffer
 4. The buffer is switched, sealed into a chunk, and the chunk is appended to the active segment.
 5. Index is updated with new record locations

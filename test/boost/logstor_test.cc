@@ -206,6 +206,18 @@ void write_and_flush_segment(logstor& ls, test_logstor_group& cg, const mutation
     write_and_flush_segment(ls, cg, std::span(&m, 1));
 }
 
+// Writes `older` and `newer` to one segment, each record under the schema of its mutation. A write
+// is stored under the schema of the table, so the table moves to the schema of `newer` between the
+// two writes, as an ALTER TABLE would.
+// The caller must create `cg` under the schema of `older`.
+void write_two_versions_and_flush_segment(logstor& ls, test_logstor_group& cg, const mutation& older, const mutation& newer) {
+    ls.write(older, write_target(&cg, {}), db::no_timeout).get();
+    cg.logstor_index().set_table_schema(newer.schema());
+    ls.write(newer, write_target(&cg, {}), db::no_timeout).get();
+    ls.flush_to_separator().get();
+    cg.flush_separator().get();
+}
+
 // Which side of a split a key falls on is decided by its token, so a split test needs its keys in
 // token order. Returns `count` distinct keys, sorted by token.
 std::vector<sstring> make_token_ordered_keys(schema_ptr schema, size_t count) {
@@ -3194,9 +3206,11 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rewrites_records_of_two_schema_
     auto setup_guard = std::make_optional(ls.get_compaction_manager().disable_compaction(cg).get());
 
     // Each write goes to a segment of its own. pk0 is written under both versions, and only the
-    // write under the altered schema is live.
+    // write under the altered schema is live. A write is stored under the schema of the table, so
+    // the table moves to the altered schema before the writes under it.
     write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
     write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(2)));
+    cg.logstor_index().set_table_schema(altered);
     write_and_flush_segment(ls, cg, make_kv_mutation(altered, "pk2", "v2", api::timestamp_type(3)));
     write_and_flush_segment(ls, cg, make_kv_mutation(altered, "pk0", "v0-new", api::timestamp_type(4)));
     BOOST_REQUIRE_EQUAL(cg.logstor_segments().segment_count(), 4u);
@@ -3232,7 +3246,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rewrites_records_of_two_schema_
     BOOST_REQUIRE(std::ranges::contains(listed, schema->version()));
     BOOST_REQUIRE(std::ranges::contains(listed, altered->version()));
 
-    // A read under a version that no record was written under converts the records of both.
+    // The table moves to a version that no record was written under, and a read under this version
+    // converts the records of both.
+    cg.logstor_index().set_table_schema(latest);
     auto expect = [&] (sstring pk, sstring value, api::timestamp_type ts) {
         auto expected = make_kv_mutation(latest, pk, value, ts);
         auto actual = read_mutation(ls, latest, cg.logstor_index(), expected.decorated_key(), latest->full_slice()).get();
@@ -3339,11 +3355,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_estimates_the_schema_table_per_
     BOOST_REQUIRE_EQUAL(estimates.schema_table_size_estimate(schema->id()), 0u);
 
     // One segment holds a record of each version.
-    const std::array two_versions{
-        make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)),
-        make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(2)),
-    };
-    write_and_flush_segment(ls, cg, two_versions);
+    write_two_versions_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)),
+            make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(2)));
     BOOST_REQUIRE_EQUAL(cg.logstor_segments().segment_count(), 1u);
 
     auto entry_size = [&] (const schema_ptr& s) {
@@ -3386,11 +3399,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_drop_table_state_erases_the_column_mapping
     {
         test_logstor_group cg(schema, ls);
         auto guard = ls.get_compaction_manager().disable_compaction(cg).get();
-        const std::array two_versions{
-            make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)),
-            make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(3)),
-        };
-        write_and_flush_segment(ls, cg, two_versions);
+        write_two_versions_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)),
+                make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(3)));
         BOOST_REQUIRE_GT(estimates.schema_table_size_estimate(schema->id()), 0u);
         cg.logstor_index().clear().get();
         ls.get_segment_manager().discard_segments(cg).get();
@@ -4339,6 +4349,43 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_misses_after_an_eviction
     BOOST_REQUIRE_EQUAL(stats.partition_misses, 2);
     assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
     BOOST_REQUIRE_EQUAL(stats.partition_hits, 2);
+}
+
+// Returns a mutation of `schema`, which has the columns of the key-value schema and a column c.
+static mutation make_kv_mutation_with_c(schema_ptr schema, sstring pk, sstring v, sstring c, api::timestamp_type ts = 1) {
+    auto m = make_kv_mutation(schema, std::move(pk), std::move(v), ts);
+    const auto& c_def = *schema->get_column_definition("c");
+    m.partition().clustered_row(*schema, clustering_key::make_empty()).cells().apply(c_def,
+            atomic_cell::make_live(*c_def.type, ts, serialized(std::move(c))));
+    return m;
+}
+
+// A write under an older schema version is stored under the schema of the table, as a memtable
+// stores it. So a cell of a column that the table dropped before the time of the cell, which a
+// coordinator whose schema is not up to date can write, does not come back when the table adds the
+// column again. Both a mutation and a frozen mutation are checked.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_under_an_older_schema_is_stored_under_the_table_schema) {
+    auto old_schema = schema_builder(make_kv_schema()).with_column("c", utf8_type).build();
+    auto table_schema = schema_builder(old_schema).remove_column(to_bytes("c"), api::timestamp_type(1)).build();
+    reader_test_env env(false, table_schema);
+    auto keys = make_token_ordered_keys(old_schema, 2);
+    const std::vector<mutation> ms{
+        make_kv_mutation_with_c(old_schema, keys[0], "v0", "c0", api::timestamp_type(2)),
+        make_kv_mutation_with_c(old_schema, keys[1], "v1", "c1", api::timestamp_type(2)),
+    };
+    env.ls.write(ms[0], write_target(&*env.cg, {}), db::no_timeout).get();
+    env.ls.write(freeze(ms[1]), *old_schema, write_target(&*env.cg, {}), db::no_timeout).get();
+    env.ls.flush_to_separator().get();
+    env.cg->flush_separator().get();
+
+    auto new_schema = schema_builder(table_schema).with_column("c", utf8_type).build();
+    env.cg->logstor_index().set_table_schema(new_schema);
+    for (const auto& m : ms) {
+        auto expected = m;
+        expected.upgrade(table_schema);
+        expected.upgrade(new_schema);
+        assert_that(env.make_reader(new_schema, singular_range(m), new_schema->full_slice())).produces(expected).produces_end_of_stream();
+    }
 }
 
 // The reader contract over a cached partition: next_partition() before the partition was entered

@@ -198,10 +198,15 @@ public:
     // the table are removed and no write, stream or read of the table is left.
     void drop_table_state(table_id table) noexcept;
 
+    // Writes the record of a mutation under the current schema of the table, which the primary index
+    // of the target group holds.
+    // A mutation of another schema version is upgraded to that schema first, as a memtable does, so
+    // the record does not have the cells of the columns that the table does not have.
     future<> write(const mutation&, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
-    // Writes a frozen mutation without unfreezing it. s must be the schema version that the
-    // mutation was frozen with.
+    // Writes a frozen mutation as the other write() does, without unfreezing it when `s` is the
+    // current schema of the table.
+    // `s` must be the schema version that the mutation was frozen with.
     future<> write(const frozen_mutation&, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept;
 
     // Creates a mutation reader for a partition range.
@@ -230,6 +235,9 @@ private:
 
     future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
             write_target target, db::timeout_clock::time_point timeout);
+
+    // Upgrades `m` to the current schema of the table and writes it.
+    future<> write_upgraded(mutation m, write_target target, db::timeout_clock::time_point timeout);
 };
 
 } // namespace logstor
