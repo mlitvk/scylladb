@@ -87,7 +87,7 @@ inline replica::logstor::log_record make_log_record(schema_ptr schema, sstring p
 // gives a single_row_partition.
 inline mutation decode_to_mutation(const replica::logstor::record_value& v, schema_ptr s, const replica::logstor::record_header& h,
         const replica::logstor::column_mapping_registry& mappings) {
-    auto partition = replica::logstor::decode_record_value(v, *s, h, mappings);
+    auto partition = replica::logstor::decode_record_value(v, *s, h, mappings).partition;
     return replica::logstor::to_mutation(std::move(s), h.key, std::move(partition));
 }
 

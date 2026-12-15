@@ -43,10 +43,12 @@ class cached_partition_entry final : public evictable {
     partition_key _key;
     single_row_partition _partition;
     entangled _slot_link; // Paired with the primary_index_entry's cached_entry_slot::_entry_link
+    is_incomplete _incomplete;
 
 public:
     // Note: constructed inside the LSA region, as a copy of `partition`.
-    cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition, cached_entry_slot& slot);
+    cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition, is_incomplete incomplete,
+            cached_entry_slot& slot);
 
     // LSA compaction moves cached entries between addresses, so the owning
     // primary_index_entry::_cached_entry pointer must be rebound to the new object.
@@ -56,6 +58,7 @@ public:
             , _key(std::move(other._key))
             , _partition(std::move(other._partition))
             , _slot_link(std::move(other._slot_link))
+            , _incomplete(other._incomplete)
     {
     }
 
@@ -74,6 +77,10 @@ public:
 
     const single_row_partition& partition() const noexcept {
         return _partition;
+    }
+
+    is_incomplete incomplete() const noexcept {
+        return _incomplete;
     }
 
     // Converts the cached row to `schema` and makes `schema` the schema of the entry. Call it inside
@@ -123,12 +130,15 @@ public:
     void evict(const primary_index_entry&) noexcept;
 
     // Admits a copy of `partition`, of the key `key` under `schema`, unless the entry holds a
-    // partition already.
-    void populate(const primary_index_entry&, const schema_ptr& schema, const partition_key& key, const single_row_partition& partition);
+    // partition already. `incomplete` says if the decode of `partition` lost a cell that a later
+    // schema version can read.
+    void populate(const primary_index_entry&, const schema_ptr& schema, const partition_key& key, const single_row_partition& partition,
+            is_incomplete incomplete);
 
-    // Returns a copy of the cached partition under `target_schema`, with its key, or std::nullopt if
-    // the entry holds no partition. Touches the LRU, counts a hit or a miss, and never yields.
-    // Can upgrade the cached partition to `table_schema`.
+    // Returns a copy of the cached partition under `target_schema`, with its key, or std::nullopt at
+    // a miss. Touches the LRU, counts a hit or a miss, and never yields.
+    // Can upgrade the cached partition to `table_schema`, and can evict a cached partition that an
+    // upgrade to `table_schema` would make incorrect, which is then a miss.
     // The caller must pass the current schema of the table as `table_schema`, and the token of the
     // key, because the entry does not store the token.
     std::optional<keyed_single_row_partition> read_partition(const primary_index_entry&, dht::token token, const schema_ptr& table_schema,

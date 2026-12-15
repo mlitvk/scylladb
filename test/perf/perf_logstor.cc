@@ -860,7 +860,8 @@ public:
                 .location = where.location,
                 .timestamp = api::new_timestamp(),
             });
-            if (!_private_index->populate_cache(where.guard, key, where.location, *_mutation->schema(), _mutation->key(), *_partition)) [[unlikely]] {
+            if (!_private_index->populate_cache(where.guard, key, where.location, *_mutation->schema(), _mutation->key(), *_partition,
+                    is_incomplete::no)) [[unlikely]] {
                 on_internal_error(logstor_logger, "the entry of the prepared partition was not populated");
             }
         }
@@ -878,7 +879,7 @@ public:
     // And what it pays after that: the value is decoded into the partition the read returns.
     void do_decode(unsigned count) {
         for (unsigned i = 0; i < count; ++i) {
-            _sink += decode_record_value(_record->value, *_schema, _record->header, column_mappings()).row.has_value();
+            _sink += decode_record_value(_record->value, *_schema, _record->header, column_mappings()).partition.row.has_value();
         }
     }
 

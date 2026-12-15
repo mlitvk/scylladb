@@ -7,6 +7,7 @@
  */
 #pragma once
 
+#include "replica/logstor/single_row_partition.hh"
 #include "replica/logstor/types.hh"
 #include "schema/schema_fwd.hh"
 
@@ -16,7 +17,6 @@ class mutation;
 namespace replica::logstor {
 
 class column_mapping_registry;
-struct single_row_partition;
 
 // The functions that know what the bytes of a record_value mean. Everything else in logstor
 // treats a value as bytes, so changing the encoding is a change to this file alone.
@@ -41,9 +41,20 @@ api::timestamp_type record_timestamp(const frozen_mutation& m);
 record_value encode_record_value(const mutation& m);
 record_value encode_record_value(const frozen_mutation& m);
 
+// The partition that decode_record_value() returns.
+struct decoded_record_value {
+    single_row_partition partition;
+    // The value is `yes` if the decode loses a cell of a column that the schema of the decode
+    // dropped, and the cell is newer than the drop.
+    is_incomplete incomplete = is_incomplete::no;
+};
+
 // Decodes the value of a record with header h as a partition of the schema s. If the record has
 // another schema version than s, `mappings` gives the column mapping of the record's version.
-single_row_partition decode_record_value(const record_value& v, const schema& s, const record_header& h,
+// Throws std::runtime_error at a cell of a column that `s` does not have, or has with a type that
+// cannot read the cell, if `s` has no drop of the column. Only a record of a newer schema version
+// than `s` has such a cell.
+decoded_record_value decode_record_value(const record_value& v, const schema& s, const record_header& h,
         const column_mapping_registry& mappings);
 
 } // namespace replica::logstor
