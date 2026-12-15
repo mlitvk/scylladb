@@ -4983,6 +4983,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_drop_and_add_column) {
         t.write(older, "x", 1);
         t.write(newer, "y", 3);
         t.write(same_time, "z", 2);
+        t.expect({{older, "x"}, {newer, "y"}, {same_time, "z"}});
 
         t.drop_c(2);
         t.expect({{older, std::nullopt}, {newer, std::nullopt}, {same_time, std::nullopt}});
@@ -4999,6 +5000,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_drop_and_add_column_with_another_type) {
     for_each_read_plan(with_c(make_kv_schema(), utf8_type), [] (schema_change_table& t) {
         t.write("older", "x", 1);
         t.write("newer", "y", 3);
+        t.expect({{"older", "x"}, {"newer", "y"}});
 
         t.drop_c(2);
         t.add_c(int32_type);

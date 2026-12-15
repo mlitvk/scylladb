@@ -83,12 +83,16 @@ std::optional<keyed_single_row_partition> cache_tracker::read_partition(const pr
         // The entry keeps its partition only under the current schema of the table, and a read under
         // another version gets an upgraded copy.
         if (e.schema()->version() != table_schema->version()) {
-            // The decode of an incomplete entry lost a cell that a later schema version can read, and
-            // `table_schema` can be the version that adds the column of the cell again. So the cache
-            // evicts the entry, and the next miss decodes the record again under `table_schema`.
+            // The entry must not lose a cell that a later schema version can read, because a later
+            // version can add the column of the cell again. So the cache evicts the entry, and the
+            // next miss decodes the record again under `table_schema`, in these cases:
+            // - At an incomplete entry, the decode of its record lost such a cell, and `table_schema`
+            //   can be the version that adds the column again.
+            // - At an entry whose upgrade to `table_schema` loses such a cell, the upgrade would make
+            //   the entry incomplete.
             // The cache does not check which columns `table_schema` adds again, because a schema
             // change is rare and the miss costs one read of the record.
-            if (e.incomplete()) {
+            if (e.incomplete() || e.partition().upgrade_loses_readable_cells(*e.schema(), *table_schema)) {
                 evict(pie);
                 return std::nullopt;
             }

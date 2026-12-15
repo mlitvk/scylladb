@@ -18,6 +18,32 @@ namespace replica::logstor {
 
 extern seastar::logger logstor_logger;
 
+bool conversion_loses_readable_cell(const schema& to, const bytes& name, const abstract_type& type, api::timestamp_type timestamp) {
+    // A cell that is not newer than the drop of its column is dead under `to` and under every later
+    // version, so no later version can read the cell. This rule holds also for a column that `to`
+    // added again with another type, because the column of `to` keeps the time of the drop.
+    if (const auto* def = to.get_column_definition(name)) {
+        return timestamp > def->dropped_at() && !def->type->is_value_compatible_with(type);
+    }
+    const auto& dropped = to.dropped_columns();
+    auto it = dropped.find(sstring(to_string_view(name)));
+    return it == dropped.end() || timestamp > it->second.timestamp;
+}
+
+bool single_row_partition::upgrade_loses_readable_cells(const schema& from, const schema& to) const {
+    if (!row) {
+        return false;
+    }
+    bool lost = false;
+    row->cells().for_each_cell_until([&] (column_id id, atomic_cell_or_collection_view cell) {
+        const auto& column = from.regular_column_at(id);
+        // A logstor table has no non-frozen collections, so each cell is atomic.
+        lost = conversion_loses_readable_cell(to, column.name(), *column.type, cell.as_atomic_cell(column).timestamp());
+        return stop_iteration(lost);
+    });
+    return lost;
+}
+
 void check_partition_shape(const mutation_partition& p, const schema& s, const partition_key& key) {
     if (!p.row_tombstones().empty()) [[unlikely]] {
         on_internal_error(logstor_logger, format("logstor: partition of {} has range tombstones", key.with_schema(s)));
