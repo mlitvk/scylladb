@@ -4455,6 +4455,128 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_hit_under_an_older_schema_keeps_the_
     BOOST_REQUIRE_EQUAL(stats.partition_hits, 3);
 }
 
+// Checks that a point read and a range read of `m` under `s` fail with an error that contains
+// `message`.
+static void require_reads_fail(reader_test_env& env, schema_ptr s, const mutation& m, std::string_view message) {
+    for (const auto& pr : {singular_range(m), query::full_partition_range}) {
+        auto rd = env.make_reader(s, pr, s->full_slice());
+        auto close_rd = deferred_close(rd);
+        BOOST_REQUIRE_EXCEPTION(read_mutation_from_mutation_reader(rd).get(), std::runtime_error,
+                exception_predicate::message_contains(sstring(message)));
+    }
+}
+
+// A read under a schema that is older than the schema of the table reads a record that has a column
+// of the newer schema, and does not fail, because the record is decoded under the schema of the
+// table and upgraded to the schema of the read. A coordinator whose schema is not up to date sends
+// such a read.
+SEASTAR_THREAD_TEST_CASE(test_logstor_read_under_an_older_schema_of_a_record_with_a_newer_column) {
+    auto old_schema = make_kv_schema();
+    reader_test_env env(false, schema_builder(old_schema).with_column("c", utf8_type).build());
+    auto m = make_kv_mutation_with_c(env.schema, "pk0", "v0", "c0");
+    env.populate(std::span<const mutation>(&m, 1));
+
+    auto old_m = m;
+    old_m.upgrade(old_schema);
+    assert_that(env.make_reader(old_schema, singular_range(m), old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+    assert_that(env.make_reader(old_schema, query::full_partition_range, old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+}
+
+// A record of a schema version that is newer than the schema of the table fails the read, as an
+// sstable with a column that the schema does not have does, and does not fill the cache. A tablet
+// stream from a node that already has the newer version can write such a record.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_of_a_newer_schema_fails_the_read) {
+    auto old_schema = make_kv_schema();
+    auto new_schema = schema_builder(old_schema).with_column("c", utf8_type).build();
+    reader_test_env env(true, new_schema);
+    auto m = make_kv_mutation_with_c(new_schema, "pk0", "v0", "c0");
+    env.populate(std::span<const mutation>(&m, 1));
+    const auto& stats = env.cache_stats();
+
+    // The table goes back to the older version, as on the destination of a stream that did not get
+    // the newer version yet.
+    env.cg->logstor_index().set_table_schema(old_schema);
+    require_reads_fail(env, old_schema, m, "has no column c of type");
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 0);
+
+    env.cg->logstor_index().set_table_schema(new_schema);
+    assert_that(env.make_reader(new_schema, singular_range(m), new_schema->full_slice())).produces(m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+}
+
+// A cell of a column that the table dropped at or after the time of the cell is dead under every
+// later schema version, so its record is read and fills the cache. A cell that is newer than the
+// drop, which a coordinator that did not apply the drop yet can write, is not returned, and its
+// record does not fill the cache, because an ADD COLUMN of the column can read the cell again.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_with_a_cell_of_a_dropped_column) {
+    auto old_schema = schema_builder(make_kv_schema()).with_column("c", utf8_type).build();
+    const auto drop_ts = api::timestamp_type(2);
+    reader_test_env env(true, old_schema);
+    const auto& stats = env.cache_stats();
+
+    auto keys = make_token_ordered_keys(old_schema, 2);
+    auto older = make_kv_mutation_with_c(old_schema, keys[0], "v0", "c0", drop_ts - 1);
+    auto newer = make_kv_mutation_with_c(old_schema, keys[1], "v1", "c1", drop_ts + 1);
+    env.populate(std::vector<mutation>{older, newer});
+
+    auto dropped_schema = schema_builder(old_schema).remove_column(to_bytes("c"), drop_ts).build();
+    env.cg->logstor_index().set_table_schema(dropped_schema);
+    for (const auto& m : {older, newer}) {
+        auto expected = m;
+        expected.upgrade(dropped_schema);
+        assert_that(env.make_reader(dropped_schema, singular_range(m), dropped_schema->full_slice()))
+                .produces(expected).produces_end_of_stream();
+    }
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+
+    auto readded_schema = schema_builder(dropped_schema).with_column("c", utf8_type).build();
+    env.cg->logstor_index().set_table_schema(readded_schema);
+    auto expected_newer = newer;
+    expected_newer.upgrade(readded_schema);
+    assert_that(env.make_reader(readded_schema, singular_range(newer), readded_schema->full_slice()))
+            .produces(expected_newer).produces_end_of_stream();
+}
+
+// A cell that is older than a DROP COLUMN stays dead when the table adds the column again with a
+// type that cannot read the cell. So a record that has such a cell is read and fills the cache, and
+// a cached partition that has such a cell stays in the cache at a hit.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_with_a_cell_of_a_column_added_again_with_another_type) {
+    auto old_schema = schema_builder(make_kv_schema()).with_column("c", int32_type).build();
+    reader_test_env env(true, old_schema);
+    const auto& stats = env.cache_stats();
+    const auto drop_ts = api::timestamp_type(2);
+
+    const auto& c_def = *old_schema->get_column_definition("c");
+    auto keys = make_token_ordered_keys(old_schema, 2);
+    std::vector<mutation> ms;
+    for (const auto& key : keys) {
+        auto m = make_kv_mutation(old_schema, key, "v", drop_ts - 1);
+        m.partition().clustered_row(*old_schema, clustering_key::make_empty()).cells().apply(c_def,
+                atomic_cell::make_live(*c_def.type, drop_ts - 1, int32_type->decompose(int32_t(1))));
+        ms.push_back(std::move(m));
+    }
+    env.populate(ms);
+
+    assert_that(env.make_reader(singular_range(ms[0]))).produces(ms[0]).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+
+    auto dropped_schema = schema_builder(old_schema).remove_column(to_bytes("c"), drop_ts).build();
+    auto retyped_schema = schema_builder(dropped_schema).with_column("c", utf8_type).build();
+    env.cg->logstor_index().set_table_schema(retyped_schema);
+
+    for (auto& m : ms) {
+        m.upgrade(retyped_schema);
+    }
+    assert_that(env.make_reader(retyped_schema, singular_range(ms[1]), retyped_schema->full_slice()))
+            .produces(ms[1]).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 2);
+
+    assert_that(env.make_reader(retyped_schema, singular_range(ms[0]), retyped_schema->full_slice()))
+            .produces(ms[0]).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 1);
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, 0);
+}
+
 // The reader contract over a cached partition: next_partition() before the partition was entered
 // does not skip it, and a forwarding reader produces it in clustering sub-streams.
 SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_partition_navigation_on_a_hit) {

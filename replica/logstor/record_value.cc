@@ -59,6 +59,96 @@ ser::mutation_partition_view read_record_value(Input& in) {
     return ser::deserialize(in, std::type_identity<ser::mutation_partition_view>{});
 }
 
+// Applies a record of another schema version to a partition of the schema `s`, as
+// converting_mutation_partition_applier does, and checks each cell that `s` cannot read: a cell of
+// a column that `s` does not have, or has with a type that cannot read the cell.
+// At such a cell of a column that `s` has a drop of, the conversion drops the cell. If the cell is
+// newer than the drop, the applier marks the partition incomplete, because a later schema version
+// that adds the column again can read the cell. A cell that is not newer than the drop is dead
+// under every later version too. This rule holds also when `s` added the column again with another
+// type, because the column of `s` keeps the time of the drop.
+// At such a cell of a column that `s` has no drop of, the applier throws, as the sstable reader
+// does, because the record is of a newer schema version than `s`.
+class record_partition_applier final : public mutation_partition_view_virtual_visitor {
+    converting_mutation_partition_applier _applier;
+    const column_mapping& _mapping;
+    const schema& _schema;
+    table_schema_version _record_version;
+    bool _incomplete = false;
+
+    // Checks a cell of `column` whose newest timestamp is `timestamp`.
+    void check_cell(const column_mapping_entry& column, api::timestamp_type timestamp) {
+        const auto* def = _schema.get_column_definition(column.name());
+        if (def && def->type->is_value_compatible_with(*column.type())) {
+            return;
+        }
+        auto dropped_at = def ? def->dropped_at() : api::missing_timestamp;
+        if (!def) {
+            const auto& dropped = _schema.dropped_columns();
+            if (auto it = dropped.find(sstring(to_string_view(column.name()))); it != dropped.end()) {
+                dropped_at = it->second.timestamp;
+            }
+        }
+        if (dropped_at == api::missing_timestamp) {
+            throw std::runtime_error(fmt::format("logstor: the current schema of {}.{} has no column {} of type {}, which a record of "
+                    "schema version {} has", _schema.ks_name(), _schema.cf_name(), to_string_view(column.name()), column.type()->name(),
+                    _record_version));
+        }
+        _incomplete |= timestamp > dropped_at;
+    }
+
+    void check_cell(const column_mapping_entry& column, const collection_mutation& cell) {
+        check_cell(column, collection_mutation_view(cell).last_update(*column.type()));
+    }
+
+public:
+    record_partition_applier(const column_mapping& mapping, table_schema_version record_version, const schema& s, mutation_partition& p)
+        : _applier(mapping, s, p)
+        , _mapping(mapping)
+        , _schema(s)
+        , _record_version(record_version)
+    { }
+
+    bool incomplete() const noexcept {
+        return _incomplete;
+    }
+
+    void accept_partition_tombstone(tombstone t) override {
+        _applier.accept_partition_tombstone(t);
+    }
+
+    void accept_static_cell(column_id id, atomic_cell cell) override {
+        check_cell(_mapping.static_column_at(id), cell.timestamp());
+        _applier.accept_static_cell(id, std::move(cell));
+    }
+
+    void accept_static_cell(column_id id, collection_mutation cell) override {
+        check_cell(_mapping.static_column_at(id), cell);
+        _applier.accept_static_cell(id, cell);
+    }
+
+    stop_iteration accept_row_tombstone(range_tombstone rt) override {
+        _applier.accept_row_tombstone(rt);
+        return stop_iteration::no;
+    }
+
+    stop_iteration accept_row(position_in_partition_view key, row_tombstone deleted_at, row_marker rm, is_dummy dummy,
+            is_continuous continuous) override {
+        _applier.accept_row(key, deleted_at, rm, dummy, continuous);
+        return stop_iteration::no;
+    }
+
+    void accept_row_cell(column_id id, atomic_cell cell) override {
+        check_cell(_mapping.regular_column_at(id), cell.timestamp());
+        _applier.accept_row_cell(id, std::move(cell));
+    }
+
+    void accept_row_cell(column_id id, collection_mutation cell) override {
+        check_cell(_mapping.regular_column_at(id), cell);
+        _applier.accept_row_cell(id, cell);
+    }
+};
+
 // Returns the serialized partition of a frozen mutation.
 ser::mutation_partition_view frozen_partition(const frozen_mutation& m) {
     auto in = ser::as_input_stream(m.representation());
@@ -163,7 +253,7 @@ record_value encode_record_value(const frozen_mutation& m) {
     return record_value(std::move(out));
 }
 
-single_row_partition decode_record_value(const record_value& v, const schema& s, const record_header& h, const column_mapping_registry& mappings) {
+decoded_record_value decode_record_value(const record_value& v, const schema& s, const record_header& h, const column_mapping_registry& mappings) {
     if (s.id() != h.table) {
         throw std::runtime_error(format("logstor: record of table {} decoded with the schema of table {} ({}.{})",
                 h.table, s.id(), s.ks_name(), s.cf_name()));
@@ -174,15 +264,20 @@ single_row_partition decode_record_value(const record_value& v, const schema& s,
 
     // Decode into a mutation_partition, then move the row out of it.
     mutation_partition p(s);
+    bool incomplete = false;
     if (h.schema_version == s.version()) {
         partition_builder b(s, p);
         partition_view.accept(s, b);
     } else {
         const auto& mapping = mapping_for_conversion(mappings, h, s);
-        converting_mutation_partition_applier applier(mapping, s, p);
+        record_partition_applier applier(mapping, h.schema_version, s, p);
         partition_view.accept(mapping, applier);
+        incomplete = applier.incomplete();
     }
-    return to_single_row_partition(std::move(p), s, h.key.key());
+    return decoded_record_value{
+        .partition = to_single_row_partition(std::move(p), s, h.key.key()),
+        .incomplete = incomplete,
+    };
 }
 
 } // namespace replica::logstor

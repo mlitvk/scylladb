@@ -77,6 +77,18 @@ upgrade to an older version removes the columns that only the newer version has,
 not change the cache. A read is never under a newer version than the table, because the replica
 syncs the schema of a read before it reads.
 
+A record has only the cells that the schema of the table can read at the time of the write, because
+a write is upgraded to that schema. A record can still have a cell that the current schema of the
+table cannot read, in two cases:
+- At a cell of a column that the table dropped after the write, `decode_record_value()` drops the
+  cell. If the cell is newer than the drop, for example a write from a coordinator that did not
+  apply the drop yet, a later ADD COLUMN can read the cell again. So the decode marks the partition
+  incomplete, and the read does not add it to the cache. A cell that is not newer than the drop is
+  dead under every later version too.
+- At a cell of a column that the table has no drop of, the record is of a newer version than the
+  table, for example from a tablet stream from a node that already has the newer version. As the
+  sstable reader does, `decode_record_value()` throws, and the read fails.
+
 **Separator:**
 1. When a record is written to the active segment, it is also written to its compaction group's separator buffer. The separator buffer holds a reference to the original segment.
 2. The separator buffer is flushed when it's full, or requested to flush for other reason. It is written into a new segment in the compaction group, and it updates the location of the records from the original mixed segments to the new segments in the compaction group.
