@@ -59,14 +59,19 @@ ser::mutation_partition_view read_record_value(Input& in) {
     return ser::deserialize(in, std::type_identity<ser::mutation_partition_view>{});
 }
 
+// Returns true if `s` has a drop of the column `name`.
+static bool has_drop_of(const schema& s, const bytes& name) {
+    if (const auto* def = s.get_column_definition(name)) {
+        return def->dropped_at() != api::missing_timestamp;
+    }
+    return s.dropped_columns().contains(sstring(to_string_view(name)));
+}
+
 // Applies a record of another schema version to a partition of the schema `s`, as
-// converting_mutation_partition_applier does, and checks each cell that `s` cannot read: a cell of
-// a column that `s` does not have, or has with a type that cannot read the cell.
-// At such a cell of a column that `s` has a drop of, the conversion drops the cell. If the cell is
-// newer than the drop, the applier marks the partition incomplete, because a later schema version
-// that adds the column again can read the cell. A cell that is not newer than the drop is dead
-// under every later version too. This rule holds also when `s` added the column again with another
-// type, because the column of `s` keeps the time of the drop.
+// converting_mutation_partition_applier does, and checks each cell that the conversion loses, as
+// conversion_loses_readable_cell() defines them.
+// At such a cell of a column that `s` has a drop of, the applier marks the partition incomplete,
+// because a later schema version that adds the column again can read the cell.
 // At such a cell of a column that `s` has no drop of, the applier throws, because the record is of
 // a newer schema version than `s`. A tablet stream from a node that already has the newer version
 // can write such a record.
@@ -79,23 +84,15 @@ class record_partition_applier final : public mutation_partition_view_virtual_vi
 
     // Checks a cell of `column` whose newest timestamp is `timestamp`.
     void check_cell(const column_mapping_entry& column, api::timestamp_type timestamp) {
-        const auto* def = _schema.get_column_definition(column.name());
-        if (def && def->type->is_value_compatible_with(*column.type())) {
+        if (!conversion_loses_readable_cell(_schema, column.name(), *column.type(), timestamp)) {
             return;
         }
-        auto dropped_at = def ? def->dropped_at() : api::missing_timestamp;
-        if (!def) {
-            const auto& dropped = _schema.dropped_columns();
-            if (auto it = dropped.find(sstring(to_string_view(column.name()))); it != dropped.end()) {
-                dropped_at = it->second.timestamp;
-            }
-        }
-        if (dropped_at == api::missing_timestamp) {
+        if (!has_drop_of(_schema, column.name())) {
             throw std::runtime_error(fmt::format("logstor: the current schema of {}.{} has no column {} of type {}, which a record of "
                     "schema version {} has", _schema.ks_name(), _schema.cf_name(), to_string_view(column.name()), column.type()->name(),
                     _record_version));
         }
-        _incomplete |= timestamp > dropped_at;
+        _incomplete = true;
     }
 
     void check_cell(const column_mapping_entry& column, const collection_mutation& cell) {

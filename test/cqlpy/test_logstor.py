@@ -472,6 +472,28 @@ def test_logstor_alter_other_option_keeps_cache(cql, test_keyspace):
         assert is_cached(cql, table, 1)
         assert cql.execute(f"SELECT v FROM {table} WHERE pk = 1").one().v == 100
 
+# Test that a cell that is newer than a DROP COLUMN is readable again after an
+# ADD COLUMN of the same column, although the cache has the row of the cell
+# before the drop, and has the row without the cell after the drop. A cell that
+# is older than the drop stays dead. Reproduces SCYLLADB-6611.
+def test_logstor_cache_drop_and_add_column(cql, test_keyspace):
+    with new_test_table(cql, test_keyspace, "pk int PRIMARY KEY, v int, c int",
+                        " WITH storage_engine = 'logstor'") as table:
+        cql.execute(f"INSERT INTO {table} (pk, v, c) VALUES (1, 1, 10) USING TIMESTAMP 1000")
+        cql.execute(f"INSERT INTO {table} (pk, v, c) VALUES (2, 2, 20) USING TIMESTAMP 100")
+        for pk in (1, 2):
+            cql.execute(f"SELECT * FROM {table} WHERE pk = {pk}")
+            assert is_cached(cql, table, pk)
+
+        cql.execute(f"ALTER TABLE {table} DROP c USING TIMESTAMP 500")
+        for pk in (1, 2):
+            assert cql.execute(f"SELECT * FROM {table} WHERE pk = {pk}").one().v == pk
+            assert is_cached(cql, table, pk)
+
+        cql.execute(f"ALTER TABLE {table} ADD c int")
+        assert cql.execute(f"SELECT c FROM {table} WHERE pk = 1").one().c == 10
+        assert cql.execute(f"SELECT c FROM {table} WHERE pk = 2").one().c is None
+
 # Test that the log source name identifies the segment holding the record, and
 # is therefore shared by all the partitions stored in that segment - the way an
 # sstable source is shared by the partitions of one sstable. A dump can be

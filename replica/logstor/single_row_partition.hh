@@ -15,8 +15,17 @@
 #include "schema/schema_fwd.hh"
 
 class mutation;
+class abstract_type;
 
 namespace replica::logstor {
+
+// Returns true if a conversion to the schema `to` loses a cell that a later schema version can
+// read. The cell is of the column `name` of the type `type`, and `newest_timestamp` is the newest
+// timestamp in the cell.
+// The conversion loses a cell when `to` does not have the column of the cell, or has it with a type
+// that cannot read the cell. A cell that is not newer than a drop of its column in `to` does not
+// count.
+bool conversion_loses_readable_cell(const schema& to, const bytes& name, const abstract_type& type, api::timestamp_type newest_timestamp);
 
 // The value is `yes` for a partition that does not have a cell of its record, which a later schema
 // version can read.
@@ -53,6 +62,10 @@ struct single_row_partition {
         }
         return partition;
     }
+
+    // Returns true if upgraded_copy() from the schema `from` to the schema `to` loses a cell that a
+    // later schema version can read, as conversion_loses_readable_cell() defines it.
+    bool upgrade_loses_readable_cells(const schema& from, const schema& to) const;
 };
 
 // A cached partition together with its key, as a read of the cache hands it out. The index entry
