@@ -386,6 +386,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_drops_the_column_mapping_of_an_un
         test_logstor_group group(schema_v1, ls);
         auto compaction_guard = ls.get_compaction_manager().disable_compaction(group).get();
         write_to_full_segment(ls, group, v1_records);
+        group.logstor_index().set_table_schema(schema_v2);
         write_to_full_segment(ls, group, v2_records);
     }
 

@@ -261,6 +261,9 @@ future<> logstor::do_flush_to_separator() {
 
 future<> logstor::write(const mutation& m, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
+        if (m.schema()->version() != target.cg->logstor_index().table_schema()->version()) [[unlikely]] {
+            return write_upgraded(mutation(m), std::move(target), timeout);
+        }
         return do_write(*m.schema(), m.decorated_key(), record_timestamp(m), encode_record_value(m),
                 std::move(target), timeout);
     } catch (...) {
@@ -271,11 +274,25 @@ future<> logstor::write(const mutation& m, write_target target, db::timeout_cloc
 future<> logstor::write(const frozen_mutation& m, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
         check_schema_version(m.schema_version(), s);
+        if (s.version() != target.cg->logstor_index().table_schema()->version()) [[unlikely]] {
+            return write_upgraded(m.unfreeze(s.shared_from_this()), std::move(target), timeout);
+        }
         return do_write(s, m.decorated_key(s), record_timestamp(m), encode_record_value(m),
                 std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
+}
+
+// A write under an older schema version is upgraded to the current schema of the table, so that a
+// cell of a column that the table dropped before the write does not come back when the table adds
+// the column again.
+// write() unfreezes a frozen mutation only for this upgrade.
+future<> logstor::write_upgraded(mutation m, write_target target, db::timeout_clock::time_point timeout) {
+    const auto& table_schema = target.cg->logstor_index().table_schema();
+    m.upgrade(table_schema);
+    return do_write(*table_schema, m.decorated_key(), record_timestamp(m), encode_record_value(m),
+            std::move(target), timeout);
 }
 
 future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
