@@ -89,6 +89,11 @@ table cannot read, in two cases:
   table, for example from a tablet stream from a node that already has the newer version. As the
   sstable reader does, `decode_record_value()` throws, and the read fails.
 
+A hit that upgrades a cached partition in place follows the rule of the first case. A DROP COLUMN at
+a time that is older than a cell of the column makes an upgrade lose the cell, although a later ADD
+COLUMN can read the cell again. So the hit evicts such a partition instead, and the read gets the
+record from the disk.
+
 **Separator:**
 1. When a record is written to the active segment, it is also written to its compaction group's separator buffer. The separator buffer holds a reference to the original segment.
 2. The separator buffer is flushed when it's full, or requested to flush for other reason. It is written into a new segment in the compaction group, and it updates the location of the records from the original mixed segments to the new segments in the compaction group.

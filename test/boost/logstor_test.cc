@@ -4577,6 +4577,90 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_with_a_cell_of_a_column_added_again
     BOOST_REQUIRE_EQUAL(stats.partition_removals, 0);
 }
 
+// A cache hit does not upgrade a cached partition in place when the upgrade loses a cell that is
+// newer than a DROP COLUMN, because a later ADD COLUMN can read the cell again. The hit evicts the
+// partition instead, so that a read after the ADD COLUMN gets the cell from the disk. A cell that is
+// older than the drop is dead under every later schema version, so the hit upgrades the partition of
+// that cell in place (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_hit_evicts_a_partition_that_an_upgrade_loses_a_cell_of) {
+    reader_test_env env(true, schema_builder(make_kv_schema()).with_column("c", utf8_type).build());
+    const auto drop_ts = api::timestamp_type(2);
+    auto keys = make_token_ordered_keys(env.schema, 2);
+    auto newer = make_kv_mutation_with_c(env.schema, keys[0], "v0", "c0", drop_ts + 1);
+    auto older = make_kv_mutation_with_c(env.schema, keys[1], "v1", "c1", drop_ts - 1);
+    env.populate(std::vector<mutation>{newer, older});
+    const auto& stats = env.cache_stats();
+    auto read = [&] (schema_ptr s, mutation expected) {
+        expected.upgrade(s);
+        assert_that(env.make_reader(s, singular_range(expected), s->full_slice())).produces(expected).produces_end_of_stream();
+    };
+
+    read(env.schema, newer);
+    read(env.schema, older);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 2);
+
+    auto dropped_schema = schema_builder(env.schema).remove_column(to_bytes("c"), drop_ts).build();
+    env.cg->logstor_index().set_table_schema(dropped_schema);
+    read(dropped_schema, newer);
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 0);
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, 1);
+    read(dropped_schema, older);
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 1);
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, 1);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 2);
+
+    auto readded_schema = schema_builder(dropped_schema).with_column("c", utf8_type).build();
+    env.cg->logstor_index().set_table_schema(readded_schema);
+    read(readded_schema, newer);
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 3);
+    read(readded_schema, older);
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 2);
+}
+
+// A range read evicts, in the middle of its scan, a cached partition whose upgrade loses a cell that
+// is newer than a DROP COLUMN, and reads that partition from the disk. The other partitions of the
+// scan are hits (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_range_read_evicts_a_partition_that_an_upgrade_loses_a_cell_of) {
+    reader_test_env env(true, schema_builder(make_kv_schema()).with_column("c", utf8_type).build());
+    const auto drop_ts = api::timestamp_type(2);
+    auto keys = make_token_ordered_keys(env.schema, 3);
+    std::vector<mutation> ms;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        // Only the cell of the middle partition is newer than the drop.
+        const auto ts = i == 1 ? drop_ts + 1 : drop_ts - 1;
+        ms.push_back(make_kv_mutation_with_c(env.schema, keys[i], sstring(fmt::format("v{}", i)), sstring(fmt::format("c{}", i)), ts));
+    }
+    env.populate(ms);
+    const auto& stats = env.cache_stats();
+
+    // A range read does not fill the cache, so point reads fill it.
+    for (const auto& m : ms) {
+        assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
+    }
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 3);
+
+    auto read_all = [&] (schema_ptr s) {
+        auto rd = assert_that(env.make_reader(s, query::full_partition_range, s->full_slice()));
+        for (auto m : ms) {
+            m.upgrade(s);
+            rd.produces(m);
+        }
+        rd.produces_end_of_stream();
+    };
+
+    auto dropped_schema = schema_builder(env.schema).remove_column(to_bytes("c"), drop_ts).build();
+    env.cg->logstor_index().set_table_schema(dropped_schema);
+    read_all(dropped_schema);
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 2);
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, 1);
+
+    auto readded_schema = schema_builder(dropped_schema).with_column("c", utf8_type).build();
+    env.cg->logstor_index().set_table_schema(readded_schema);
+    read_all(readded_schema);
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 4);
+    BOOST_REQUIRE_EQUAL(stats.partition_removals, 1);
+}
+
 // The reader contract over a cached partition: next_partition() before the partition was entered
 // does not skip it, and a forwarding reader produces it in clustering sub-streams.
 SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_partition_navigation_on_a_hit) {

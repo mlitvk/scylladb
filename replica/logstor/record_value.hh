@@ -44,11 +44,11 @@ record_value encode_record_value(const frozen_mutation& m);
 // The partition that decode_record_value() returns.
 struct decoded_record_value {
     single_row_partition partition;
-    // The flag is true if the decode dropped a cell of a column that the schema of the decode dropped
-    // before the time of the cell. A later schema version that adds the column again can read the
-    // cell.
+    // The flag is true if the decode loses a cell of the record that a later schema version can
+    // read, as conversion_loses_readable_cell() defines it, of a column that the schema of the decode
+    // dropped.
     // An incomplete partition is right for a read under the schema of the decode. It must not go
-    // into the cache.
+    // into the cache, because a later schema version of the table can read the lost cell.
     bool incomplete = false;
 };
 
