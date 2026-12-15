@@ -14,11 +14,13 @@ namespace replica::logstor {
 
 // cached_partition_entry
 
-cached_partition_entry::cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition, cached_entry_slot& slot)
+cached_partition_entry::cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition,
+        is_incomplete incomplete, cached_entry_slot& slot)
         : _schema(std::move(schema))
         , _key(key)
         , _partition(partition.copy(*_schema))
-        , _slot_link(entangled::make_paired_with(slot._entry_link)) {
+        , _slot_link(entangled::make_paired_with(slot._entry_link))
+        , _incomplete(incomplete) {
 }
 
 void cached_partition_entry::upgrade(schema_ptr schema) {
@@ -81,6 +83,15 @@ std::optional<keyed_single_row_partition> cache_tracker::read_partition(const pr
         // The entry keeps its partition only under the current schema of the table, and a read under
         // another version gets an upgraded copy.
         if (e.schema()->version() != table_schema->version()) {
+            // The decode of an incomplete entry lost a cell that a later schema version can read, and
+            // `table_schema` can be the version that adds the column of the cell again. So the cache
+            // evicts the entry, and the next miss decodes the record again under `table_schema`.
+            // The cache does not check which columns `table_schema` adds again, because a schema
+            // change is rare and the miss costs one read of the record.
+            if (e.incomplete()) {
+                evict(pie);
+                return std::nullopt;
+            }
             with_allocator(allocator(), [&] {
                 e.upgrade(table_schema);
             });
@@ -120,14 +131,14 @@ std::optional<mutation> cache_tracker::peek(const primary_index_entry& pie, dht:
 }
 
 void cache_tracker::populate(const primary_index_entry& pie, const schema_ptr& schema, const partition_key& key,
-        const single_row_partition& partition) {
+        const single_row_partition& partition, is_incomplete incomplete) {
     _populate_section(region(), [&] {
         with_allocator(allocator(), [&] {
             if (pie._cached_entry) {
                 _shared_tracker.on_miss_already_populated();
                 return;
             }
-            auto* e = current_allocator().construct<cached_partition_entry>(schema, key, partition, pie._cached_entry);
+            auto* e = current_allocator().construct<cached_partition_entry>(schema, key, partition, incomplete, pie._cached_entry);
             get_lru().add(*e);
             _shared_tracker.on_partition_insert();
         });

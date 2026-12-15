@@ -297,10 +297,14 @@ future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const lo
 
     // The two records can have different schema versions, so the write merges them in the current
     // schema of the table.
+    // The decode drops a cell of a column that the schema dropped, also when the cell is newer than
+    // the drop, so the record that replaces the stored record does not have the cell.
+    // The decode throws at a cell of a newer schema version, so the write then fails and does not
+    // lose the cell.
     const schema_ptr schema = index.table_schema();
     auto outcome = merge_tied_records(schema, incoming.header.key,
-            decode_record_value(stored_record.value, *schema, stored_record.header, _segment_manager.column_mappings()),
-            decode_record_value(incoming.value, *schema, incoming.header, _segment_manager.column_mappings()));
+            decode_record_value(stored_record.value, *schema, stored_record.header, _segment_manager.column_mappings()).partition,
+            decode_record_value(incoming.value, *schema, incoming.header, _segment_manager.column_mappings()).partition);
     if (outcome.result == merge_result::stored_contains_incoming) {
         ++_stats.tied_writes_contained;
         co_return true;
