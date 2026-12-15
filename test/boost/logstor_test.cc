@@ -176,6 +176,18 @@ void write_and_flush_segment(logstor& ls, test_logstor_group& cg, const mutation
     write_and_flush_segment(ls, cg, std::span(&m, 1));
 }
 
+// Writes `older` and `newer` to one segment, each record under the schema of its mutation. A write
+// is stored under the schema of the table, so the table moves to the schema of `newer` between the
+// two writes, as an ALTER TABLE would.
+// The caller must create `cg` under the schema of `older`.
+void write_two_versions_and_flush_segment(logstor& ls, test_logstor_group& cg, const mutation& older, const mutation& newer) {
+    ls.write(older, cg.target(), db::no_timeout).get();
+    cg.logstor_index().set_table_schema(newer.schema());
+    ls.write(newer, cg.target(), db::no_timeout).get();
+    ls.flush_to_separator().get();
+    cg.flush_separator().get();
+}
+
 // Which side of a split a key falls on is decided by its token, so a split test needs its keys in
 // token order. Returns `count` distinct keys, sorted by token.
 std::vector<sstring> make_token_ordered_keys(schema_ptr schema, size_t count) {
@@ -3478,9 +3490,11 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rewrites_records_of_two_schema_
     auto setup_guard = std::make_optional(ls.get_compaction_manager().disable_compaction(cg).get());
 
     // Each write goes to a segment of its own. pk0 is written under both versions, and only the
-    // write under the altered schema is live.
+    // write under the altered schema is live. A write is stored under the schema of the table, so
+    // the table moves to the altered schema before the writes under it.
     write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
     write_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(2)));
+    cg.logstor_index().set_table_schema(altered);
     write_and_flush_segment(ls, cg, make_kv_mutation(altered, "pk2", "v2", api::timestamp_type(3)));
     write_and_flush_segment(ls, cg, make_kv_mutation(altered, "pk0", "v0-new", api::timestamp_type(4)));
     BOOST_REQUIRE_EQUAL(cg.logstor_segments().segment_count(), 4u);
@@ -3510,7 +3524,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rewrites_records_of_two_schema_
     BOOST_REQUIRE(std::ranges::contains(listed, schema->version()));
     BOOST_REQUIRE(std::ranges::contains(listed, altered->version()));
 
-    // A read under a version that no record was written under converts the records of both.
+    // The table moves to a version that no record was written under, and a read under this version
+    // converts the records of both.
+    cg.logstor_index().set_table_schema(latest);
     auto expect = [&] (sstring pk, sstring value, api::timestamp_type ts) {
         auto expected = make_kv_mutation(latest, pk, value, ts);
         auto actual = read_mutation(ls, latest, cg.logstor_index(), expected.decorated_key(), latest->full_slice()).get();
@@ -3617,11 +3633,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_estimates_the_schema_table_per_
     BOOST_REQUIRE_EQUAL(estimates.schema_table_size_estimate(schema->id()), 0u);
 
     // One segment holds a record of each version.
-    const std::array two_versions{
-        make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)),
-        make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(2)),
-    };
-    write_and_flush_segment(ls, cg, two_versions);
+    write_two_versions_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)),
+            make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(2)));
     BOOST_REQUIRE_EQUAL(cg.logstor_segments().segment_count(), 1u);
 
     auto entry_size = [&] (const schema_ptr& s) {
@@ -3664,11 +3677,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_drop_table_state_erases_the_column_mapping
     {
         test_logstor_group cg(schema, ls);
         auto guard = ls.get_compaction_manager().disable_compaction(cg).get();
-        const std::array two_versions{
-            make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)),
-            make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(3)),
-        };
-        write_and_flush_segment(ls, cg, two_versions);
+        write_two_versions_and_flush_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(2)),
+                make_kv_mutation(altered, "pk1", "v1", api::timestamp_type(3)));
         BOOST_REQUIRE_GT(estimates.schema_table_size_estimate(schema->id()), 0u);
         cg.logstor_index().clear().get();
         ls.get_segment_manager().discard_segments(cg).get();
@@ -4683,6 +4693,193 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_misses_after_an_eviction
     BOOST_REQUIRE_EQUAL(stats.partition_misses, 2);
     assert_that(env.make_reader(singular_range(m))).produces(m).produces_end_of_stream();
     BOOST_REQUIRE_EQUAL(stats.partition_hits, 2);
+}
+
+// Returns the schema version that an ADD COLUMN of the column c makes from `s`.
+static schema_ptr with_c(const schema_ptr& s, data_type type) {
+    return schema_builder(s).with_column("c", std::move(type)).build();
+}
+
+// Returns the schema version that a DROP COLUMN of the column c with USING TIMESTAMP `ts` makes from
+// `s`.
+static schema_ptr without_c(const schema_ptr& s, api::timestamp_type ts) {
+    return schema_builder(s).remove_column(to_bytes("c"), ts).build();
+}
+
+// Selects the reads of one run of a schema change story, see for_each_read_plan().
+struct read_plan {
+    // The bit i is set if the run skips the check number i of the story.
+    uint64_t skipped_checks = 0;
+    bool range_read_first = false;
+    size_t checks = 0;
+
+    bool next_check_is_skipped() {
+        return (skipped_checks >> checks++) & 1;
+    }
+};
+
+// A cached logstor table with the columns pk and v, and with a column c that the test adds and
+// drops while it writes and reads the table.
+// A test says what a client must see after each operation, and does not depend on how the cache
+// follows a schema change.
+class schema_change_table {
+public:
+    // The key of a row, and the value of c that a read must return, or nullopt for no value.
+    struct expected_row {
+        sstring key;
+        std::optional<data_value> c;
+    };
+
+private:
+    reader_test_env _env;
+    read_plan _plan;
+    schema_ptr _schema;
+    std::map<sstring, api::timestamp_type> _write_times;
+
+    static mutation make_row(const schema_ptr& s, const sstring& key, const std::optional<data_value>& c, api::timestamp_type ts) {
+        auto m = make_kv_mutation(s, key, "value-" + key, ts);
+        if (c) {
+            const auto& c_def = *s->get_column_definition("c");
+            m.partition().clustered_row(*s, clustering_key::make_empty()).cells().apply(*s, c_def,
+                    atomic_cell::make_live(*c_def.type, ts, c_def.type->decompose(*c)));
+        }
+        return m;
+    }
+
+    // Moves the written records to their segments, so that no move runs during the reads. A read of
+    // a record that moves does not fill the cache.
+    void flush() {
+        _env.ls.flush_to_separator().get();
+        _env.cg->flush_separator().get();
+    }
+
+    mutation_reader make_reader(const schema_ptr& s, const dht::partition_range& pr, bool bypass_cache) {
+        auto slice = partition_slice_builder(*s);
+        if (bypass_cache) {
+            slice.with_option<query::partition_slice::option::bypass_cache>();
+        }
+        return _env.make_reader(s, pr, slice.build());
+    }
+
+    void expect_range_read(const schema_ptr& s, const std::vector<mutation>& expected, bool bypass_cache) {
+        assert_that(make_reader(s, query::full_partition_range, bypass_cache)).produces(expected).produces_end_of_stream();
+    }
+
+    void expect_point_read(const schema_ptr& s, const mutation& expected, bool bypass_cache) {
+        assert_that(make_reader(s, singular_range(expected), bypass_cache)).produces(expected).produces_end_of_stream();
+    }
+
+public:
+    schema_change_table(schema_ptr s, read_plan plan)
+        : _env(true, s)
+        , _plan(plan)
+        , _schema(std::move(s))
+    { }
+
+    size_t checks() const {
+        return _plan.checks;
+    }
+
+    const schema_ptr& schema() const {
+        return _schema;
+    }
+
+    void alter(schema_ptr s) {
+        _schema = std::move(s);
+        _env.cg->logstor_index().set_table_schema(_schema);
+    }
+
+    void add_c(data_type type) {
+        alter(with_c(_schema, std::move(type)));
+    }
+
+    void drop_c(api::timestamp_type ts) {
+        alter(without_c(_schema, ts));
+    }
+
+    // Writes a row under the schema `s`, which can be older than the schema of the table if the
+    // schema of the coordinator is not up to date.
+    void write_under(const schema_ptr& s, const sstring& key, const data_value& c, api::timestamp_type ts, bool frozen = false) {
+        const auto m = make_row(s, key, c, ts);
+        if (frozen) {
+            _env.ls.write(freeze(m), *s, _env.cg->target(), db::no_timeout).get();
+        } else {
+            _env.ls.write(m, _env.cg->target(), db::no_timeout).get();
+        }
+        flush();
+        _write_times[key] = ts;
+    }
+
+    void write(const sstring& key, const data_value& c, api::timestamp_type ts) {
+        write_under(_schema, key, c, ts);
+    }
+
+    // Checks that each read under the schema `s` returns the rows `rows`, which are all the rows of
+    // the table. The reads are point reads and range reads, with the cache and with BYPASS CACHE.
+    // The check also requires that the cache serves a second read of each row, because the cached
+    // reads check nothing if the cache is not in use.
+    void expect_under(const schema_ptr& s, const std::vector<expected_row>& rows) {
+        if (_plan.next_check_is_skipped()) {
+            return;
+        }
+        std::vector<mutation> expected;
+        for (const auto& [key, c] : rows) {
+            expected.push_back(make_row(s, key, c, _write_times.at(key)));
+        }
+        std::ranges::sort(expected, mutation_decorated_key_less_comparator());
+
+        if (_plan.range_read_first) {
+            expect_range_read(s, expected, false);
+        }
+        for (const auto& m : expected) {
+            expect_point_read(s, m, false);
+            const auto hits = _env.cache_stats().partition_hits;
+            expect_point_read(s, m, false);
+            BOOST_REQUIRE_GT(_env.cache_stats().partition_hits, hits);
+            expect_point_read(s, m, true);
+        }
+        expect_range_read(s, expected, false);
+        expect_range_read(s, expected, true);
+    }
+
+    void expect(const std::vector<expected_row>& rows) {
+        expect_under(_schema, rows);
+    }
+};
+
+// Runs `story` on a new table of the schema `s` once for each way to read the table during the story.
+// A read can change the cache, but it must not change the result of a later read. So the runs cover
+// each subset of the checks of the story, and in each check a range read or a point read comes
+// first. The last check runs always, because the runs without it add nothing.
+static void for_each_read_plan(const schema_ptr& s, const std::function<void(schema_change_table&)>& story) {
+    for (const bool range_read_first : {false, true}) {
+        size_t checks = 1;
+        for (uint64_t skipped = 0; skipped < (uint64_t(1) << (checks - 1)); ++skipped) {
+            BOOST_TEST_CONTEXT(fmt::format("skipped checks: {:#b}, range read first: {}", skipped, range_read_first)) {
+                schema_change_table t(s, read_plan{.skipped_checks = skipped, .range_read_first = range_read_first});
+                story(t);
+                checks = t.checks();
+                BOOST_REQUIRE_GT(checks, 0);
+            }
+        }
+    }
+}
+
+// A coordinator that did not apply a DROP COLUMN yet can write a cell of the column that is newer
+// than the drop, to a replica that applied the drop. An ADD COLUMN must not bring back the cell,
+// because the table did not have the column when the write arrived.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_under_an_older_schema_does_not_bring_back_a_dropped_column) {
+    for (const bool frozen : {false, true}) {
+        for_each_read_plan(with_c(make_kv_schema(), utf8_type), [&] (schema_change_table& t) {
+            const auto old_schema = t.schema();
+            t.drop_c(1);
+            t.write_under(old_schema, "k", "x", 2, frozen);
+            t.expect({{"k", std::nullopt}});
+
+            t.add_c(utf8_type);
+            t.expect({{"k", std::nullopt}});
+        });
+    }
 }
 
 // The reader contract over a cached partition: next_partition() before the partition was entered
