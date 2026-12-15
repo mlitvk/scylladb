@@ -201,12 +201,12 @@ class logstor_single_key_reader : public logstor_reader_base {
         if (record.header.key.key() != _dk.key()) [[unlikely]] {
             co_await coroutine::return_exception(key_mismatch_error(_dk.key(), record.header.key.key(), where.location));
         }
-        auto partition = decode_record_value(record.value, *table_schema, record.header, _segment_manager.column_mappings());
+        auto decoded = decode_record_value(record.value, *table_schema, record.header, _segment_manager.column_mappings());
         if (_use_cache) {
-            _index.populate_cache(where.guard, key, where.location, *table_schema, _dk.key(), partition);
+            _index.populate_cache(where.guard, key, where.location, *table_schema, _dk.key(), decoded.partition, decoded.incomplete);
         }
         tracing::trace(_trace_state, "logstor_single_key_reader: fetched key {}", _dk);
-        begin(to_forward_schema(std::move(partition), *table_schema));
+        begin(to_forward_schema(std::move(decoded.partition), *table_schema));
     }
 
 public:
@@ -374,7 +374,7 @@ class logstor_range_reader : public logstor_reader_base {
         for (auto& slot : slots) {
             if (slot.record) {
                 auto partition = decode_record_value(slot.record->value, *batch.table_schema, slot.record->header,
-                        _segment_manager.column_mappings());
+                        _segment_manager.column_mappings()).partition;
                 slot.partition = make_pending(std::move(slot.record->header.key), to_forward_schema(std::move(partition), *batch.table_schema));
                 slot.record.reset();
             }

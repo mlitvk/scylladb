@@ -901,8 +901,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_merge_tied_records_of_two_schema_versions)
     mappings.add(*schema);
 
     auto merged = merge_tied_records(schema, incoming.decorated_key(),
-            decode_record_value(encode_record_value(stored), *schema, make_header(stored, ts), mappings),
-            decode_record_value(encode_record_value(incoming), *schema, make_header(incoming, ts), mappings));
+            decode_record_value(encode_record_value(stored), *schema, make_header(stored, ts), mappings).partition,
+            decode_record_value(encode_record_value(incoming), *schema, make_header(incoming, ts), mappings).partition);
     BOOST_REQUIRE(merged.result == merge_result::merged);
     assert_that(*merged.merged).is_equal_to(make_row_mutation(schema, ts, {{"v", "a"}, {"w", "b"}}));
 }
@@ -4478,7 +4478,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_rejects_a_cached_partiti
     primary_index_key key(ms[0].decorated_key());
     auto where = lookup_guarded_location(index, key, *env.schema);
     BOOST_REQUIRE(where);
-    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1]))));
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *ms[1].schema(), ms[1].key(), to_single_row_partition(mutation(ms[1])),
+            is_incomplete::no));
 
     auto rd = env.make_reader(singular_range(ms[0]));
     auto close_rd = deferred_close(rd);
@@ -4626,6 +4627,16 @@ public:
         write_under(_schema, key, c, ts);
     }
 
+    // Writes a row as a tablet stream does from a node that has the schema `s`, which can be newer
+    // than the schema of the table. A stream copies the record as it is, but a write converts it to
+    // the schema of the table, so the table has the schema `s` during the write.
+    void receive_stream_record(const schema_ptr& s, const sstring& key, const data_value& c, api::timestamp_type ts) {
+        const auto table_schema = _schema;
+        alter(s);
+        write(key, c, ts);
+        alter(table_schema);
+    }
+
     // Checks that each read under the schema `s` returns the rows `rows`, which are all the rows of
     // the table. The reads are point reads and range reads, with the cache and with BYPASS CACHE.
     // The check also requires that the cache serves a second read of each row, because the cached
@@ -4656,6 +4667,42 @@ public:
 
     void expect(const std::vector<expected_row>& rows) {
         expect_under(_schema, rows);
+    }
+
+    // Checks that each read of the row `key` fails, because its record has the column c, which the
+    // schema of the table does not have and did not drop.
+    void expect_unknown_column(const sstring& key) {
+        if (_plan.next_check_is_skipped()) {
+            return;
+        }
+        const auto row = make_row(_schema, key, std::nullopt, _write_times.at(key));
+        for (const auto& pr : {singular_range(row), query::full_partition_range}) {
+            for (const bool bypass_cache : {false, true}) {
+                auto rd = make_reader(_schema, pr, bypass_cache);
+                auto close_rd = deferred_close(rd);
+                BOOST_REQUIRE_EXCEPTION(read_mutation_from_mutation_reader(rd).get(), std::runtime_error,
+                        exception_predicate::message_contains("has no column c of type"));
+            }
+        }
+    }
+
+    // Checks that a write of the row `key` with the timestamp of its record fails, because the write
+    // merges the two records, and the record has the column c, which the schema of the table does not
+    // have and did not drop.
+    void expect_tied_write_fails(const sstring& key) {
+        const auto row = make_row(_schema, key, std::nullopt, _write_times.at(key));
+        BOOST_REQUIRE_EXCEPTION(_env.ls.write(row, _env.cg->target(), db::no_timeout).get(), std::runtime_error,
+                exception_predicate::message_contains("has no column c of type"));
+    }
+
+    // Returns true if the cache serves a point read of the row `key`.
+    bool read_is_a_hit(const sstring& key) {
+        const auto row = make_row(_schema, key, std::nullopt, _write_times.at(key));
+        const auto hits = _env.cache_stats().partition_hits;
+        auto rd = make_reader(_schema, singular_range(row), false);
+        auto close_rd = deferred_close(rd);
+        read_mutation_from_mutation_reader(rd).get();
+        return _env.cache_stats().partition_hits > hits;
     }
 };
 
@@ -4724,13 +4771,104 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_populate_cache_after_a_schema_change_is_re
     BOOST_REQUIRE(where);
     auto new_schema = schema_builder(env.schema).with_column("c", utf8_type).build();
     index.set_table_schema(new_schema);
-    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, *env.schema, ms[0].key(), to_single_row_partition(mutation(ms[0]))));
+    BOOST_REQUIRE(!index.populate_cache(where->guard, key, where->location, *env.schema, ms[0].key(), to_single_row_partition(mutation(ms[0])),
+            is_incomplete::no));
     BOOST_REQUIRE_EQUAL(stats.partition_insertions, 0);
 
     auto new_m = ms[0];
     new_m.upgrade(new_schema);
-    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *new_schema, new_m.key(), to_single_row_partition(mutation(new_m))));
+    BOOST_REQUIRE(index.populate_cache(where->guard, key, where->location, *new_schema, new_m.key(), to_single_row_partition(mutation(new_m)),
+            is_incomplete::no));
     BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+}
+
+// A DROP COLUMN with USING TIMESTAMP removes the cells that are not newer than the drop. A newer cell
+// is not visible while the table does not have the column, and comes back when the table adds the
+// column again (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_drop_and_add_column) {
+    for_each_read_plan(with_c(make_kv_schema(), utf8_type), [] (schema_change_table& t) {
+        // The newer cell is in the middle of the range read.
+        const auto keys = make_token_ordered_keys(t.schema(), 3);
+        const auto& older = keys[0];
+        const auto& newer = keys[1];
+        const auto& same_time = keys[2];
+        t.write(older, "x", 1);
+        t.write(newer, "y", 3);
+        t.write(same_time, "z", 2);
+
+        t.drop_c(2);
+        t.expect({{older, std::nullopt}, {newer, std::nullopt}, {same_time, std::nullopt}});
+
+        t.add_c(utf8_type);
+        t.expect({{older, std::nullopt}, {newer, "y"}, {same_time, std::nullopt}});
+    });
+}
+
+// A column that the table adds again with another type does not return the cells of the first type.
+// A cell that is newer than the drops comes back when the table has the first type again, and an
+// older cell does not (SCYLLADB-6611).
+SEASTAR_THREAD_TEST_CASE(test_logstor_drop_and_add_column_with_another_type) {
+    for_each_read_plan(with_c(make_kv_schema(), utf8_type), [] (schema_change_table& t) {
+        t.write("older", "x", 1);
+        t.write("newer", "y", 3);
+
+        t.drop_c(2);
+        t.add_c(int32_type);
+        t.expect({{"older", std::nullopt}, {"newer", std::nullopt}});
+
+        t.drop_c(2);
+        t.add_c(utf8_type);
+        t.expect({{"older", std::nullopt}, {"newer", "y"}});
+    });
+}
+
+// A tablet stream can give a node a record of a schema version that the node did not apply yet. A
+// read fails at a column that the node does not have, and returns the row after the node applies the
+// schema version.
+SEASTAR_THREAD_TEST_CASE(test_logstor_stream_record_of_a_newer_schema) {
+    for_each_read_plan(make_kv_schema(), [] (schema_change_table& t) {
+        const auto new_schema = with_c(t.schema(), utf8_type);
+        t.receive_stream_record(new_schema, "k", "x", 1);
+        t.expect_unknown_column("k");
+
+        t.alter(new_schema);
+        t.expect({{"k", "x"}});
+    });
+}
+
+// A write that finds a stored record of a newer schema version with its timestamp fails, because the
+// merge of the two records would lose the cell of the column that the table does not have yet. The
+// record stays, so a read returns the cell when the table gets the newer schema.
+SEASTAR_THREAD_TEST_CASE(test_logstor_tied_write_over_a_record_of_a_newer_schema_keeps_the_record) {
+    for_each_read_plan(make_kv_schema(), [] (schema_change_table& t) {
+        const auto newer_schema = with_c(t.schema(), utf8_type);
+        t.receive_stream_record(newer_schema, "k", "x", 1);
+        t.expect_tied_write_fails("k");
+
+        t.alter(newer_schema);
+        t.expect({{"k", "x"}});
+    });
+}
+
+// A cell that is not newer than the drop of its column does not remove its partition from the cache,
+// because no later schema version can read the cell.
+// The test checks the hits of the cache, because an eviction does not change the result of a read.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_keeps_a_partition_with_a_dropped_cell) {
+    for (const auto& new_type : {utf8_type, int32_type}) {
+        for (const auto ts : {api::timestamp_type(1), api::timestamp_type(2)}) {
+            schema_change_table t(with_c(make_kv_schema(), utf8_type), read_plan{});
+            t.write("cached before the drop", "x", ts);
+            t.write("cached after the drop", "x", ts);
+            BOOST_REQUIRE(!t.read_is_a_hit("cached before the drop"));
+
+            t.drop_c(2);
+            BOOST_REQUIRE(!t.read_is_a_hit("cached after the drop"));
+
+            t.add_c(new_type);
+            BOOST_REQUIRE(t.read_is_a_hit("cached before the drop"));
+            BOOST_REQUIRE(t.read_is_a_hit("cached after the drop"));
+        }
+    }
 }
 
 // The reader contract over a cached partition: next_partition() before the partition was entered

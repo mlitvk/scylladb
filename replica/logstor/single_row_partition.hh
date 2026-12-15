@@ -8,6 +8,7 @@
 #pragma once
 
 #include <optional>
+#include <seastar/util/bool_class.hh>
 #include "dht/decorated_key.hh"
 #include "mutation/mutation_partition.hh"
 #include "mutation/tombstone.hh"
@@ -16,6 +17,12 @@
 class mutation;
 
 namespace replica::logstor {
+
+// The value is `yes` for a partition that does not have a cell of its record, which a later schema
+// version can read.
+// An incomplete partition is right only while the table has the schema of the decode, because an
+// upgrade to a later version does not add the lost cell again.
+using is_incomplete = seastar::bool_class<struct is_incomplete_tag>;
 
 // A logstor partition as the cache holds it, and as a reader pushes it into its buffer as fragments
 // out of the cache or the record decoder. A logstor table has no clustering columns, so its
