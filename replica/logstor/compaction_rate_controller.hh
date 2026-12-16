@@ -10,6 +10,7 @@
 #include "backlog_controller.hh"
 #include "replica/logstor/compaction_policy.hh"
 #include "replica/logstor/segment_stats.hh"
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -38,7 +39,19 @@ constexpr std::chrono::milliseconds compaction_rate_control_period{250};
 // one burst of jobs, and the backlog is drained also when there are no writes.
 constexpr double compaction_backlog_drain_time = 60.0;
 
-// Commands how fast automatic compaction must reclaim segments, and measures if compaction keeps up.
+// The time constant, in seconds, over which the unspent rate is smoothed. The allocation rate is
+// not smoothed, see compaction_rate_controller::tick().
+constexpr double compaction_rate_measurement_time = 2.0;
+
+// The time constants of the shares demand, in seconds: how fast it increases while compaction
+// cannot use its rate, how fast it decreases while compaction has nothing to do, and how fast it
+// decreases while compaction uses its rate. See compaction_rate_controller.
+constexpr double compaction_shares_rise_time = 5.0;
+constexpr double compaction_shares_decay_time = 20.0;
+constexpr double compaction_shares_hold_decay_time = 120.0;
+
+// Commands how fast automatic compaction must reclaim segments, and decides how much CPU to ask for
+// it.
 //
 // The utilization threshold decides which segments to compact, and this controller decides how
 // fast. It commands a net reclaim rate, `n_in - n_out` per second:
@@ -56,14 +69,22 @@ constexpr double compaction_backlog_drain_time = 60.0;
 // periods the bucket keeps at most one batch of credit and of debt, so the credit shows how
 // compaction kept up with the rate over the last few periods only.
 //
-// The shares demand is the space pressure: 0 at or above the anchor of the curve, so compaction
-// runs at the minimum shares, and 1 at the space floor.
+// The CPU shares follow the bucket. Credit that spills over the cap while there are candidates is
+// rate that compaction could not use, and only more CPU can change that, so the shares demand
+// increases by the spilled fraction of the rate. No candidates means that more CPU does not help,
+// so the demand decreases. While compaction spends the bucket as fast as it fills, the demand
+// decreases slowly, so that it finds the lowest shares that use the rate.
+//
+// Below the anchor of the threshold curve the shares demand is at least the space pressure.
 class compaction_rate_controller {
 public:
     // The time constants are parameters, so that a test can change them. The engine uses the
     // defaults.
     struct tuning {
         double drain_time = compaction_backlog_drain_time;
+        double shares_rise_time = compaction_shares_rise_time;
+        double shares_decay_time = compaction_shares_decay_time;
+        double shares_hold_decay_time = compaction_shares_hold_decay_time;
     };
 
     // Holds the inputs of one sampling period. The counts are since the previous tick.
@@ -84,6 +105,9 @@ public:
         double burst_cap;
         // The time since the previous tick, in seconds.
         double dt;
+        // True when the last ranking found no batch with a net gain. More CPU does not help then,
+        // so the shares demand decreases.
+        bool candidates_empty;
     };
 
     compaction_rate_controller() = default;
@@ -98,27 +122,40 @@ public:
         _charged += estimate;
     }
     // Settles the charge of a job that ended: a job that reclaimed more than its `estimate` adds
-    // debt, and a job that reclaimed less gets a refund. A refund does not give back the part of a
-    // charge that a tick already dropped as debt.
+    // debt, and a job that reclaimed less gets a refund.
+    //
+    // A refund does not take the credit over the cap of the last tick, so that a job that fails or
+    // reclaims less than its estimate does not look like rate that compaction could not use. A
+    // refund also does not give back the part of a charge that a tick already dropped as debt.
     void settle_job(double estimate, double reclaimed) noexcept;
 
     // Returns the net reclaim rate that the controller commands, in segments per second.
     double rate() const noexcept { return _rate; }
     double credit() const noexcept { return _credit; }
+    // Returns the rate that compaction did not use, which is the credit that spilled over the cap
+    // per second, smoothed.
+    double unspent_rate() const noexcept { return _unspent_rate; }
     const compaction_backlog& backlog() const noexcept { return _backlog; }
     double space_pressure() const noexcept { return _pressure; }
     // The threshold that the selection applies now, which is the curve at the current free level.
     double utilization_threshold() const noexcept { return _threshold; }
     // The fewest candidates that a group must have now for a job, see effective_min_batch().
     size_t min_batch() const noexcept { return effective_min_batch(_pressure); }
+    // Returns the part of the range from the minimum to the maximum compaction shares that
+    // compaction asks for, in [0, 1]. It is at least the space pressure.
+    double shares_demand() const noexcept { return std::max(_demand, _pressure); }
 
 private:
     tuning _tuning;
     double _rate = 0;
     double _credit = 0;
+    double _unspent_rate = 0;
     compaction_backlog _backlog;
     double _pressure = 0;
     double _threshold = 1;
+    double _demand = 0;
+    // The burst cap of the last tick, which limits a refund.
+    double _burst_cap = 0;
     // The sum of the charges of the jobs in flight.
     double _charged = 0;
     // The debt that a tick dropped while jobs held their charges. A refund pays it first, so that a
@@ -127,10 +164,10 @@ private:
     double _forgiven = 0;
 };
 
-// Maps the shares demand of the rate controller, in [0, 1], to CPU shares: min_shares at 0, at or
-// above the threshold anchor, and logstor_compaction_max_shares at 1, at the space floor. The
-// function is linear, because the demand already has the shape of the shares ramp, see
-// compaction_rate_controller.
+// Maps the shares demand of the rate controller, in [0, 1], to CPU shares: min_shares at 0, when
+// compaction is idle above the threshold anchor, and logstor_compaction_max_shares at
+// 1, when compaction cannot use its rate or the disk is at the space floor. The function is linear,
+// because the demand already has the shape of the shares ramp, see compaction_rate_controller.
 class compaction_shares_controller : public backlog_controller {
 public:
     // The shares at or above the threshold anchor. It is the floor that the sstable compaction
