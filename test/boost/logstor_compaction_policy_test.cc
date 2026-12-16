@@ -516,6 +516,7 @@ struct controller_bench {
     uint64_t allocated_per_tick = 0;
     double burst_cap = 32;
     bool candidates_empty = false;
+    bool throttled = false;
     static constexpr double dt = 0.25;
 
     compaction_rate_controller::sample make_sample() const noexcept {
@@ -527,6 +528,7 @@ struct controller_bench {
             .burst_cap = burst_cap,
             .dt = dt,
             .candidates_empty = candidates_empty,
+            .throttled = throttled,
         };
     }
 
@@ -535,38 +537,43 @@ struct controller_bench {
             c.tick(make_sample());
         }
     }
-
-    // Charges all the credit of the bucket, as compaction that spends the rate as fast as it fills.
-    void spend(compaction_rate_controller& c) const noexcept {
-        c.charge_job(std::max(0.0, c.credit()));
-    }
 };
 
 } // anonymous namespace
 
-// With nothing under the threshold the controller commands the allocation rate. The bucket keeps at
-// most one batch of credit and of debt from one period to the next.
+// With nothing under the threshold the controller commands the allocation rate, and a driver that
+// starts a batch each time it can afford one runs at that rate. The bucket keeps at most one batch of
+// credit and of debt from one period to the next.
 SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_follows_the_write_rate) {
+    compaction_rate_controller controller;
+    // No job starts before the first tick gives a rate.
+    BOOST_REQUIRE(!controller.can_afford(1));
+
     controller_bench bench;
     bench.allocated_per_tick = 10;
-    compaction_rate_controller controller;
     bench.run(controller, 1);
     BOOST_REQUIRE_CLOSE(controller.rate(), 10 / controller_bench::dt, 1e-9);
     const auto accrual = controller.rate() * controller_bench::dt;
-    BOOST_REQUIRE_CLOSE(controller.credit(), accrual, 1e-9);
 
-    // Compaction that reclaims faster than the rate leaves a debt of at most one batch.
-    for (size_t i = 0; i < 400; ++i) {
-        controller.charge_job(2 * accrual);
+    double charged = 0;
+    constexpr size_t ticks = 400;
+    for (size_t i = 0; i < ticks; ++i) {
         bench.run(controller, 1);
-        BOOST_REQUIRE_GE(controller.credit(), -bench.burst_cap);
+        while (controller.can_afford(compaction_admission_credit)) {
+            controller.charge_job(compaction_admission_credit);
+            charged += compaction_admission_credit;
+        }
     }
-    // Compaction that spends more than its rate does not ask for more CPU.
+    BOOST_REQUIRE_CLOSE(charged, accrual * ticks, 1);
+    // A controller that spends its rate does not ask for more CPU.
     BOOST_REQUIRE_EQUAL(controller.shares_demand(), 0.0);
 
-    // An idle period saves at most one batch of credit.
     bench.run(controller, 40);
     BOOST_REQUIRE_LE(controller.credit(), bench.burst_cap + accrual);
+    controller.charge_job(1000);
+    bench.run(controller, 1);
+    BOOST_REQUIRE_GE(controller.credit(), -bench.burst_cap);
+    BOOST_REQUIRE(!controller.can_afford(1));
 }
 
 // A backlog under the threshold adds to the rate, so compaction runs also with no writes, and a
@@ -595,7 +602,8 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_drains_the_back
 }
 
 // The controller applies the curve and the minimum batch at the free level of each sample, so space
-// pressure adds fuller segments to the backlog.
+// pressure adds fuller segments to the backlog. At the space floor the throttle is off, and the
+// bucket keeps no debt from that time.
 SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_space_pressure) {
     controller_bench bench;
     // Dead segments, and segments about 0.65 and 0.9 full.
@@ -616,13 +624,24 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_space_pressure)
             BOOST_REQUIRE_EQUAL(controller.min_batch(), effective_min_batch(pressure));
             BOOST_REQUIRE_GT(controller.backlog().candidate_segments, previous_candidates);
             BOOST_REQUIRE_GE(controller.shares_demand(), pressure);
+            BOOST_REQUIRE_EQUAL(controller.bypassed(), available <= bench.space_floor);
         }
         previous_candidates = controller.backlog().candidate_segments;
     }
+
+    BOOST_REQUIRE(controller.can_afford(1000));
+    controller.charge_job(1000);
+    bench.run(controller, 1);
+    BOOST_REQUIRE_GE(controller.credit(), 0.0);
+
+    bench.available = 3 * bench.space_floor;
+    bench.run(controller, 1);
+    BOOST_REQUIRE(!controller.bypassed());
+    BOOST_REQUIRE_GE(controller.credit(), 0.0);
 }
 
-// The shares demand increases while compaction cannot use its rate, and decreases while there is
-// nothing to compact.
+// The shares demand increases while compaction cannot use its rate, and decreases while the throttle
+// holds compaction back or there is nothing to compact.
 SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_shares_demand) {
     controller_bench bench;
     bench.allocated_per_tick = 10;
@@ -633,9 +652,15 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_shares_demand) 
     const auto starved = controller.shares_demand();
     BOOST_REQUIRE_GT(starved, 0.5);
 
-    bench.candidates_empty = true;
+    bench.throttled = true;
     bench.run(controller, 8);
     BOOST_REQUIRE_LT(controller.shares_demand(), starved);
+
+    bench.throttled = false;
+    bench.candidates_empty = true;
+    const auto before = controller.shares_demand();
+    bench.run(controller, 8);
+    BOOST_REQUIRE_LT(controller.shares_demand(), before);
 
     // With no writes and no backlog there is no rate, and the demand decays to nothing.
     bench.candidates_empty = false;
@@ -658,7 +683,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_no_demand_after
     double peak = 0;
     for (size_t i = 0; i < 40; ++i) {
         bench.run(controller, 1);
-        bench.spend(controller);
+        while (controller.can_afford(compaction_admission_credit)) {
+            controller.charge_job(compaction_admission_credit);
+        }
         peak = std::max(peak, controller.shares_demand());
     }
     BOOST_REQUIRE_LT(peak, 0.1);
@@ -671,10 +698,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_demand_after_pr
     bench.allocated_per_tick = 10;
     bench.available = bench.space_floor;
     compaction_rate_controller controller;
-    for (size_t i = 0; i < 40; ++i) {
-        bench.run(controller, 1);
-        bench.spend(controller);
-    }
+    bench.run(controller, 40);
     BOOST_REQUIRE_EQUAL(controller.shares_demand(), 1.0);
 
     bench.available = 10000;
@@ -717,7 +741,9 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_compaction_rate_controller_refund_does_not
     // The other jobs spend the credit as fast as it fills.
     for (size_t i = 0; i < 20; ++i) {
         bench.run(controller, 1);
-        bench.spend(controller);
+        while (controller.can_afford(compaction_admission_credit)) {
+            controller.charge_job(compaction_admission_credit);
+        }
     }
     BOOST_REQUIRE_EQUAL(controller.unspent_rate(), 0.0);
 
