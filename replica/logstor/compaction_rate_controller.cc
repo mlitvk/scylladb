@@ -55,6 +55,7 @@ void compaction_rate_controller::tick(const sample& s) noexcept {
     _pressure = compaction_space_pressure(s.available_segments, s.curve);
     _threshold = effective_utilization_threshold(s.available_segments, s.curve);
     _backlog = reclaimable_backlog(s.utilization, _threshold);
+    _bypassed = _pressure >= 1;
 
     // The allocation rate is not smoothed. The credit bucket integrates it, so the next period
     // corrects the error of one period, and a filter would only add delay when the write rate
@@ -62,26 +63,31 @@ void compaction_rate_controller::tick(const sample& s) noexcept {
     const auto alloc_rate = double(s.segments_allocated) / s.dt;
     _rate = alloc_rate + _backlog.reclaimable_segments / _tuning.drain_time;
     // Credit over the cap is rate that compaction did not use. Measure it before the cap applies.
-    // It shows that compaction needs more CPU only while there are candidates. Otherwise, when
-    // candidates come back, the spill of the idle time would increase the demand.
-    const auto spilled = !s.candidates_empty ? std::max(0.0, _credit - s.burst_cap) : 0.0;
+    // It shows that compaction needs more CPU only while there are candidates and the throttle does
+    // not hold them back. Otherwise, when candidates come back, the spill of the idle time would
+    // increase the demand.
+    const auto may_use_cpu = !s.candidates_empty && !s.throttled && !_bypassed;
+    const auto spilled = may_use_cpu ? std::max(0.0, _credit - s.burst_cap) : 0.0;
     _unspent_rate = smooth_rate(_unspent_rate, spilled / s.dt, s.dt, compaction_rate_measurement_time);
     // The accrual of the period is always added in full. Only what the bucket keeps between periods
     // is limited, in both directions, because a limit on the accrual would limit the rate to one
-    // batch per period. The debt comes from jobs that reclaim faster than the rate.
-    const auto floor = -s.burst_cap;
+    // batch per period. The debt comes from jobs that start on partial credit. While the throttle
+    // is off the bucket keeps no debt, because otherwise compaction would stall on that debt when
+    // the throttle comes back on.
+    const auto floor = _bypassed ? 0.0 : -s.burst_cap;
     if (_credit < floor) {
         _forgiven = std::min(_charged, _forgiven + (floor - _credit));
     }
     _credit = std::clamp(_credit, floor, s.burst_cap) + _rate * s.dt;
     _burst_cap = s.burst_cap;
 
-    // When there are no candidates, more CPU does not help, so the demand decreases. Otherwise the
-    // demand increases by the spilled fraction of the rate and decreases slowly. The controller
-    // measures the spill and not the delivered rate, because a job delivers its segments only when
-    // it ends.
+    // When there are no candidates, or a job waited for credit, more CPU does not help, so the
+    // demand decreases. Otherwise the demand increases by the spilled fraction of the rate and
+    // decreases slowly. The controller measures the spill and not the delivered rate, because a job
+    // delivers its segments only when it ends, and a shard with one group cannot wait for credit
+    // while its job runs.
     const auto idle = s.candidates_empty || !(_rate > 0);
-    if (idle) {
+    if (idle || s.throttled) {
         _demand -= _demand * s.dt / _tuning.shares_decay_time;
     } else {
         const auto unspent_fraction = std::min(1.0, _unspent_rate / _rate);
