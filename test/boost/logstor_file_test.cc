@@ -53,12 +53,15 @@ namespace {
 
 constexpr uint64_t test_file_size = 256 * 1024;
 constexpr uint64_t configured_segment_size = 128 * 1024;
+// The tests use the files of shards 0 and 1, so the shard count of the configuration is above 1.
+constexpr unsigned test_shard_count = 4;
 
 file_manager_config make_config(const tmpdir& dir, uint64_t file_count, bool format_on_startup, bool sparse_files = true,
         uint64_t file_size = test_file_size) {
     return file_manager_config{
         .base_dir = dir.path(),
         .shard = this_shard_id(),
+        .shard_count = test_shard_count,
         .file_size = file_size,
         .segment_size = configured_segment_size,
         .file_count = file_count,
@@ -509,6 +512,34 @@ SEASTAR_THREAD_TEST_CASE(test_store_manifest_rejects_a_manifest_that_this_releas
 
     write_bytes(manifest_path(dir), std::vector<char>(good.begin(), good.begin() + 40));
     require_read_fails("size 40");
+}
+
+// Checks that recovery fails on a data file of a shard at or above the shard count, and changes
+// nothing on disk then. A temporary file or a manifest of such a shard does not fail the recovery.
+SEASTAR_THREAD_TEST_CASE(test_file_manager_refuses_the_data_files_of_a_removed_shard) {
+    tmpdir dir;
+    const auto cfg = make_config(dir, 2, false);
+    const auto removed_shard = cfg.shard_count;
+    write_store_manifest(manifest_path(dir, removed_shard), make_store_manifest(test_file_size, configured_segment_size)).get();
+    make_file(file_name::data(removed_shard, 0).tmp().in(dir.path()));
+    {
+        file_manager files(cfg);
+        auto stop = defer([&files] noexcept { files.stop().get(); });
+        recover(files);
+    }
+
+    const auto temporary_file = file_name::data(this_shard_id(), 1).tmp().in(dir.path());
+    make_file(temporary_file);
+    make_file(file_name::data(removed_shard, 0).in(dir.path()));
+    make_file(file_name::data(removed_shard + 1, 3).in(dir.path()));
+    {
+        file_manager files(cfg);
+        auto stop = defer([&files] noexcept { files.stop().get(); });
+        auto recovery = files.start_recovery();
+        BOOST_REQUIRE_EXCEPTION(recovery.open_found_files().get(), std::runtime_error,
+                exception_predicate::message_contains(fmt::format("has data files of shard {}, but the node has {} shards", removed_shard + 1, test_shard_count)));
+    }
+    BOOST_REQUIRE(on_disk(temporary_file));
 }
 
 // Checks that two file managers of different shards share the base directory, and that each file

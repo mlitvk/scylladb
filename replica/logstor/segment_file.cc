@@ -191,18 +191,31 @@ future<file_id_t> file_manager::recovery::open_found_files() {
 
     std::set<file_id_t> found_file_ids;
     std::vector<sstring> temporary_files;
+    std::optional<unsigned> highest_removed_shard;
     co_await lister::scan_dir(files._cfg.base_dir, lister::dir_entry_types::of<directory_entry_type::regular>(),
             [&] (fs::path dir, directory_entry de) {
         const auto name = file_name::parse(de.name);
-        if (name && name->shard() == files._cfg.shard) {
+        if (!name) {
+            return make_ready_future<>();
+        }
+        if (name->shard() == files._cfg.shard) {
             if (name->is_tmp()) {
                 temporary_files.push_back((dir / de.name).string());
             } else if (name->kind() == file_name::component::data) {
                 found_file_ids.insert(*name->file_id());
             }
+        } else if (name->shard() >= files._cfg.shard_count && !name->is_tmp() && name->kind() == file_name::component::data) {
+            highest_removed_shard = std::max(highest_removed_shard.value_or(0), name->shard());
         }
         return make_ready_future<>();
     });
+    // A temporary file or a manifest of a removed shard holds no record, so only a data file fails
+    // the start.
+    if (highest_removed_shard) {
+        throw std::runtime_error(fmt::format("The logstor directory {} has data files of shard {}, but the node has {} shards, "
+                "so no shard reads the records of these files. Start the node with at least {} shards.",
+                files._cfg.base_dir.string(), *highest_removed_shard, files._cfg.shard_count, *highest_removed_shard + 1));
+    }
     logstor_logger.info("Recovery: found {} files for shard {} in {}", found_file_ids.size(), files._cfg.shard, files._cfg.base_dir.string());
 
     // A temporary file is from a format or a manifest write that did not finish. The next format or

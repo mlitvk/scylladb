@@ -174,6 +174,8 @@ struct file_manager_config {
     // The file manager puts this shard in the names of its files, and it makes, finds and removes
     // only the files of this shard, so that the files of all the shards can share the base directory.
     unsigned shard;
+    // The shard count of the node. No shard reads the files of a shard at or above this count.
+    unsigned shard_count;
     uint64_t file_size;
     // The file manager only checks the segment size against the manifest of the store.
     uint64_t segment_size;
@@ -247,6 +249,8 @@ public:
         // When the shard has no data file, writes the manifest of a new store.
         // Throws std::runtime_error if the shard has data files and either no manifest or a manifest
         // of another geometry than the configuration.
+        // Throws std::runtime_error, and changes nothing on disk, if the base directory has a data file
+        // of a shard at or above the shard count, because no shard reads the records of that file.
         future<file_id_t> open_found_files();
 
         // Removes the found files at or above the configured count that hold no used segment, from

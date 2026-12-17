@@ -916,6 +916,7 @@ static file_manager_config make_file_manager_config(const segment_manager_config
     return file_manager_config{
         .base_dir = config.base_dir,
         .shard = this_shard_id(),
+        .shard_count = smp::count,
         .file_size = config.file_size,
         .segment_size = config.segment_size,
         .file_count = geometry.file_count(),
