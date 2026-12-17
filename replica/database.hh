@@ -1902,6 +1902,9 @@ private:
             db::per_partition_rate_limit::info,
             bool /* skip_large_data_guardrails */> _apply_stage;
 
+    // Holds the logstor options of cluster config on this shard, also on a node with no logstor.
+    // The declaration comes before `_logstor`, which observes the value sources of the struct.
+    std::unique_ptr<logstor::cluster_options> _logstor_cluster_options;
     // Declared ahead of the tables, since a logstor table holds a pointer to it and its compaction
     // groups reach for its compaction manager as they are destroyed, so it has to outlive them.
     std::unique_ptr<logstor::logstor> _logstor;
@@ -2324,6 +2327,9 @@ public:
         return *_logstor_catalog;
     }
     size_t get_logstor_index_entries_memory_usage() const;
+    logstor::cluster_options& logstor_cluster_options() noexcept {
+        return *_logstor_cluster_options;
+    }
     void update_dirty_memory_threshold(size_t reserved_memory);
     // Space the logstor segments holding data take on this shard, which is less than the space of
     // the files logstor has allocated to hold them. Zero when logstor is unused.
