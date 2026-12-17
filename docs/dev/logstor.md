@@ -194,8 +194,9 @@ of the group.
 A shard rejects the writes to logstor tables that add live records before its store is full,
 because compaction needs free segments to reclaim the space of the dead records.
 
-The limit is `logstor_critical_disk_utilization_level` (0.9 by default) of the usable capacity of
-the shard: its logstor disk less the segments that the segment pool keeps for compaction. The live
+The limit is `logstor_critical_disk_utilization_level` (0.9 by default), an option of cluster
+config, of the usable capacity of the shard: its logstor disk less the segments that the segment
+pool keeps for compaction. The live
 records count with the padding of their frames, because the padding fills the store too, and the
 check also counts the writes in flight, so that many writes near the limit cannot all pass.
 
@@ -214,8 +215,8 @@ packing.
 A shard rejects the writes to logstor tables that add a key before the index fills the memory of the
 shard, because the index holds an entry in memory for each key, and nothing evicts an entry.
 
-The limit is `logstor_critical_memory_utilization_level` (0.6 by default) of the memory of the
-shard, and the shard compares it with its logstor memory, most of which is the index. The shard
+The limit is `logstor_critical_memory_utilization_level` (0.6 by default), an option of cluster
+config, of the memory of the shard, and the shard compares it with its logstor memory, most of which is the index. The shard
 measures this memory every 5 seconds. So the memory can pass the limit by the keys that the writes
 add in that time, and a shard that goes back under the limit accepts new keys again at its next
 measurement.
@@ -230,6 +231,22 @@ the keys that tablet migration and recovery add to a shard.
 The default leaves room for the other users of the memory: at this level the index can take up to
 0.71 of the shard memory, because LSA keeps up to 15% of the memory of the index free, and the
 memtables then get 0.20.
+
+## Options in Cluster Config
+
+The two levels are options of cluster config, and not of `scylla.yaml`. Each option has a value at
+the `CLUSTER`, `DATACENTER`, `RACK` and `NODE` scopes, and a node uses the value of the narrowest
+scope that has one, for example:
+
+```cql
+ALTER CLUSTER WITH logstor_critical_disk_utilization_level = 0.85;
+ALTER NODE <host_id> WITH logstor_critical_memory_utilization_level = 0.5;
+```
+
+`replica::logstor::cluster_config_listener` gives each shard the value of its node when cluster
+config delivers it, and again when the value changes. A node that restarts gets the stored values
+before logstor recovery, and a new node gets them with the group0 state when it joins the cluster.
+Until then, a shard uses the defaults.
 
 ## Measuring Performance
 

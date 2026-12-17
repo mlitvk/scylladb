@@ -1894,6 +1894,10 @@ private:
 
     // Declared ahead of the tables, since a logstor table holds a pointer to it and its compaction
     // groups reach for its compaction manager as they are destroyed, so it has to outlive them.
+    // The levels of the logstor of this shard. Cluster config sets them, and the logstor observes
+    // them, so they are declared before it.
+    utils::updateable_value_source<double> _logstor_critical_disk_utilization_level{logstor::default_critical_disk_utilization_level};
+    utils::updateable_value_source<double> _logstor_critical_memory_utilization_level{logstor::default_critical_memory_utilization_level};
     std::unique_ptr<logstor::logstor> _logstor;
     // The tables of this shard as logstor recovery and the adoption of a streamed segment see them.
     // Set with _logstor.
@@ -2314,6 +2318,8 @@ public:
         return *_logstor_catalog;
     }
     size_t get_logstor_index_entries_memory_usage() const;
+    void set_logstor_critical_disk_utilization_level(double level);
+    void set_logstor_critical_memory_utilization_level(double level);
     void update_dirty_memory_threshold(size_t reserved_memory);
     // Space the logstor segments holding data take on this shard, which is less than the space of
     // the files logstor has allocated to hold them. Zero when logstor is unused.

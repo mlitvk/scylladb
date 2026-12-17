@@ -1171,9 +1171,9 @@ database::init_logstor() {
             .split_compaction_sg = _dbcfg.maintenance_scheduling_group,
         },
         .flush_sg = _dbcfg.commitlog_scheduling_group,
-        .critical_disk_utilization_level = _cfg.logstor_critical_disk_utilization_level,
+        .critical_disk_utilization_level = utils::updateable_value<double>(_logstor_critical_disk_utilization_level),
         .available_memory = _dbcfg.available_memory,
-        .critical_memory_utilization_level = _cfg.logstor_critical_memory_utilization_level,
+        .critical_memory_utilization_level = utils::updateable_value<double>(_logstor_critical_memory_utilization_level),
     };
     _logstor = std::make_unique<logstor::logstor>(std::move(cfg), _row_cache_tracker);
     _logstor_catalog = std::make_unique<database_logstor_catalog>(*this);
@@ -3402,6 +3402,14 @@ size_t database::get_logstor_index_entries_memory_usage() const {
     });
 
     return m;
+}
+
+void database::set_logstor_critical_disk_utilization_level(double level) {
+    _logstor_critical_disk_utilization_level.set(level);
+}
+
+void database::set_logstor_critical_memory_utilization_level(double level) {
+    _logstor_critical_memory_utilization_level.set(level);
 }
 
 uint64_t database::get_logstor_disk_space_used() const {

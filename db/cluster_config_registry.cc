@@ -28,6 +28,7 @@
 
 #include "db/object_storage_endpoint_param.hh"
 #include "gms/feature_service.hh"
+#include "replica/logstor/logstor_fwd.hh"
 #include "types/types.hh"
 #include "utils/chunked_string.hh"
 #include "utils/log.hh"
@@ -249,6 +250,27 @@ constexpr std::array registry_options = {
         .scopes = scope_set::of<scope::cluster>(),
         .default_value = int64_t(64),
         .valid_range = integer_range{.min = 32, .max = 1024 * 1024},
+    },
+    // The two logstor levels are settings of a node, so that a datacenter, a rack or a node with other
+    // hardware can have a level of its own.
+    option{
+        .name = option_name::logstor_critical_disk_utilization_level,
+        .description = "For logstor, which is experimental: the fraction of the usable logstor store of a shard that live data may take. "
+                "Above it, the shard rejects the writes to logstor tables that add live data, with a critical disk utilization error. "
+                "A delete or an overwrite of an existing key passes when its record is not larger than the old one, so that the shard can go back under the level. "
+                "The usable store is the logstor disk of the shard less the segments that logstor keeps for compaction. A value of 1 disables the check",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_critical_disk_utilization_level,
+        .valid_range = floating_point_range::make({0, false}, {1}),
+    },
+    option{
+        .name = option_name::logstor_critical_memory_utilization_level,
+        .description = "For logstor, which is experimental: the fraction of the memory of a shard that logstor may take, most of which is the index "
+                "of the keys of the logstor tables. Above it, the shard rejects the writes to logstor tables that add a key, with a critical "
+                "disk utilization error. A delete or an overwrite of an existing key passes. A value of 1 disables the check",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_critical_memory_utilization_level,
+        .valid_range = floating_point_range::make({0, false}, {1}),
     },
 };
 

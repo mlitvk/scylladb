@@ -10,7 +10,7 @@
 // Forward declarations of the logstor types that replica::database, replica::table and
 // replica::compaction_group refer to. Those headers are included nearly everywhere, so they
 // declare logstor rather than include it, and only the files that use logstor include it.
-// The header also holds the defaults of the logstor options that db::config gives.
+// The header also holds the defaults of the logstor options in cluster config.
 
 namespace replica::logstor {
 
@@ -24,12 +24,12 @@ struct segment_snapshot;
 class segment_stream_sink;
 class recovery_catalog;
 
-// The default of the logstor_critical_disk_utilization_level option. A shard also uses this level
-// when the configured level is not in (0, 1] at start.
+// The default of the logstor_critical_disk_utilization_level option. A shard uses this level until
+// cluster config gives it the level of its node.
 inline constexpr double default_critical_disk_utilization_level = 0.9;
 
-// The default of the logstor_critical_memory_utilization_level option. A shard also uses this
-// level when the configured level is not in (0, 1] at start.
+// The default of the logstor_critical_memory_utilization_level option. A shard uses this level
+// until cluster config gives it the level of its node.
 // The level counts the used space of the index regions, and the regions can take up to the used
 // space divided by 0.85, because LSA does not compact a segment that is more than 85% used. So at
 // 0.6 the index regions and the memtables leave about a tenth of the shard memory to other users.
