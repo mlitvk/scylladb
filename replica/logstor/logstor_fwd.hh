@@ -28,4 +28,11 @@ class recovery_catalog;
 // when the configured level is not in (0, 1] at start.
 inline constexpr double default_critical_disk_utilization_level = 0.9;
 
+// The default of the logstor_critical_memory_utilization_level option. A shard also uses this
+// level when the configured level is not in (0, 1] at start.
+// The level counts the used space of the index regions, and the regions can take up to the used
+// space divided by 0.85, because LSA does not compact a segment that is more than 85% used. So at
+// 0.6 the index regions and the memtables leave about a tenth of the shard memory to other users.
+inline constexpr double default_critical_memory_utilization_level = 0.6;
+
 } // namespace replica::logstor

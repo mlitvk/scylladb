@@ -209,6 +209,28 @@ The default leaves room for compaction: a compaction of `n` segments frees a seg
 than `1 - 1/n` of them is live, and a full segment can lose up to one frame or one 4 KiB block to
 packing.
 
+## Memory Level
+
+A shard rejects the writes to logstor tables that add a key before the index fills the memory of the
+shard, because the index holds an entry in memory for each key, and nothing evicts an entry.
+
+The limit is `logstor_critical_memory_utilization_level` (0.6 by default) of the memory of the
+shard, and the shard compares it with its logstor memory, most of which is the index. The shard
+measures this memory every 5 seconds. So the memory can pass the limit by the keys that the writes
+add in that time, and a shard that goes back under the limit accepts new keys again at its next
+measurement.
+
+A write of a new key over the limit fails with the error of the space level, so the shard affects
+the cluster in the same way. Over the limit, the shard still admits the writes to the keys that it
+has, such as an overwrite or a delete, because they add no index entry. A delete does not bring the
+shard back under the level, because the tombstone keeps the index entry of its key. Only a truncate,
+a drop, or the migration of tablets to other nodes frees index memory. The level does not limit
+the keys that tablet migration and recovery add to a shard.
+
+The default leaves room for the other users of the memory: at this level the index can take up to
+0.71 of the shard memory, because LSA keeps up to 15% of the memory of the index free, and the
+memtables then get 0.20.
+
 ## Measuring Performance
 
 Two tests measure the cost of a logstor operation on one node, at two levels.

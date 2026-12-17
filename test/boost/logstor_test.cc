@@ -2114,11 +2114,9 @@ public:
     sstring value = sstring(3900, 'v');
     int next_key = 0;
 
-    explicit space_level_test_store(double initial_level)
+    explicit space_level_test_store(double initial_level, logstor_params params = {})
         : level(initial_level)
-        , ls(make_test_logstor_config(dir.path(), logstor_params{
-                .critical_disk_utilization_level = utils::updateable_value<double>(level),
-            }), cache.shared_tracker) {
+        , ls(make_test_logstor_config(dir.path(), with_level(std::move(params), level)), cache.shared_tracker) {
         test_recovery_catalog no_tables;
         ls.do_recovery(no_tables).get();
         ls.start().get();
@@ -2134,6 +2132,11 @@ public:
         run_teardown_step("flush the separator", [&] { cg->flush_separator().get(); });
         cg.reset();
         run_teardown_step("stop the store", [&] { ls.stop().get(); });
+    }
+
+    static logstor_params with_level(logstor_params params, utils::updateable_value_source<double>& level) {
+        params.critical_disk_utilization_level = utils::updateable_value<double>(level);
+        return params;
     }
 
     // Runs `step`, and reports its failure as a failed check, which does not throw.
@@ -2432,6 +2435,116 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_space_level_counts_the_writes_in_flight) {
     BOOST_REQUIRE_GT(rejected, 0);
     BOOST_REQUIRE_LT(rejected, parallel_writes);
     BOOST_REQUIRE_LE(store.sm().live_padded_record_bytes(), limit);
+}
+
+// The shard memory of the stores of the memory level tests. A test gives its store a memory usage
+// in these units, so that it does not depend on the memory that the store takes.
+static constexpr size_t memory_level_test_shard_memory = 1000;
+
+// Returns the parameters of a store whose memory level the test changes through `level`.
+static logstor_params memory_level_params(utils::updateable_value_source<double>& level) {
+    return logstor_params{
+        .available_memory = memory_level_test_shard_memory,
+        .critical_memory_utilization_level = utils::updateable_value<double>(level),
+    };
+}
+
+static bool is_memory_rejection(std::exception_ptr ep) {
+    auto* ex = try_catch<replica::critical_disk_utilization_exception>(ep);
+    return ex && std::string_view(ex->what()).find("logstor memory at") != std::string_view::npos;
+}
+
+// Checks that a shard above its memory level rejects the writes that add a key to the index with
+// the critical disk utilization error, and accepts the writes to the keys that the index has.
+SEASTAR_THREAD_TEST_CASE(test_logstor_rejects_a_new_key_over_the_memory_level) {
+    utils::updateable_value_source<double> level(0.5);
+    space_level_test_store store(1.0, memory_level_params(level));
+    const size_t limit = memory_level_test_shard_memory / 2;
+
+    store.ls.update_memory_usage(limit);
+    store.write(0, store.value).get();
+    store.write(1, store.value).get();
+
+    store.ls.update_memory_usage(limit + 1);
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.write(2, store.value))));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 1);
+    BOOST_REQUIRE(!store.read(2));
+
+    // An overwrite, also with a larger record, and a delete of an existing key add no index entry.
+    store.write(0, store.larger_value(), 1).get();
+    store.remove(1, 1).get();
+    // A delete of a key that the index does not have adds an index entry.
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.remove(2, 1))));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 2);
+
+    store.ls.update_memory_usage(limit);
+    store.write(2, store.value).get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 2);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 0);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "write_failures"), 0);
+}
+
+// Checks that on a shard above both levels the memory level rejects a new key before the space
+// check counts the write, and that the space check still decides on a write to an existing key.
+SEASTAR_THREAD_TEST_CASE(test_logstor_memory_level_rejects_a_new_key_before_the_space_check) {
+    utils::updateable_value_source<double> level(0.5);
+    space_level_test_store store(1.0, memory_level_params(level));
+    store.write(0, store.value).get();
+    store.write(1, store.value).get();
+    // The two records take more than this fraction of the usable capacity.
+    store.level.set(0.0001);
+    store.ls.update_memory_usage(memory_level_test_shard_memory);
+
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.write(2, store.value))));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 1);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_space"), 0);
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_admitted_over_space_level"), 0);
+
+    store.write(0, sstring(store.value.size(), 'w'), 1).get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_admitted_over_space_level"), 1);
+    BOOST_REQUIRE(is_space_rejection(failure_of(store.write(1, store.larger_value(), 1))));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 1);
+}
+
+// Checks that a live update of the memory level takes effect at the next write, with no new memory
+// usage, and that a level outside (0, 1] leaves the level before it in effect.
+SEASTAR_THREAD_TEST_CASE(test_logstor_memory_level_applies_a_live_update) {
+    utils::updateable_value_source<double> level(1.0);
+    space_level_test_store store(1.0, memory_level_params(level));
+
+    // The level of 1 disables the check, also for a usage above the shard memory.
+    store.ls.update_memory_usage(2 * memory_level_test_shard_memory);
+    store.write_new_key().get();
+
+    store.ls.update_memory_usage(memory_level_test_shard_memory * 7 / 10);
+    level.set(0.6);
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.write_new_key())));
+    level.set(0.8);
+    store.write_new_key().get();
+
+    level.set(0.6);
+    level.set(0);
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.write_new_key())));
+    level.set(1.5);
+    BOOST_REQUIRE(is_memory_rejection(failure_of(store.write_new_key())));
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 3);
+
+    level.set(1.0);
+    store.write_new_key().get();
+}
+
+// Checks that a memory level outside (0, 1] at start leaves the default level in effect.
+SEASTAR_THREAD_TEST_CASE(test_logstor_keeps_the_default_memory_level_for_a_level_outside_the_range_at_start) {
+    for (double bad_level : {0.0, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+        utils::updateable_value_source<double> level(bad_level);
+        space_level_test_store store(1.0, memory_level_params(level));
+        const auto limit = static_cast<size_t>(default_critical_memory_utilization_level * memory_level_test_shard_memory);
+
+        store.ls.update_memory_usage(limit);
+        store.write_new_key().get();
+        store.ls.update_memory_usage(limit + 1);
+        BOOST_REQUIRE(is_memory_rejection(failure_of(store.write_new_key())));
+    }
 }
 
 // Checks that a group discarded while the separator still holds unflushed records for it gives up

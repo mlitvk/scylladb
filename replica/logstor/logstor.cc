@@ -162,6 +162,74 @@ void space_check::check_under_level() noexcept {
     }
 }
 
+memory_check::memory_check(size_t available_memory, utils::updateable_value<double> level)
+        : _available_memory(available_memory)
+        , _level(std::move(level))
+        , _level_observer(_level.observe([this] (double level) {
+            if (set_level(level)) {
+                logstor_logger.info("Updating the critical memory utilization level to {}", level);
+                log_level_crossing();
+            }
+        })) {
+    // A level outside the range leaves the default level in effect, as a live update to such a
+    // level leaves the level before it.
+    if (!set_level(_level())) {
+        set_level(_level_in_effect);
+    }
+}
+
+void memory_check::update(size_t usage) noexcept {
+    _usage = usage;
+    log_level_crossing();
+}
+
+std::expected<void, std::exception_ptr> memory_check::admit(const primary_index& index, const primary_index_key& key) {
+    if (_usage > _limit) [[unlikely]] {
+        if (!index.find(key)) {
+            ++_writes_rejected;
+            return std::unexpected(std::make_exception_ptr(replica::critical_disk_utilization_exception(fmt::format(
+                    "rejected write mutation: logstor memory at {:.0f}% of the shard memory", 100.0 * _usage / _available_memory))));
+        }
+    }
+    return {};
+}
+
+uint64_t memory_check::writes_rejected() const noexcept {
+    return _writes_rejected;
+}
+
+bool memory_check::set_level(double level) noexcept {
+    if (!(level > 0 && level <= 1)) {
+        logstor_logger.warn("Ignoring the critical memory utilization level {}, because it is not in (0, 1]. The level {} stays in effect",
+                level, _level_in_effect);
+        return false;
+    }
+    _level_in_effect = level;
+    _limit = level < 1
+            ? static_cast<size_t>(level * _available_memory)
+            : std::numeric_limits<size_t>::max();
+    return true;
+}
+
+void memory_check::log_level_crossing() noexcept {
+    if (_usage > _limit) {
+        if (!_over_level) {
+            _over_level = true;
+            logstor_logger.warn("Rejecting writes of new keys, because the logstor memory takes {} bytes, above the critical memory utilization level {} "
+                    "of the {} bytes of shard memory", _usage, _level_in_effect, _available_memory);
+        }
+        return;
+    }
+    // A margin of 1% of the shard memory is the whole limit at a level of 0.01, so the margin is at
+    // most a tenth of the limit.
+    const size_t margin = std::min(_available_memory / 100, _limit / 10);
+    if (_over_level && _usage + margin < _limit) {
+        _over_level = false;
+        logstor_logger.info("Accepting writes of new keys again, because the logstor memory takes {} bytes, under the critical memory utilization level {} "
+                "of the {} bytes of shard memory", _usage, _level_in_effect, _available_memory);
+    }
+}
+
 logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
     : _segment_manager(config.segment_manager_cfg)
     , _write_buffer(write_buffer_ring_config{
@@ -169,7 +237,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
             .flush_sg = config.flush_sg,
         }, [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
-    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level)) {
+    , _space_check(_segment_manager, std::move(config.critical_disk_utilization_level))
+    , _memory_check(config.available_memory, std::move(config.critical_memory_utilization_level)) {
 
     namespace sm = seastar::metrics;
 
@@ -188,6 +257,9 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
         sm::make_counter("writes_admitted_over_space_level", [this] { return _space_check.writes_admitted_over_level(); },
                        sm::description("Counts the writes that the shard accepted over logstor_critical_disk_utilization_level, because they do not add "
                                "to the live records: deletes and overwrites of existing keys whose record is not larger than the old one.")),
+        sm::make_counter("writes_rejected_memory", [this] { return _memory_check.writes_rejected(); },
+                       sm::description("Counts the writes that the shard rejected because they add a key to the index while the logstor memory takes more "
+                               "of the shard memory than logstor_critical_memory_utilization_level allows. write_failures does not count them.")),
     });
 }
 
@@ -222,6 +294,10 @@ future<> logstor::stop() {
 
 size_t logstor::get_memory_usage() const {
     return _segment_manager.get_usage().memory_usage + _write_buffer.memory_usage();
+}
+
+void logstor::update_memory_usage(size_t usage) noexcept {
+    _memory_check.update(usage);
 }
 
 segment_manager& logstor::get_segment_manager() noexcept {
@@ -292,6 +368,13 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
         },
         .value = std::move(value),
     }, _segment_manager.column_mappings().add(s));
+
+    // The memory check comes first, so that a write that it rejects takes no pending frame of the
+    // space check.
+    auto admitted = _memory_check.admit(cg.logstor_index(), key);
+    if (!admitted) [[unlikely]] {
+        co_await coroutine::return_exception_ptr(std::move(admitted.error()));
+    }
 
     auto pending = _space_check.admit(cg.logstor_index(), key, ts, ondisk::padded_frame_size(record_frame_size(writer)));
     if (!pending) [[unlikely]] {

@@ -45,6 +45,12 @@ struct logstor_config {
     // a write that adds to the live records fails with critical_disk_utilization_exception. The
     // value must be in (0, 1], and 1 disables the check.
     utils::updateable_value<double> critical_disk_utilization_level{1.0};
+    // The memory of the shard, which the critical memory utilization level is a fraction of.
+    size_t available_memory{0};
+    // The fraction of `available_memory` that the logstor memory may take. Above it, a write of a
+    // key that the index does not have fails with critical_disk_utilization_exception. The value
+    // must be in (0, 1], and 1 disables the check.
+    utils::updateable_value<double> critical_memory_utilization_level{1.0};
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.
@@ -142,6 +148,59 @@ private:
     void check_under_level() noexcept;
 };
 
+// Keeps the primary indexes of a shard from filling the shard memory. Above the memory level, the
+// fraction of the shard memory that logstor_critical_memory_utilization_level gives, it rejects
+// each write that adds an index entry, because the index entries are the part of the logstor
+// memory that grows with the data, and nothing evicts them.
+// The check compares the usage that update() got last with the limit. So the logstor memory can
+// pass the limit by the index entries that the writes add between two updates.
+// A logstor holds one memory check.
+class memory_check {
+public:
+    // `available_memory` is the memory of the shard, which `level` is a fraction of.
+    memory_check(size_t available_memory, utils::updateable_value<double> level);
+
+    memory_check(const memory_check&) = delete;
+    memory_check& operator=(const memory_check&) = delete;
+
+    // Sets the logstor memory of the shard that the check compares with the limit.
+    void update(size_t usage) noexcept;
+
+    // Returns a critical_disk_utilization_exception, the error of the space level, when the
+    // logstor memory is above the limit and `index` does not have `key`, so that a write of `key`
+    // would add an index entry.
+    // At the limit or under it the check does not look up the key, so the write path pays for the
+    // lookup only on a shard above its memory level.
+    std::expected<void, std::exception_ptr> admit(const primary_index& index, const primary_index_key& key);
+
+    uint64_t writes_rejected() const noexcept;
+
+private:
+    const size_t _available_memory;
+    // The logstor memory that the memory level allows.
+    size_t _limit{std::numeric_limits<size_t>::max()};
+    // The logstor memory of the shard at the last update().
+    size_t _usage{0};
+    // Set when the usage goes above the limit, and cleared when the usage is under the limit by 1%
+    // of the shard memory, or by a tenth of the limit when that is less, so that a shard at the
+    // limit logs one warning, not one at each update.
+    bool _over_level{false};
+    uint64_t _writes_rejected{0};
+    // The level that `_limit` comes from. It stays at the default level when the configured level
+    // is not in (0, 1] at start.
+    double _level_in_effect{default_critical_memory_utilization_level};
+    utils::updateable_value<double> _level;
+    utils::observer<double> _level_observer;
+
+    // Sets the limit to `level` of the shard memory, and returns true.
+    // Logs a warning, changes nothing and returns false when `level` is not in (0, 1].
+    bool set_level(double level) noexcept;
+
+    // Logs a warning when the usage goes above the limit, and an info line when the usage comes
+    // back under the limit.
+    void log_level_crossing() noexcept;
+};
+
 class logstor {
 
     struct stats {
@@ -152,6 +211,7 @@ class logstor {
     write_buffer_ring _write_buffer;
     cache_tracker _cache_tracker;
     space_check _space_check;
+    memory_check _memory_check;
     seastar::metrics::metric_groups _metrics;
     stats _stats;
     seastar::gate _async_gate;
@@ -172,6 +232,10 @@ public:
     future<> stop();
 
     size_t get_memory_usage() const;
+
+    // Gives the memory check the logstor memory of the shard, which is get_memory_usage() and the
+    // memory of the primary indexes.
+    void update_memory_usage(size_t usage) noexcept;
 
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;

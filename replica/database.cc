@@ -422,7 +422,9 @@ database::database(const db::config& cfg, database_config dbcfg, service::migrat
     , _dirty_memory_manager(*this, dbcfg.available_memory * dirty_memory_threshold_fraction, cfg.unspooled_dirty_soft_limit(), dbcfg.statement_scheduling_group)
     , _dirty_memory_threshold_controller([this] {
         if (_logstor) {
-            update_dirty_memory_threshold(get_logstor_memory_usage());
+            const size_t logstor_memory = get_logstor_memory_usage();
+            update_dirty_memory_threshold(logstor_memory);
+            _logstor->update_memory_usage(logstor_memory);
         }
     })
     , _dbcfg(dbcfg)
@@ -1170,6 +1172,8 @@ database::init_logstor() {
         },
         .flush_sg = _dbcfg.commitlog_scheduling_group,
         .critical_disk_utilization_level = _cfg.logstor_critical_disk_utilization_level,
+        .available_memory = _dbcfg.available_memory,
+        .critical_memory_utilization_level = _cfg.logstor_critical_memory_utilization_level,
     };
     _logstor = std::make_unique<logstor::logstor>(std::move(cfg), _row_cache_tracker);
     _logstor_catalog = std::make_unique<database_logstor_catalog>(*this);
@@ -1185,6 +1189,7 @@ database::recover_logstor() {
     }
 
     co_await _logstor->do_recovery(*_logstor_catalog);
+    _logstor->update_memory_usage(get_logstor_memory_usage());
 
     co_await _logstor->start();
 
