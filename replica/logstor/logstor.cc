@@ -63,7 +63,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
             .flush_sg = config.flush_sg,
         }, [&sm = _segment_manager] (mixed_write_buffer& buf) { return sm.write(buf); })
     , _cache_tracker(shared_cache_tracker)
-    , _admission(_segment_manager, std::move(config.critical_disk_utilization_level)) {
+    , _admission(_segment_manager, std::move(config.critical_disk_utilization_level),
+            config.available_memory, std::move(config.critical_memory_utilization_level)) {
 
     namespace sm = seastar::metrics;
 
@@ -76,12 +77,15 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker)
                        sm::description("Counts the writes that waited in the write buffer queue for room in a buffer.")),
         sm::make_counter("write_failures", [this] { return _stats.write_failures; },
                        sm::description("Number of writes that failed to be persisted.")),
-        sm::make_counter("writes_rejected_space", [this] { return _admission.writes_rejected(); },
+        sm::make_counter("writes_rejected_space", [this] { return _admission.writes_rejected_space(); },
                        sm::description("Counts the writes that the shard rejected because the live records would take more of the usable logstor store "
                                "than logstor_critical_disk_utilization_level allows. write_failures does not count them.")),
-        sm::make_counter("writes_admitted_over_space_level", [this] { return _admission.writes_admitted_over_level(); },
+        sm::make_counter("writes_admitted_over_space_level", [this] { return _admission.writes_admitted_over_space_level(); },
                        sm::description("Counts the writes that the shard accepted over logstor_critical_disk_utilization_level, because they do not add "
                                "to the live records: deletes and overwrites of existing keys whose record is not larger than the old one.")),
+        sm::make_counter("writes_rejected_memory", [this] { return _admission.writes_rejected_memory(); },
+                       sm::description("Counts the writes that the shard rejected because they add a key to the index while the logstor memory takes more "
+                               "of the shard memory than logstor_critical_memory_utilization_level allows. write_failures does not count them.")),
     });
 }
 
@@ -116,6 +120,10 @@ future<> logstor::stop() {
 
 size_t logstor::get_memory_usage() const {
     return _segment_manager.get_usage().memory_usage + _write_buffer.memory_usage();
+}
+
+void logstor::update_total_memory_usage(size_t total) noexcept {
+    _admission.update_memory_usage(total);
 }
 
 segment_manager& logstor::get_segment_manager() noexcept {

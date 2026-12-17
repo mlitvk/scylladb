@@ -46,6 +46,12 @@ struct logstor_config {
     // a write that adds to the live records fails with critical_disk_utilization_exception. The
     // value must be in (0, 1], and 1 disables the check.
     utils::updateable_value<double> critical_disk_utilization_level{1.0};
+    // The memory of the shard, which the critical memory utilization level is a fraction of.
+    size_t available_memory{0};
+    // The fraction of `available_memory` that the logstor memory may take. Above it, a write of a
+    // key that the index does not have fails with critical_disk_utilization_exception. The value
+    // must be in (0, 1], and 1 disables the check.
+    utils::updateable_value<double> critical_memory_utilization_level{1.0};
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.
@@ -87,7 +93,14 @@ public:
     future<> start();
     future<> stop();
 
+    // Returns the memory of the segment manager and the write buffer. It does not include the primary
+    // indexes, which the tables own.
     size_t get_memory_usage() const;
+
+    // Sets the total logstor memory of the shard, which the memory level limits.
+    // The total is get_memory_usage() and the memory of the primary indexes. Each table owns its
+    // index, so the database computes the total over its tables and updates it here periodically.
+    void update_total_memory_usage(size_t total) noexcept;
 
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;
