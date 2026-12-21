@@ -4873,6 +4873,36 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_keeps_a_partition_with_a_dropped_cel
     }
 }
 
+// A column that the table added again does not return a cell that is not newer than the drop, also if
+// the write of the cell comes after the ADD COLUMN.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_older_than_a_drop_after_add_column) {
+    for_each_read_plan(with_c(make_kv_schema(), utf8_type), [] (schema_change_table& t) {
+        t.drop_c(2);
+        t.add_c(utf8_type);
+        t.write("older", "x", 1);
+        t.write("newer", "y", 3);
+        t.write("same time", "z", 2);
+        t.expect({{"older", std::nullopt}, {"newer", "y"}, {"same time", std::nullopt}});
+    });
+}
+
+// A tablet stream can give a node such a cell before the node applies the DROP COLUMN. The cell is
+// visible until the node applies the drop, and does not come back after the ADD COLUMN.
+SEASTAR_THREAD_TEST_CASE(test_logstor_stream_record_with_a_cell_older_than_a_drop) {
+    for_each_read_plan(with_c(make_kv_schema(), utf8_type), [] (schema_change_table& t) {
+        const auto dropped_schema = without_c(t.schema(), 2);
+        const auto readded_schema = with_c(dropped_schema, utf8_type);
+        t.receive_stream_record(readded_schema, "k", "x", 1);
+        t.expect({{"k", "x"}});
+
+        t.alter(dropped_schema);
+        t.expect({{"k", std::nullopt}});
+
+        t.alter(readded_schema);
+        t.expect({{"k", std::nullopt}});
+    });
+}
+
 // The reader contract over a cached partition: next_partition() before the partition was entered
 // does not skip it, and a forwarding reader produces it in clustering sub-streams.
 SEASTAR_THREAD_TEST_CASE(test_logstor_single_key_reader_partition_navigation_on_a_hit) {
