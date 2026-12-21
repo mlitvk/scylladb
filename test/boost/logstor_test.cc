@@ -4507,6 +4507,52 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_of_a_newer_schema_fails_the_read) {
     BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
 }
 
+// A cache hit and a read that bypasses the cache give the same partition for a record with a cell
+// that is not newer than a drop of its column. A tablet stream can copy such a record to a node
+// whose table has an older schema version.
+// The test uses these schema versions, and c@T is a cell of the column c at the time T:
+// - S0 (`old_schema`) has the column c.
+// - S1 (`dropped_schema`) drops c at the time 2.
+// - S2 (`readded_schema`) adds c again, and c keeps the drop time 2.
+// The test does these steps:
+// 1. Write the key K under S2 with the cell c@1, which the drop covers.
+// 2. Set the table schema back to S0, as on the destination of a stream. A read of K under S0
+//    misses the cache, keeps c@1 because S0 has no drop of c, and fills the cache.
+// 3. Set the table schema to S2. A read of K hits the cache and upgrades the cached partition from
+//    S0 to S2, which drops c@1.
+// 4. A read of K that bypasses the cache decodes the record under S2, the version of the record,
+//    and must drop c@1 too.
+// The test checks that steps 3 and 4 give the same partition, without c.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_hit_of_a_stream_record_with_a_cell_older_than_a_drop) {
+    auto old_schema = schema_builder(make_kv_schema()).with_column("c", utf8_type).build();
+    const auto drop_ts = api::timestamp_type(2);
+    auto dropped_schema = schema_builder(old_schema).remove_column(to_bytes("c"), drop_ts).build();
+    auto readded_schema = schema_builder(dropped_schema).with_column("c", utf8_type).build();
+    reader_test_env env(true, readded_schema);
+    auto m = make_kv_mutation_with_c(readded_schema, "pk0", "v0", "c0", drop_ts - 1);
+    env.populate(std::span<const mutation>(&m, 1));
+    const auto& stats = env.cache_stats();
+
+    // The table goes back to the oldest version, as on the destination of a stream that did not get
+    // the newer versions yet.
+    env.cg->logstor_index().set_table_schema(old_schema);
+    auto old_m = m;
+    old_m.upgrade(old_schema);
+    assert_that(env.make_reader(old_schema, singular_range(m), old_schema->full_slice())).produces(old_m).produces_end_of_stream();
+    BOOST_REQUIRE_EQUAL(stats.partition_insertions, 1);
+
+    env.cg->logstor_index().set_table_schema(readded_schema);
+    auto bypassing = partition_slice_builder(*readded_schema).with_option<query::partition_slice::option::bypass_cache>().build();
+    require_same_fragments(*readded_schema, env.make_reader(readded_schema, singular_range(m), readded_schema->full_slice()),
+            env.make_reader(readded_schema, singular_range(m), bypassing));
+    BOOST_REQUIRE_EQUAL(stats.partition_hits, 1);
+
+    auto expected = m;
+    expected.upgrade(dropped_schema);
+    expected.upgrade(readded_schema);
+    assert_that(env.make_reader(readded_schema, singular_range(m), bypassing)).produces(expected).produces_end_of_stream();
+}
+
 // A cell of a column that the table dropped at or after the time of the cell is dead under every
 // later schema version, so its record is read and fills the cache. A cell that is newer than the
 // drop, which a coordinator that did not apply the drop yet can write, is not returned. Its record

@@ -190,6 +190,35 @@ const column_mapping& mapping_for_conversion(const column_mapping_registry& mapp
     return entry->mapping;
 }
 
+// Returns true if a regular column of `s` has a drop time. A column gets the drop time of the dropped
+// column of the same name, so only a column that `s` added again after a drop has one.
+bool has_readded_column(const schema& s) {
+    return !s.dropped_columns().empty() && std::ranges::any_of(s.regular_columns(), [] (const column_definition& def) {
+        return def.dropped_at() != api::missing_timestamp;
+    });
+}
+
+// Removes from `cells` each cell that is not newer than the drop of its column in `s`, as a
+// conversion to another schema version removes it.
+// A column that `s` added again after a drop keeps the time of the drop, and a write under `s` can
+// still give such a column an older cell, for example a write with USING TIMESTAMP. Without the
+// removal, the decode of the record under its own version would return the cell, but the decode
+// under an older version and the upgrade of the result would not, so the cache and the disk would
+// give different partitions.
+// A logstor table has no non-frozen collections, so only an atomic cell can be removed.
+void remove_cells_covered_by_drop(const schema& s, row& cells) {
+    row kept;
+    row::cell_appender appender(kept, s, column_kind::regular_column);
+    cells.for_each_cell([&] (column_id id, atomic_cell_or_collection_view cell) {
+        const auto& def = s.regular_column_at(id);
+        if (!def.is_atomic() || cell.as_atomic_cell(def).timestamp() > def.dropped_at()) {
+            appender.set_with_append_hint(id, cell);
+        }
+    });
+    appender.finish();
+    cells = std::move(kept);
+}
+
 } // anonymous namespace
 
 api::timestamp_type record_timestamp(const mutation& m) {
@@ -266,6 +295,11 @@ decoded_record_value decode_record_value(const record_value& v, const schema& s,
     if (h.schema_version == s.version()) {
         partition_builder b(s, p);
         partition_view.accept(s, b);
+        if (has_readded_column(s)) [[unlikely]] {
+            for (auto& entry : p.mutable_clustered_rows()) {
+                remove_cells_covered_by_drop(s, entry.row().cells());
+            }
+        }
     } else {
         const auto& mapping = mapping_for_conversion(mappings, h, s);
         record_partition_applier applier(mapping, h.schema_version, s, p);

@@ -51,6 +51,7 @@ struct decoded_record_value {
 
 // Decodes the value of a record with header h as a partition of the schema s. If the record has
 // another schema version than s, `mappings` gives the column mapping of the record's version.
+// The partition has no cell that the drop of its column in `s` covers.
 // Throws std::runtime_error at a cell of a column that `s` does not have, or has with a type that
 // cannot read the cell, if `s` has no drop of the column. Only a record of a newer schema version
 // than `s` has such a cell.
