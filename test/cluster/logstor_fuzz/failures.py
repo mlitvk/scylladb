@@ -16,8 +16,9 @@ one node for a while.  The kinds of failure:
     flush fails on that node;
   * ``pause``: a ``wait_for_message`` point.  The loop disables it before its
     60 s timeout, which releases the waiters;
-  * ``fatal``: a point that makes the node stop serving (the disk error
-    handler isolates it).  The loop restarts the node at the end.
+  * ``fatal``: a point that can make the node stop serving (the disk error
+    handler isolates it, or the node aborts).  The loop restarts the node at
+    the end.
 
 A failure keeps the invariant of the operations (see ``operations``): a fatal
 failure takes the node lock, as a node operation does, so that at most one
@@ -79,7 +80,6 @@ FAILURES: dict[str, Failure] = {f.name: f for f in (
     Failure("delay_stream_adopt", "logstor_delay_stream_adopt", "delay", 2, params=_delay(500, 5000)),
     # Errors.  A failed segment write retires its segment and fails the writes of its buffer on
     # this replica; the other replicas still make a quorum.
-    Failure("fail_segment_write", "logstor_fail_segment_write", "error", 2, duration=(1.0, 5.0)),
     Failure("fail_compaction_index_update", "logstor_compaction_fail_index_update", "error", 2, one_shot=True),
     Failure("fail_compaction_after_rewrite", "logstor_compaction_fail_after_rewrite", "error", 2, one_shot=True),
     Failure("fail_separator_flush", "fail_flush_separator_buffer", "error", 2, one_shot=True),
@@ -95,6 +95,11 @@ FAILURES: dict[str, Failure] = {f.name: f for f in (
     # Fatal.  The disk error handler isolates the node.
     Failure("segment_write_io_error", "logstor_segment_write_io_error", "fatal", 1, one_shot=True,
             duration=(2.0, 10.0)),
+    # Each segment write of the node fails, and so does the write of a separator
+    # flush, at which the separator aborts the node on purpose (see
+    # ALLOWED_CRASH_PATTERNS).  So the loop restarts the node at the end, which
+    # also checks that the recovery separates the records again.
+    Failure("fail_segment_write", "logstor_fail_segment_write", "fatal", 2, duration=(1.0, 5.0)),
 )}
 
 # The node log lines that the failures cause and that the teardown scan must accept.
@@ -103,6 +108,12 @@ ALLOWED_LOG_PATTERNS = (
     r"Shutting down communications due to I/O errors",
     r"Disk error",
     r"storage_io_error",
+)
+
+# The node log lines of a crash that a failure causes on purpose.  The teardown
+# scan accepts the core and the backtrace of a node whose log has such a line.
+ALLOWED_CRASH_PATTERNS = (
+    r"Separator .* failed: .*segment write failed by injection.*Aborting",
 )
 
 

@@ -31,8 +31,8 @@ from pathlib import Path
 import pytest
 
 from test.cluster.logstor_fuzz.checks import final_checks
-from test.cluster.logstor_fuzz.failures import (ALLOWED_LOG_PATTERNS, enabled_failures, failure_task,
-                                                make_failure_schedule)
+from test.cluster.logstor_fuzz.failures import (ALLOWED_CRASH_PATTERNS, ALLOWED_LOG_PATTERNS, enabled_failures,
+                                                failure_task, make_failure_schedule)
 from test.cluster.logstor_fuzz.gating import gating_cases
 from test.cluster.logstor_fuzz.known_issues import KnownIssues
 from test.cluster.logstor_fuzz.nemesis import (
@@ -204,6 +204,7 @@ async def run_profile(manager: ScyllaClusterManager, profile: Profile, tmp_path,
             logger.info("Failure schedule: %s", [f.name for f in failure_schedule])
             # The injected failures log errors that the teardown scan must accept.
             manager.ignore_log_patterns.extend(ALLOWED_LOG_PATTERNS)
+            manager.ignore_cores_log_patterns.extend(ALLOWED_CRASH_PATTERNS)
             extra.append(("failures", lambda: failure_task(ctx, failure_schedule, stop, events)))
         extra.append(("watchdog", lambda: watchdog_task(ctx, stop, events)))
 
