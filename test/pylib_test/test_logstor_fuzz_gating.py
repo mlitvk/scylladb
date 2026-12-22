@@ -83,7 +83,8 @@ def test_client_error_starts_with_the_replica_reason():
     failure, issue = failure_of(full, 190, 210)
     assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION "
                                       "during failure:delay_compaction,op:remove_node: ")
-    assert issue.id == "logstor-shard-overfill-in-node-ops"
+    # An injected failure can also take a shard over the level, so this is not the known issue.
+    assert issue is None
     # A request that overlapped a failure that holds the writes of a node, but no remove_node.
     failure, issue = failure_of(full, 350, 360)
     assert failure.message.startswith("WriteFailure CRITICAL_DISK_UTILIZATION "
