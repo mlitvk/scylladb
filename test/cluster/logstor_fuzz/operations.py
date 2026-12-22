@@ -84,6 +84,18 @@ EXCEPTION_POLICY: ExceptionPolicy = first_match(
 # These are the messages of storage_service::move_tablet() and transit_tablet().
 STALE_MOVE = re.compile(r"is in transition|has no replica on|has replica on")
 
+# The errors of a REST request whose node stopped or restarted during the
+# request.  A fatal failure can stop the node of a request that started before
+# the failure.  A node that boots answers 404 for the REST paths that it did
+# not register yet.
+NODE_GONE = re.compile(r"abort requested|Server ?[Dd]isconnected|Cannot connect to host|Connection refused|"
+                       r"Connection reset|ClientConnector|HTTP error 404")
+
+
+def node_gone(e: BaseException) -> bool:
+    """Returns True when ``e`` is the error of a REST request whose node stopped."""
+    return bool(NODE_GONE.search(f"{type(e).__name__}: {e}"))
+
 # The log lines of the logstor start of a shard, with the shard in group 1.
 LOGSTOR_START = re.compile(r"\[shard (\d+):[^\]]*\] logstor - Starting logstor\b")
 LOGSTOR_STARTED = re.compile(r"\[shard (\d+):[^\]]*\] logstor - logstor started\b")
@@ -139,6 +151,9 @@ class FuzzContext:
     # A node operation and a fatal failure hold this lock, so that at most one
     # node is down at a time.  Another failure holds it while it picks its node.
     node_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # The servers that a fatal failure isolates or restarts now.  The requests
+    # of the operations go to the other nodes.
+    unsettled: set[int] = field(default_factory=set)
 
     def too_full(self) -> Optional[str]:
         """Returns a reason when a shard is too full for an operation that moves data, or None."""
@@ -153,6 +168,11 @@ class FuzzContext:
 
     async def servers(self) -> list[ServerInfo]:
         return [s for s in await self.manager.running_servers() if s.server_id in self.rack_of]
+
+    async def settled_servers(self) -> list[ServerInfo]:
+        """Returns the running servers that no fatal failure disturbs now, or all running servers when none is left."""
+        servers = await self.servers()
+        return [s for s in servers if s.server_id not in self.unsettled] or servers
 
     async def rack_sizes(self) -> dict[str, int]:
         sizes = {f"rack{r + 1}": 0 for r in range(len(self.profile.cluster.nodes_per_rack))}
@@ -187,7 +207,7 @@ class FuzzContext:
         await wait_for_cql_and_get_hosts(self.manager.get_cql(), servers, time.time() + self.limits.node_start_s)
 
     async def set_balancing(self, enabled: bool) -> None:
-        server = (await self.servers())[0]
+        server = (await self.settled_servers())[0]
         if enabled:
             await self.manager.api.enable_tablet_balancing(server.ip_addr)
         else:
@@ -296,7 +316,7 @@ async def _move(ctx: FuzzContext, rng: random.Random, intranode: bool) -> Option
     if reason := ctx.too_full():
         return reason
     wl = rng.choice(ctx.workloads)
-    servers = await ctx.servers()
+    servers = await ctx.settled_servers()
     tablets = await get_all_tablet_replicas(ctx.manager, servers[0], wl.ks, wl.table_name)
     tablet = rng.choice(tablets)
     hosts = await _host_ids(ctx)
@@ -328,6 +348,8 @@ async def _move(ctx: FuzzContext, rng: random.Random, intranode: bool) -> Option
     except Exception as e:
         if STALE_MOVE.search(str(e)):
             return f"the tablet changed before the move: {e}"
+        if node_gone(e):
+            return f"the node of the move request stopped: {e}"
         raise
     return None
 
@@ -347,7 +369,7 @@ async def split_merge(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
     # Not 1: one tablet of a table puts all its data on one shard of a node,
     # which can fill the shard at the planned utilization.
     count = rng.choice([2, 4, 8, 16, 32])
-    before = await get_tablet_count(ctx.manager, (await ctx.servers())[0], wl.ks, wl.table_name)
+    before = await get_tablet_count(ctx.manager, (await ctx.settled_servers())[0], wl.ks, wl.table_name)
     logger.info("Setting min_tablet_count of %s to %d (%d tablets now)", wl.table_name, count, before)
     await ctx.manager.get_cql().run_async(f"ALTER TABLE {wl.fqtn} WITH tablets = {{'min_tablet_count': {count}}}")
     return None
@@ -360,7 +382,7 @@ async def balancing_toggle(ctx: FuzzContext, rng: random.Random) -> Optional[str
 
 
 async def flush(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
-    server = rng.choice(await ctx.servers())
+    server = rng.choice(await ctx.settled_servers())
     if rng.random() < 0.5:
         await ctx.manager.api.keyspace_flush(server.ip_addr, ctx.ks)
     else:
@@ -369,7 +391,7 @@ async def flush(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
 
 
 async def compact(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
-    server = rng.choice(await ctx.servers())
+    server = rng.choice(await ctx.settled_servers())
     await ctx.manager.api.logstor_compaction(server.ip_addr, major=rng.random() < 0.5)
     return None
 
@@ -383,7 +405,7 @@ async def alter_caching(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
 
 async def repair(ctx: FuzzContext, rng: random.Random) -> Optional[str]:
     wl = rng.choice(ctx.workloads)
-    server = rng.choice(await ctx.servers())
+    server = rng.choice(await ctx.settled_servers())
     await ctx.manager.api.repair(server.ip_addr, wl.ks, wl.table_name)
     return None
 
