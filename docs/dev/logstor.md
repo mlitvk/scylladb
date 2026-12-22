@@ -29,6 +29,7 @@ Each primary index owns a cache table (`table_cache`), which holds the cached pa
 - A read that misses populates the cache only if the index entry of the key still holds the location that the read used.
 - When the tracker needs memory, it evicts partitions in LRU order, and each evicted partition erases itself from its table.
 - The cached partitions of one token are in one array, and the table holds at most 8 partitions of one token. A populate over this limit admits nothing.
+- An index entry has one bit that is set while the table can hold a partition of its key. A populate sets the bit. An overwrite, an erase and a scan look the table up only for an entry whose bit is set, so they pay nothing for a key that was never cached. The cache has no pointer to the index entry, so an LRU evict cannot clear the bit. The bit can then stay set with no partition, and the next overwrite or scan of the key clears it. A point read does not use the bit, because it looks the table up before the index.
 
 #### Segment Manager
 

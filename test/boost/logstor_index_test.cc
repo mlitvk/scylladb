@@ -1822,6 +1822,69 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_range_erase_evicts_the_keys_of_the_r
     BOOST_REQUIRE_EQUAL(cache_used_space(cache), used_space_before);
 }
 
+// An index entry has a bit that says that the cache table can hold a partition of its key, and
+// an overwrite evicts only for an entry whose bit is set. This test takes the bit through its
+// changes, and checks after each one that an overwrite still evicts a partition that is cached.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_overwrite_evicts_after_each_change_of_the_cached_bit) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key = make_primary_index_key(*schema, "pk0");
+    api::timestamp_type timestamp = 1;
+    BOOST_REQUIRE(!index.insert(key, make_index_entry(1, 0, 10, timestamp)).previous_entry);
+    auto m = make_mutation(schema, "pk0", "v0");
+
+    // Reads the cached partition of the key through a scan, as a range read does.
+    const auto scan_reads_cached = [&] {
+        bool cached = false;
+        auto scan = index.scan();
+        while (scan.next_batch(16, [&] (const primary_index::scanned_entry& e) {
+            cached = e.read_cached(*schema).has_value();
+        })) {
+        }
+        return cached;
+    };
+    const auto overwrite_evicts = [&] {
+        BOOST_REQUIRE(index.insert(key, make_index_entry(1, 0, 10, ++timestamp)).inserted());
+        BOOST_REQUIRE(!lookup_exists(index, key, schema));
+        BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+    };
+
+    // A scan that reads the cached partition keeps the bit.
+    populate(index, key, m);
+    BOOST_REQUIRE(scan_reads_cached());
+    overwrite_evicts();
+
+    // A read that does not use the cache keeps the bit.
+    populate(index, key, m);
+    BOOST_REQUIRE(lookup_location(index, key, *schema));
+    overwrite_evicts();
+
+    // A move of the record keeps the bit.
+    populate(index, key, m);
+    BOOST_REQUIRE(index.update_record_location(key, make_index_entry(1, 0, 10, 0).location, make_index_entry(2, 0, 10, 0).location));
+    BOOST_REQUIRE(index.update_record_location(key, make_index_entry(2, 0, 10, 0).location, make_index_entry(1, 0, 10, 0).location));
+    overwrite_evicts();
+
+    // After an LRU evict, a scan finds no partition and clears the bit. The next populate sets it
+    // again.
+    populate(index, key, m);
+    BOOST_REQUIRE(evict_one(cache));
+    BOOST_REQUIRE(!scan_reads_cached());
+    populate(index, key, m);
+    BOOST_REQUIRE(scan_reads_cached());
+    overwrite_evicts();
+
+    // The same after a drain, and with an erase in place of the overwrite.
+    populate(index, key, m);
+    index.drain_cache().get();
+    BOOST_REQUIRE(!scan_reads_cached());
+    populate(index, key, m);
+    BOOST_REQUIRE(index.erase(key, make_index_entry(1, 0, 10, 0).location));
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+}
+
 // Runs random operations on an index with a cache and on a model of the index. A read must return
 // the partition of the newest record of its key, so the test fails at a cached partition that an
 // operation did not evict.

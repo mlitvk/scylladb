@@ -173,8 +173,8 @@ public:
     // Evicts all the cached partitions of the table.
     ~table_cache();
 
-    // Returns a copy of the cached partition of `key` under `target_schema`, with its key, or
-    // nullopt if the table has no partition of `key`. Never yields.
+    // Returns a copy of the cached partition of `key` under `target_schema`, with its key. Returns
+    // nullopt only if the table holds no partition of `key`. Never yields.
     // At a hit, touches the LRU, counts a hit, and upgrades the entry to `target_schema` in place.
     // Does not count a miss.
     std::optional<keyed_single_row_partition> read(const primary_index_key& key, const schema& target_schema);

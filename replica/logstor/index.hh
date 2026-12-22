@@ -75,6 +75,11 @@ class primary_index_entry {
         uint64_t _segment : indexed_segment_bits;
         uint64_t _offset : indexed_offset_bits; // in indexed_offset_unit; every record frame starts aligned
         uint64_t _size : indexed_size_bits;
+        // True while the cache table can hold a partition of the key of the entry, so it is never
+        // false while the table holds one. It can be true while the table holds none, because the
+        // cache has no pointer to the entry, so an LRU evict cannot clear it.
+        // It is mutable because a read changes the cache state of the index.
+        mutable uint64_t _maybe_cached : 1;
     } _packed{};
     api::timestamp_type _timestamp;
 
@@ -92,6 +97,9 @@ class primary_index_entry {
         set_location(e.location);
         _timestamp = e.timestamp;
     }
+
+    bool maybe_cached() const noexcept { return _packed._maybe_cached; }
+    void set_maybe_cached(bool v) const noexcept { _packed._maybe_cached = v; }
 public:
     explicit primary_index_entry(index_entry e)
         : _timestamp(e.timestamp)
@@ -150,7 +158,8 @@ struct primary_index_usage {
 //   and the partition is the decode of the record of that entry. So each operation that changes
 //   or erases the record of a key evicts the cached partition of the key in the same step, with
 //   no yield between the two. A change of the location alone moves the same record, so it does
-//   not evict.
+//   not evict. An entry has a bit that is set while the table can hold a partition of its key, so
+//   an operation looks the table up only for an entry whose bit is set.
 //
 // The tree is in an LSA region of its own. The region is not evictable, because an entry is the
 // only pointer to its record. LSA can compact the region inside any allocation on the shard, and
@@ -291,7 +300,7 @@ public:
                     return {insert_result::superseded, std::make_optional(i->entry())};
                 }
                 // Overwriting with newer data: evict the stale cached partition.
-                evict_cached_partition(key);
+                evict_cached_partition(key, *i);
                 auto old_entry = i->entry();
                 i->set_entry(new_entry);
                 space_accounting_on_record_freed(old_entry.location);
@@ -335,7 +344,7 @@ public:
         if (it == _entries.end() || it->location() != location) {
             return false;
         }
-        evict_cached_partition(key);
+        evict_cached_partition(key, *it);
         with_allocator(_region.allocator(), [&] {
             _entries.erase_and_dispose(it, [this] (primary_index_entry* erased) noexcept { dispose_entry(erased); });
         });
@@ -360,7 +369,10 @@ public:
                 }
 
                 auto page_end = begin;
-                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end);
+                bool maybe_cached = false;
+                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end) {
+                    maybe_cached |= page_end->maybe_cached();
+                }
 
                 const bool last_page = page_end == end;
                 if (!last_page) {
@@ -369,7 +381,7 @@ public:
                 // A read can populate between two pages, but only for a key that the index still
                 // has. So each page evicts the cached partitions of its own keys, in the same
                 // step as the erase of the page.
-                if (_cache && begin != page_end) {
+                if (maybe_cached) {
                     _cache->evict_range(begin.key(), page_end == _entries.end() ? std::nullopt : std::make_optional(page_end.key()));
                 }
                 _entries.erase_and_dispose(begin, page_end, dispose);
@@ -469,6 +481,8 @@ public:
                 return false;
             }
             record_timestamp = e->_timestamp;
+            // The populate can admit nothing, and the bit then stays set with no partition.
+            e->set_maybe_cached(true);
         }
         // The populate needs nothing more from the entry, so the index region is not locked during
         // it, and LSA can compact the index region to give the populate memory.
@@ -518,13 +532,19 @@ public:
             if (!_index.reads_cache()) {
                 return std::nullopt;
             }
-            auto cached = _index._cache->read(_key, target_schema);
-            if (cached) {
-                _index.check_cached_partition(_key);
-            } else {
-                _index._cache->count_miss();
+            if (_e.maybe_cached()) {
+                if (auto cached = _index._cache->read(_key, target_schema)) {
+                    _index.check_cached_partition(_key);
+                    return cached;
+                }
+                // read() returns nullopt only if the table holds no partition of the key, so the
+                // bit can be cleared: an LRU evict or a drain removed the partition, or the
+                // populate admitted none. The next scan of the entry then does not look the table
+                // up.
+                _e.set_maybe_cached(false);
             }
-            return cached;
+            _index._cache->count_miss();
+            return std::nullopt;
         }
     };
 
@@ -684,17 +704,20 @@ public:
     }
 
 private:
-    void evict_cached_partition(const primary_index_key& key) noexcept {
-        if (_cache) {
+    // Evicts the cached partition of `key`, whose entry is `e`, if the cache table can hold one.
+    void evict_cached_partition(const primary_index_key& key, const primary_index_entry& e) noexcept {
+        if (e.maybe_cached()) {
             _cache->evict(key);
+            e.set_maybe_cached(false);
         }
     }
 
     // The index entry does not point at its cached partition, so an operation that changes a record
     // and does not evict leaves a partition that later reads return, with no error. In a debug
     // build, this check fails with an internal error at a cached partition of `key` whose record
-    // is not the record of the index entry of `key`. The timestamp identifies the record, so the
-    // check does not find a missed evict at an overwrite with an equal timestamp.
+    // is not the record of the index entry of `key`, or whose index entry does not have its bit
+    // set. The timestamp identifies the record, so the check does not find a missed evict at an
+    // overwrite with an equal timestamp.
     void check_cached_partition([[maybe_unused]] const primary_index_key& key) const {
 #ifdef SEASTAR_DEBUG
         logalloc::reclaim_lock lock(_region);
@@ -703,9 +726,12 @@ private:
             return;
         }
         const auto e = find_entry(key);
-        if (!e || e->_timestamp != *cached_timestamp) {
+        if (!e || e->_timestamp != *cached_timestamp || !e->maybe_cached()) {
             on_internal_error(logstor_logger, fmt::format("The cache holds a partition of token {} from a record with timestamp {}, and the index {}",
-                    key.token(), *cached_timestamp, e ? fmt::format("has a record with timestamp {}", e->_timestamp) : "does not have the key"));
+                    key.token(), *cached_timestamp,
+                    !e ? "does not have the key"
+                    : e->_timestamp != *cached_timestamp ? fmt::format("has a record with timestamp {}", e->_timestamp)
+                    : "has an entry that says that the key has no cached partition"));
         }
 #endif
     }
