@@ -228,3 +228,41 @@ SEASTAR_THREAD_TEST_CASE(test_from_element) {
     current_allocator().destroy(a3);
     current_allocator().destroy(a2);
 }
+
+// An element with a virtual function, as an element that an LRU evicts has.
+class virtual_element {
+    bool _head = false;
+    bool _tail = false;
+    bool _train = false;
+    long _data;
+
+public:
+    explicit virtual_element(long val) noexcept : _data(val) { }
+    virtual_element(virtual_element&&) noexcept = default;
+    virtual ~virtual_element() = default;
+
+    bool is_head() const noexcept { return _head; }
+    void set_head(bool v) noexcept { _head = v; }
+    bool is_tail() const noexcept { return _tail; }
+    void set_tail(bool v) noexcept { _tail = v; }
+    bool with_train() const noexcept { return _train; }
+    void set_train(bool v) noexcept { _train = v; }
+
+    long operator*() const noexcept { return _data; }
+};
+
+SEASTAR_THREAD_TEST_CASE(test_from_element_with_virtual_function) {
+    using virtual_array = intrusive_array<virtual_element>;
+
+    virtual_array a1(12);
+    auto ptr = current_allocator().alloc<virtual_array>(sizeof(virtual_element) * 2);
+    virtual_array* a2 = new (ptr) virtual_array(a1, virtual_array::grow_tag{1}, 14);
+
+    virtual_element* i = &((*a2)[1]);
+    BOOST_REQUIRE_EQUAL(**i, 14);
+    int idx;
+    virtual_array& x = virtual_array::from_element(i, idx);
+    BOOST_REQUIRE(&x == a2 && idx == 1);
+
+    current_allocator().destroy(a2);
+}
