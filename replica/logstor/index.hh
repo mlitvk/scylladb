@@ -366,6 +366,7 @@ public:
         if (it == _entries.end() || it->location() != location) {
             return false;
         }
+        evict_cached_partition(*it);
         with_allocator(_region.allocator(), [&] {
             _entries.erase_and_dispose(it, [this] (primary_index_entry* erased) noexcept { dispose_entry(erased); });
         });
@@ -390,7 +391,9 @@ public:
                 }
 
                 auto page_end = begin;
-                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end);
+                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end) {
+                    evict_cached_partition(*page_end);
+                }
 
                 const bool last_page = page_end == end;
                 if (!last_page) {
@@ -723,10 +726,9 @@ private:
         _live_record_bytes -= from.size;
     }
 
-    // Evicts the cached partition of an entry that the tree erases, and frees its record in the
-    // accounting.
+    // Reports the record of an entry that the tree erases to the space accounting as freed.
+    // The caller must evict the cached partition of the entry before the erase.
     void dispose_entry(primary_index_entry* e) noexcept {
-        evict_cached_partition(*e);
         space_accounting_on_record_freed(e->location());
         --_key_count;
     }
