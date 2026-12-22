@@ -35,7 +35,8 @@ namespace replica::logstor {
 // The nodes live in the LSA region of the current allocator. LSA moves a node with its move
 // constructor, which repairs every pointer to the node: the kid pointer in the parent or the root
 // pointer of the tree, the links of the neighbour leaves and the parent pointers of the kids. A
-// value moves with its own move constructor, so a value can hold an entangled link.
+// value is trivially copyable, so the tree moves the values of a leaf as bytes, as it moves the
+// tokens and the hashes.
 //
 // An iterator and a position are valid only while the tree does not change and the region does
 // not move its objects, that is under a reclaim lock of the region.
@@ -52,7 +53,7 @@ public:
     static_assert(LeafCapacity % 4 == 0 && InnerCapacity % 4 == 0, "array_search_gt() needs a capacity that is a multiple of 4");
     static_assert(LeafCapacity >= 8 && InnerCapacity >= 4);
     static_assert(LeafCapacity < 65536 && InnerCapacity < 65536);
-    static_assert(std::is_nothrow_move_constructible_v<Value> && std::is_nothrow_destructible_v<Value>);
+    static_assert(std::is_trivially_copyable_v<Value>);
 
     // Where a key is, or where an insert puts it: a leaf, an index in the leaf, and whether the
     // key is there.
@@ -346,9 +347,7 @@ private:
             this->up = o.up;
             std::memcpy(tokens, o.tokens, sizeof(tokens));
             std::memcpy(hashes, o.hashes, sizeof(key_hash) * o.count);
-            for (size_t i = 0; i < this->count; ++i) {
-                relocate(value_address(i), o.value_ptr(i));
-            }
+            std::memcpy(storage, o.storage, sizeof(Value) * o.count);
             o.count = 0;
             this->repair_up(&o);
             if (prev) {
@@ -382,22 +381,17 @@ private:
             const size_t c = this->count;
             std::memmove(tokens + i + 1, tokens + i, sizeof(int64_t) * (c - i));
             std::memmove(hashes + i + 1, hashes + i, sizeof(key_hash) * (c - i));
-            for (size_t j = c; j > i; --j) {
-                relocate(value_address(j), value_ptr(j - 1));
-            }
+            std::memmove(storage + sizeof(Value) * (i + 1), storage + sizeof(Value) * i, sizeof(Value) * (c - i));
             this->count = c + 1;
         }
 
-        // Closes the gap of the keys from index `from` to the key before index `to`, whose values
-        // are destroyed already.
+        // Closes the gap of the keys from index `from` to the key before index `to`.
         void close(size_t from, size_t to) noexcept {
             const size_t c = this->count;
             const size_t n = to - from;
             std::memmove(tokens + from, tokens + to, sizeof(int64_t) * (c - to));
             std::memmove(hashes + from, hashes + to, sizeof(key_hash) * (c - to));
-            for (size_t j = to; j < c; ++j) {
-                relocate(value_address(j - n), value_ptr(j));
-            }
+            std::memmove(storage + sizeof(Value) * from, storage + sizeof(Value) * to, sizeof(Value) * (c - to));
             std::fill_n(tokens + c - n, n, unused_token);
             this->count = c - n;
         }
@@ -408,9 +402,7 @@ private:
             const size_t t = to.count;
             std::memcpy(to.tokens + t, tokens + from, sizeof(int64_t) * n);
             std::memcpy(to.hashes + t, hashes + from, sizeof(key_hash) * n);
-            for (size_t j = 0; j < n; ++j) {
-                relocate(to.value_address(t + j), value_ptr(from + j));
-            }
+            std::memcpy(to.storage + sizeof(Value) * t, storage + sizeof(Value) * from, sizeof(Value) * n);
             std::fill_n(tokens + from, n, unused_token);
             this->count = from;
             to.count = t + n;
@@ -422,14 +414,10 @@ private:
             const size_t c = from.count;
             std::memcpy(tokens + t, from.tokens, sizeof(int64_t) * n);
             std::memcpy(hashes + t, from.hashes, sizeof(key_hash) * n);
-            for (size_t j = 0; j < n; ++j) {
-                relocate(value_address(t + j), from.value_ptr(j));
-            }
+            std::memcpy(storage + sizeof(Value) * t, from.storage, sizeof(Value) * n);
             std::memmove(from.tokens, from.tokens + n, sizeof(int64_t) * (c - n));
             std::memmove(from.hashes, from.hashes + n, sizeof(key_hash) * (c - n));
-            for (size_t j = n; j < c; ++j) {
-                relocate(from.value_address(j - n), from.value_ptr(j));
-            }
+            std::memmove(from.storage, from.storage + sizeof(Value) * n, sizeof(Value) * (c - n));
             std::fill_n(from.tokens + c - n, n, unused_token);
             this->count = t + n;
             from.count = c - n;
@@ -441,14 +429,10 @@ private:
             const size_t c = from.count;
             std::memmove(tokens + n, tokens, sizeof(int64_t) * t);
             std::memmove(hashes + n, hashes, sizeof(key_hash) * t);
-            for (size_t j = t; j > 0; --j) {
-                relocate(value_address(j - 1 + n), value_ptr(j - 1));
-            }
+            std::memmove(storage + sizeof(Value) * n, storage, sizeof(Value) * t);
             std::memcpy(tokens, from.tokens + c - n, sizeof(int64_t) * n);
             std::memcpy(hashes, from.hashes + c - n, sizeof(key_hash) * n);
-            for (size_t j = 0; j < n; ++j) {
-                relocate(value_address(j), from.value_ptr(c - n + j));
-            }
+            std::memcpy(storage, from.storage + sizeof(Value) * (c - n), sizeof(Value) * n);
             std::fill_n(from.tokens + c - n, n, unused_token);
             this->count = t + n;
             from.count = c - n;
@@ -504,12 +488,6 @@ private:
         return i;
     }
 
-    // Moves the value at `src` to `dst`, where no value lives, and destroys the value at `src`.
-    static void relocate(Value* dst, Value* src) noexcept {
-        std::construct_at(dst, std::move(*src));
-        std::destroy_at(src);
-    }
-
     static void put(leaf& l, size_t i, int64_t token, const key_hash& hash, Value&& v) noexcept {
         l.open_at(i);
         l.tokens[i] = token;
@@ -526,7 +504,6 @@ private:
             auto* l = static_cast<leaf*>(n);
             for (size_t i = 0; i < l->count; ++i) {
                 dispose(l->value_ptr(i));
-                std::destroy_at(l->value_ptr(i));
             }
             l->count = 0;
             current_allocator().destroy(l);
@@ -552,13 +529,12 @@ private:
     // (token, hash). Splits a full parent, with the inner nodes of `nodes`.
     void insert_separator(node_base* left, node_base* right, int64_t token, key_hash hash, new_nodes& nodes) noexcept;
 
-    // Disposes of and destroys the values from index `from` to the value before index `to`, and
-    // closes their gap.
+    // Disposes of the values from index `from` to the value before index `to`, and closes their
+    // gap.
     template <typename Disposer>
     static void erase_in_leaf(leaf* l, size_t from, size_t to, Disposer& dispose) noexcept {
         for (size_t i = from; i < to; ++i) {
             dispose(l->value_ptr(i));
-            std::destroy_at(l->value_ptr(i));
         }
         l->close(from, to);
     }
