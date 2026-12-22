@@ -1400,6 +1400,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_read_partition_counts_a_miss) {
     const auto misses_before = cache.shared_tracker.get_stats().partition_misses;
     BOOST_REQUIRE(!read_partition(index, "pk0", *schema));
     BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().partition_misses, misses_before + 1);
+
+    // A read of a key that the index does not have is not a miss of the cache.
+    BOOST_REQUIRE(!index.lookup_for_read(make_primary_index_key(*schema, "absent"), *schema, use_cache::yes));
+    BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().partition_misses, misses_before + 1);
 }
 
 SEASTAR_THREAD_TEST_CASE(test_logstor_cache_read_partition_upgrades_the_entry) {

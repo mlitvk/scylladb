@@ -405,12 +405,19 @@ public:
     // not, returns the location of the record with a guard. The entry has only the hash of the key,
     // so the caller compares the key of a cached partition with its own.
     std::optional<read_lookup_result> lookup_for_read(const primary_index_key& key, const schema& target_schema, use_cache uses_cache) const {
+        const bool reads_the_cache = reads_cache() && uses_cache;
+        if (reads_the_cache) {
+            // The cache table holds a partition only for a key that the index has, and only of
+            // the record of the index entry, so a hit needs no lookup in the index.
+            if (auto cached = _cache->read(key, target_schema)) {
+                check_cached_partition(key);
+                return std::move(*cached);
+            }
+        }
         logalloc::reclaim_lock lock(_region);
         return find_entry(key).transform([&] (const primary_index_entry& e) -> read_lookup_result {
-            if (reads_cache() && uses_cache) {
-                if (auto cached = read_cached_partition(key, target_schema)) {
-                    return std::move(*cached);
-                }
+            if (reads_the_cache) {
+                _cache->count_miss();
             }
             return guarded_location{.location = e.entry().location, .guard = make_read_guard()};
         });
@@ -509,7 +516,13 @@ public:
             if (!_index.reads_cache()) {
                 return std::nullopt;
             }
-            return _index.read_cached_partition(_key, target_schema);
+            auto cached = _index._cache->read(_key, target_schema);
+            if (cached) {
+                _index.check_cached_partition(_key);
+            } else {
+                _index._cache->count_miss();
+            }
+            return cached;
         }
     };
 
@@ -677,19 +690,6 @@ private:
         if (_cache) {
             _cache->evict(key);
         }
-    }
-
-    // Returns the cached partition of `key` with its key, or nullopt, and counts a hit or a miss.
-    // The caller must give a key that the index has, because a read of a key that the index does
-    // not have counts no miss.
-    std::optional<keyed_single_row_partition> read_cached_partition(const primary_index_key& key, const schema& target_schema) const {
-        auto cached = _cache->read(key, target_schema);
-        if (cached) {
-            check_cached_partition(key);
-        } else {
-            _cache->count_miss();
-        }
-        return cached;
     }
 
     // The index entry does not point at its cached partition, so an operation that changes a record
