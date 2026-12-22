@@ -411,7 +411,7 @@ class logstor_range_reader : public logstor_reader_base {
     }
 
     // An entry is valid only inside the visit of the scan. So the visit builds the slot of each
-    // entry and reads the cached partition there, because the entry holds the link to the partition.
+    // entry and reads the cached partition there.
     future<std::optional<partition_batch>> collect_batch(size_t max_entries) {
         std::vector<batch_slot> slots;
         slots.reserve(max_entries);

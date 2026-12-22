@@ -25,11 +25,15 @@
 #include <array>
 #include <limits>
 #include <map>
+#include <random>
 #include <variant>
 #include "schema/schema_builder.hh"
+#include "test/lib/eventually.hh"
 #include "test/lib/log.hh"
 #include "test/lib/logstor_test_utils.hh"
 #include "test/lib/mutation_assertions.hh"
+#include "test/lib/random_utils.hh"
+#include "utils/error_injection.hh"
 
 using namespace replica::logstor;
 using namespace tests::logstor;
@@ -682,7 +686,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_cache_survives_index_rebalan
     primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
 
     constexpr int64_t fixed_token = 7;
-    auto hot_keys = insert_same_token_keys(index, *schema, fixed_token, 0, 24);
+    auto hot_keys = insert_same_token_keys(index, *schema, fixed_token, 0, table_cache::max_partitions_per_token);
 
     std::vector<mutation> hot_mutations;
     hot_mutations.reserve(hot_keys.size());
@@ -1061,7 +1065,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_survives_lsa_compaction_before_excha
 }
 
 // LSA compaction of the index region moves the entries. This test checks that the tree stays valid,
-// and that each entry and its cached partition stay linked when either of them moves. The keys span
+// and that the cached partition of a key stays readable when the entry or the partition moves. The keys span
 // several segments of the region, every other key is erased so that the segments have holes, and
 // then every region of the shard is compacted fully, which moves the cache region too. A full
 // compaction inside the visit of a scan must leave the index region as it is, because the scan
@@ -1076,7 +1080,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_survives_lsa_compaction) {
     const auto location_of = [] (int i) { return make_index_entry(1, uint32_t(i) * 8, 8, 1).location; };
 
     // Inserts enough keys to fill several segments of the index region, and caches the partition of
-    // one key in `cached_every`, so that the compaction also moves entries that link to a cached
+    // one key in `cached_every`, so that the compaction also moves entries that have a cached
     // partition.
     std::vector<primary_index_key> keys;
     keys.reserve(key_count);
@@ -1552,5 +1556,461 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_cache_disabled_index_still_evicts) {
     index.drain_cache().get();
     BOOST_REQUIRE_EQUAL(cache.shared_tracker.partitions(), 0);
 }
+
+namespace {
+
+size_t cached_partition_count(const shared_logstor_cache& cache) {
+    return cache.shared_tracker.get_stats().partitions;
+}
+
+size_t cache_used_space(shared_logstor_cache& cache) {
+    return cache.shared_tracker.region().occupancy().used_space();
+}
+
+}
+
+// The cache table keeps the cached partitions of one token apart by key hash.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_table_keeps_the_keys_of_one_token_apart) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    const std::array pks{sstring("same-0"), sstring("same-1"), sstring("other")};
+    const std::array keys{
+        make_fixed_token_key(*schema, 5, pks[0]),
+        make_fixed_token_key(*schema, 5, pks[1]),
+        make_fixed_token_key(*schema, 6, pks[2]),
+    };
+    std::vector<mutation> mutations;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        BOOST_REQUIRE(!index.insert(keys[i], make_index_entry(1, i * 16, 10, 1)).previous_entry);
+        mutations.push_back(make_mutation(schema, pks[i], format("v{}", i)));
+        populate(index, keys[i], mutations.back());
+    }
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 3u);
+
+    for (size_t i = 0; i < keys.size(); ++i) {
+        assert_that(schema, lookup(index, keys[i], schema)).is_equal_to(mutations[i].partition());
+        auto dump = index.lookup_for_dump(keys[i], schema);
+        BOOST_REQUIRE(dump && dump->cached_mutation);
+        assert_that(schema, dump->cached_mutation->partition()).is_equal_to(mutations[i].partition());
+    }
+
+    // A populate of a cached key adds no second partition.
+    const auto already_populated_before = cache.shared_tracker.get_stats().concurrent_misses_same_key;
+    populate(index, keys[0], mutations[0]);
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 3u);
+    BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().concurrent_misses_same_key, already_populated_before + 1);
+
+    // An overwrite evicts the partition of its key and no other partition of the token.
+    BOOST_REQUIRE(index.insert(keys[0], make_index_entry(2, 0, 10, 2)).inserted());
+    BOOST_REQUIRE(!lookup_exists(index, keys[0], schema));
+    assert_that(schema, lookup(index, keys[1], schema)).is_equal_to(mutations[1].partition());
+    assert_that(schema, lookup(index, keys[2], schema)).is_equal_to(mutations[2].partition());
+
+    index.drain_cache().get();
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+}
+
+// The cache table holds at most `max_partitions_per_token` partitions of one token. A populate
+// over the limit is refused and counted, and the cached partitions of the token stay readable.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_table_limits_the_partitions_of_one_token) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    constexpr size_t limit = table_cache::max_partitions_per_token;
+    constexpr size_t key_count = limit + 2;
+    auto keys = insert_same_token_keys(index, *schema, 11, 0, key_count);
+    std::vector<mutation> mutations;
+    for (size_t i = 0; i < key_count; ++i) {
+        mutations.push_back(make_mutation(schema, format("fixed-pk-{:06d}", i), format("v{}", i)));
+        populate(index, keys[i], mutations.back());
+    }
+
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), limit);
+    BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().mispopulations, key_count - limit);
+    for (size_t i = 0; i < limit; ++i) {
+        assert_that(schema, lookup(index, keys[i], schema)).is_equal_to(mutations[i].partition());
+    }
+    for (size_t i = limit; i < key_count; ++i) {
+        BOOST_REQUIRE(!lookup_exists(index, keys[i], schema));
+    }
+
+    // After one partition of the token is evicted, the token has room for another.
+    BOOST_REQUIRE(index.erase(keys[0], make_index_entry(500, 0, 8, 1).location));
+    populate(index, keys[limit], mutations[limit]);
+    assert_that(schema, lookup(index, keys[limit], schema)).is_equal_to(mutations[limit].partition());
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), limit);
+
+    index.drain_cache().get();
+}
+
+// An LRU evict erases the partition from the cache table. After all the partitions are evicted and
+// the index is gone, the cache region is as empty as before the populates, so no evict left an
+// array or a node of the table behind.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_table_lru_evict_erases_from_the_table) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    std::optional<primary_index> owned_index(std::in_place, noop_space_accounting, &cache.logstor_tracker, true);
+    auto& index = *owned_index;
+
+    const auto used_space_before = cache_used_space(cache);
+
+    // Many tokens, so that the tree of the table has more than one node, and a few keys on one
+    // token, so that an evict also shrinks an array.
+    std::vector<primary_index_key> keys;
+    std::vector<mutation> mutations;
+    constexpr int key_count = 200;
+    for (int i = 0; i < key_count; ++i) {
+        const auto pk = format("pk-{:06d}", i);
+        keys.push_back(make_fixed_token_key(*schema, i < 6 ? 1000 : i, pk));
+        BOOST_REQUIRE(!index.insert(keys.back(), make_index_entry(1, i * 16, 10, 1)).previous_entry);
+        mutations.push_back(make_mutation(schema, pk, format("v{}", i)));
+        populate(index, keys.back(), mutations.back());
+    }
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), size_t(key_count));
+    BOOST_REQUIRE_GT(cache_used_space(cache), used_space_before);
+
+    for (int evicted = 1; evicted <= key_count; ++evicted) {
+        BOOST_REQUIRE(evict_one(cache));
+        BOOST_REQUIRE_EQUAL(cached_partition_count(cache), size_t(key_count - evicted));
+        if (evicted == key_count / 2) {
+            // The partitions that are left are still readable. A read touches the LRU, so the
+            // count of the hits is the check, and the order of the next evicts does not matter.
+            size_t hits = 0;
+            for (int i = 0; i < key_count; ++i) {
+                hits += lookup_exists(index, keys[i], schema);
+            }
+            BOOST_REQUIRE_EQUAL(hits, size_t(key_count - evicted));
+        }
+    }
+    BOOST_REQUIRE(!evict_one(cache));
+    for (int i = 0; i < key_count; ++i) {
+        BOOST_REQUIRE(!lookup_exists(index, keys[i], schema));
+    }
+    // An empty table keeps one empty node of its tree until the index goes.
+    owned_index.reset();
+    BOOST_REQUIRE_EQUAL(cache_used_space(cache), used_space_before);
+}
+
+// A move of a record changes its location and not its content, so the cached partition of the key
+// stays.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_update_record_location_keeps_the_cached_partition) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key = make_primary_index_key(*schema, "pk0");
+    const auto old_entry = make_index_entry(1, 0, 10, 1);
+    const auto new_location = make_index_entry(2, 32, 10, 1).location;
+    BOOST_REQUIRE(!index.insert(key, old_entry).previous_entry);
+    auto m = make_mutation(schema, "pk0", "v0");
+    populate(index, key, m);
+
+    BOOST_REQUIRE(index.update_record_location(key, old_entry.location, new_location));
+    assert_that(schema, lookup(index, key, schema)).is_equal_to(m.partition());
+    BOOST_REQUIRE(lookup_location(index, key, *schema) == new_location);
+
+    index.drain_cache().get();
+}
+
+// A populate admits a partition only if the entry of the key still holds the location that the
+// read used. An overwrite or a move of the record between the lookup and the populate changes the
+// location, so the populate is refused.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_refuses_a_populate_from_an_old_location) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    auto key0 = make_primary_index_key(*schema, "pk0");
+    auto key1 = make_primary_index_key(*schema, "pk1");
+    BOOST_REQUIRE(!index.insert(key0, make_index_entry(1, 0, 10, 1)).previous_entry);
+    BOOST_REQUIRE(!index.insert(key1, make_index_entry(1, 16, 10, 1)).previous_entry);
+    auto m0 = make_mutation(schema, "pk0", "v0");
+    auto m1 = make_mutation(schema, "pk1", "v1");
+
+    const auto populate_from = [&] (const primary_index_key& key, const primary_index::guarded_location& where, const mutation& m) {
+        return index.populate_cache(where.guard, key, where.location, schema, m.key(), to_single_row_partition(mutation(m)));
+    };
+
+    // Lookup, overwrite, then populate with what the lookup gave.
+    auto where0 = lookup_guarded_location(index, key0, *schema);
+    BOOST_REQUIRE(where0);
+    const auto new_entry = make_index_entry(2, 0, 10, 2);
+    BOOST_REQUIRE(index.insert(key0, new_entry).inserted());
+    BOOST_REQUIRE(!populate_from(key0, *where0, m0));
+    BOOST_REQUIRE(!lookup_exists(index, key0, schema));
+    BOOST_REQUIRE(lookup_location(index, key0, *schema) == new_entry.location);
+
+    // Lookup, move, then populate with what the lookup gave.
+    auto where1 = lookup_guarded_location(index, key1, *schema);
+    BOOST_REQUIRE(where1);
+    BOOST_REQUIRE(index.update_record_location(key1, where1->location, make_index_entry(3, 16, 10, 1).location));
+    BOOST_REQUIRE(!populate_from(key1, *where1, m1));
+    BOOST_REQUIRE(!lookup_exists(index, key1, schema));
+
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+}
+
+// The erase of a token range evicts the cached partition of each key of the range, and of no key
+// outside the range. The range has more keys than one page of the erase.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_range_erase_evicts_the_keys_of_the_range) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    std::optional<primary_index> owned_index(std::in_place, noop_space_accounting, &cache.logstor_tracker, true);
+    auto& index = *owned_index;
+
+    const auto used_space_before = cache_used_space(cache);
+
+    constexpr int key_count = 3 * primary_index::default_scan_batch_size;
+    constexpr int first_erased = 100;
+    constexpr int last_erased = key_count - 100;
+    constexpr int cached_every = 7;
+    std::vector<primary_index_key> keys;
+    std::vector<mutation> mutations;
+    size_t cached_outside = 0;
+    for (int i = 0; i < key_count; ++i) {
+        const auto pk = format("pk-{:06d}", i);
+        keys.push_back(make_fixed_token_key(*schema, i, pk));
+        BOOST_REQUIRE(!index.insert(keys.back(), make_index_entry(1 + i / 1024, (i % 1024) * 16, 10, 1)).previous_entry);
+        mutations.push_back(make_mutation(schema, pk, format("v{}", i)));
+        if (i % cached_every == 0) {
+            populate(index, keys.back(), mutations.back());
+            cached_outside += i < first_erased || i > last_erased;
+        }
+    }
+
+    index.erase(dht::token_range::make({dht::token::from_int64(first_erased), true}, {dht::token::from_int64(last_erased), true})).get();
+
+    BOOST_REQUIRE_EQUAL(index.get_usage().key_count, size_t(key_count - (last_erased - first_erased + 1)));
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), cached_outside);
+    for (int i = 0; i < key_count; i += cached_every) {
+        if (i < first_erased || i > last_erased) {
+            assert_that(schema, lookup(index, keys[i], schema)).is_equal_to(mutations[i].partition());
+        }
+    }
+
+    index.clear().get();
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+    owned_index.reset();
+    BOOST_REQUIRE_EQUAL(cache_used_space(cache), used_space_before);
+}
+
+// Runs random operations on an index with a cache and on a model of the index. A read must return
+// the partition of the newest record of its key, so the test fails at a cached partition that an
+// operation did not evict.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_random_operations_against_a_model) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    const auto seed = tests::random::get_int<uint64_t>();
+    std::mt19937_64 rnd(seed);
+    const auto random = [&rnd] (size_t count) { return std::uniform_int_distribution<size_t>(0, count - 1)(rnd); };
+
+    // A few tokens have many keys, so that a token run spans leaves of the index and has more keys
+    // than the cache table takes for one token. Each of the other tokens has one key.
+    constexpr int64_t long_run_tokens = 4;
+    constexpr int long_run_keys = 40;
+    constexpr int64_t token_count = 104;
+    struct test_key {
+        sstring pk;
+        primary_index_key key;
+    };
+    std::vector<test_key> keys;
+    for (int64_t token = 0; token < token_count; ++token) {
+        for (int i = 0; i < (token < long_run_tokens ? long_run_keys : 1); ++i) {
+            auto pk = format("pk-{}-{}", token, i);
+            keys.push_back({pk, make_fixed_token_key(*schema, token, pk)});
+        }
+    }
+    std::map<primary_index_key, size_t> key_positions;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        key_positions.emplace(keys[i].key, i);
+    }
+
+    // The newest record of each key that the index must have.
+    struct record {
+        index_entry entry;
+        sstring value;
+    };
+    std::vector<std::optional<record>> model(keys.size());
+
+    uint32_t location_count = 0;
+    const auto next_location = [&location_count] {
+        const auto n = location_count++;
+        return make_index_entry(1 + n / 1024, (n % 1024) * 16, 10, 0).location;
+    };
+    size_t value_count = 0;
+    const auto next_value = [&value_count] { return format("v{}", value_count++); };
+
+    const auto check_cached = [&] (size_t i, keyed_single_row_partition cached) {
+        BOOST_REQUIRE(model[i]);
+        const auto expected = make_mutation(schema, keys[i].pk, model[i]->value);
+        BOOST_REQUIRE(cached.key.key().equal(*schema, expected.key()));
+        BOOST_REQUIRE(to_mutation(schema, std::move(cached.key), std::move(cached.partition)).partition().equal(*schema, expected.partition()));
+    };
+
+    // A point read as a reader does it: a miss reads the record and populates the cache.
+    const auto read = [&] (size_t i) {
+        auto result = index.lookup_for_read(keys[i].key, *schema, use_cache::yes);
+        if (!model[i]) {
+            BOOST_REQUIRE(!result);
+            return;
+        }
+        BOOST_REQUIRE(result);
+        if (auto* cached = std::get_if<keyed_single_row_partition>(&*result)) {
+            check_cached(i, std::move(*cached));
+            return;
+        }
+        const auto& where = std::get<primary_index::guarded_location>(*result);
+        BOOST_REQUIRE(where.location == model[i]->entry.location);
+        auto m = make_mutation(schema, keys[i].pk, model[i]->value);
+        BOOST_REQUIRE(index.populate_cache(where.guard, keys[i].key, where.location, schema, m.key(), to_single_row_partition(mutation(m))));
+    };
+
+    const auto write = [&] (size_t i) {
+        const index_entry entry{.location = next_location(), .timestamp = model[i] ? model[i]->entry.timestamp + 1 : 1};
+        const auto outcome = index.insert(keys[i].key, entry);
+        BOOST_REQUIRE(outcome.inserted());
+        BOOST_REQUIRE_EQUAL(bool(outcome.previous_entry), bool(model[i]));
+        model[i] = record{entry, next_value()};
+    };
+
+    const auto random_token_range = [&] (int64_t max_width) {
+        const auto first = int64_t(random(token_count));
+        const auto last = std::min(token_count - 1, first + int64_t(random(max_width)));
+        return std::pair(first, last);
+    };
+
+#ifdef SEASTAR_DEBUG
+    constexpr int operation_count = 3000;
+#else
+    constexpr int operation_count = 30000;
+#endif
+
+    BOOST_TEST_CONTEXT("seed " << seed) {
+        for (int op = 0; op < operation_count; ++op) {
+            const auto i = random(keys.size());
+            const auto choice = random(100);
+            if (choice < 30) {
+                read(i);
+            } else if (choice < 50) {
+                write(i);
+            } else if (choice < 55) {
+                // A write that is older than the record of the key changes nothing.
+                if (model[i]) {
+                    const index_entry older{.location = next_location(), .timestamp = model[i]->entry.timestamp - 1};
+                    BOOST_REQUIRE(index.insert(keys[i].key, older).result == primary_index::insert_result::superseded);
+                }
+            } else if (choice < 63) {
+                if (model[i]) {
+                    BOOST_REQUIRE(index.erase(keys[i].key, model[i]->entry.location));
+                    model[i].reset();
+                }
+            } else if (choice < 65) {
+                const auto [first, last] = random_token_range(3);
+                index.erase(dht::token_range::make({dht::token::from_int64(first), true}, {dht::token::from_int64(last), true})).get();
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    const auto token = keys[k].key.raw_token().value;
+                    if (token >= first && token <= last) {
+                        model[k].reset();
+                    }
+                }
+            } else if (choice < 75) {
+                // A scan that asks the cache for each entry, as the range reader does.
+                const auto [first, last] = random_token_range(20);
+                auto scan = index.scan(dht::token_range::make({dht::token::from_int64(first), true}, {dht::token::from_int64(last), true}));
+                size_t visited = 0;
+                while (scan.next_batch(16, [&] (const primary_index::scanned_entry& e) {
+                    const auto k = key_positions.at(e.key());
+                    BOOST_REQUIRE(model[k]);
+                    BOOST_REQUIRE(e.entry().location == model[k]->entry.location);
+                    if (auto cached = e.read_cached(*schema)) {
+                        check_cached(k, std::move(*cached));
+                    }
+                    ++visited;
+                })) {
+                }
+                size_t expected = 0;
+                for (size_t k = 0; k < keys.size(); ++k) {
+                    const auto token = keys[k].key.raw_token().value;
+                    expected += model[k] && token >= first && token <= last;
+                }
+                BOOST_REQUIRE_EQUAL(visited, expected);
+            } else if (choice < 83) {
+                if (model[i]) {
+                    const auto new_location = next_location();
+                    BOOST_REQUIRE(index.update_record_location(keys[i].key, model[i]->entry.location, new_location));
+                    model[i]->entry.location = new_location;
+                }
+            } else if (choice < 91) {
+                evict_one(cache);
+            } else if (choice < 93) {
+                cache.shared_tracker.region().full_compaction();
+            } else if (choice < 94) {
+                logalloc::shard_tracker().full_compaction();
+            } else {
+                // A read whose record is overwritten before the read populates the cache.
+                if (model[i]) {
+                    auto where = lookup_guarded_location(index, keys[i].key, *schema);
+                    BOOST_REQUIRE(where);
+                    auto m = make_mutation(schema, keys[i].pk, model[i]->value);
+                    write(i);
+                    BOOST_REQUIRE(!index.populate_cache(where->guard, keys[i].key, where->location, schema, m.key(), to_single_row_partition(mutation(m))));
+                }
+            }
+        }
+
+        // The first read of a key can populate the cache, and the second read then is a hit.
+        for (size_t i = 0; i < keys.size(); ++i) {
+            read(i);
+            read(i);
+        }
+    }
+
+    index.clear().get();
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+}
+
+#ifdef SCYLLA_ENABLE_ERROR_INJECTION
+
+// The erase of a token range yields between its pages, and a read can populate the cache during
+// the yield, for a key of a page that the erase did not reach yet. The erase must still evict the
+// cached partition of that key.
+SEASTAR_THREAD_TEST_CASE(test_logstor_cache_range_erase_evicts_a_key_populated_between_pages) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    constexpr int key_count = 2 * primary_index::default_scan_batch_size + 10;
+    std::vector<primary_index_key> keys;
+    for (int i = 0; i < key_count; ++i) {
+        keys.push_back(make_fixed_token_key(*schema, i, format("pk-{:06d}", i)));
+        BOOST_REQUIRE(!index.insert(keys.back(), make_index_entry(1 + i / 1024, (i % 1024) * 16, 10, 1)).previous_entry);
+    }
+
+    constexpr std::string_view between_pages = "logstor_index_range_erase_between_pages";
+    auto& injector = utils::get_local_injector();
+    // One shot, so that the erase waits only after its first page.
+    injector.enable(between_pages, true);
+    auto disable = seastar::defer([&injector, between_pages] noexcept { injector.disable(between_pages); });
+
+    auto erased = index.clear();
+    BOOST_REQUIRE(eventually_true([&] { return injector.waiters(between_pages) == 1; }));
+
+    const auto in_last_page = key_count - 1;
+    populate(index, keys[in_last_page], make_mutation(schema, format("pk-{:06d}", in_last_page), "v"));
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 1u);
+
+    injector.receive_message(between_pages);
+    erased.get();
+
+    BOOST_REQUIRE_EQUAL(index.get_usage().key_count, 0u);
+    BOOST_REQUIRE_EQUAL(cached_partition_count(cache), 0u);
+}
+
+#endif // SCYLLA_ENABLE_ERROR_INJECTION
 
 BOOST_AUTO_TEST_SUITE_END()

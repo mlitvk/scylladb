@@ -19,6 +19,17 @@ The primary index is entirely in memory and it maps a partition key to its locat
 
 The index does not hold the partition key itself but a `primary_index_key`: the token and a 128-bit XXH3 hash of the key's internal representation, seeded with a value drawn at random when the process starts. This keeps every entry the same small size regardless of the key length. Keys that share a token are ordered by their hash rather than by ring order; the range reader restores ring order after reading the records, which carry the full key. The hash exists only in memory: records store the partition key, and recovery recomputes the hash from it, so the seed is never persisted. A read verifies the key found in the record against the requested key, so a hash collision surfaces as an error rather than as another partition's data.
 
+#### Cache
+
+The logstor cache holds decoded partitions in memory. It uses the LSA region and the LRU of the row cache tracker, so the two caches share one memory budget and one eviction order.
+
+Each primary index owns a cache table (`table_cache`), which holds the cached partitions of the keys of the index in the order of the index: by token, and then by the hash of the key. An index entry has no pointer to the cached partition of its key, so the cache costs no index memory.
+
+- The table holds a partition for a key only while the index has an entry for the key, and the partition is the decode of the record of that entry. Each index operation that changes or erases the record of a key evicts the cached partition of the key in the same step. Compaction and the separator move a record without a change of its content, so a move does not evict.
+- A read that misses populates the cache only if the index entry of the key still holds the location that the read used.
+- When the tracker needs memory, it evicts partitions in LRU order, and each evicted partition erases itself from its table.
+- The cached partitions of one token are in one array, and the table holds at most 8 partitions of one token. A populate over this limit admits nothing.
+
 #### Segment Manager
 
 The `segment_manager` handles the allocation and management of fixed-size segments (default 128KB). Segments are grouped into large files (default 32MB). Key responsibilities include:

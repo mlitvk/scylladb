@@ -16,6 +16,7 @@
 #include "types.hh"
 #include "utils/abstract_formatter.hh"
 #include "utils/assert.hh"
+#include "utils/error_injection.hh"
 #include "utils/logalloc.hh"
 #include "utils/on_internal_error.hh"
 #include "utils/phased_barrier.hh"
@@ -66,14 +67,7 @@ struct raw_token_bounds {
 };
 
 // One entry in the primary index B+tree. The leaf of the tree keeps the index key of the entry next
-// to the entry, so the entry holds only the index value and the link to the cached partition.
-//
-// In addition to the on-disk location (index_entry), each entry can have a
-// cached partition: a cached_partition_entry in the LSA region of the shared
-// cache tracker. _cached_entry links the entry to it. It is a cached_entry_slot,
-// paired with the _slot_link of the cached_partition_entry. When the cache
-// evicts the cached partition, it destroys the cached_partition_entry. This
-// breaks the pair, and _cached_entry becomes empty.
+// to the entry, so the entry holds only the index value.
 class primary_index_entry {
     // The location is packed into one word; the segment geometry (segment_types.hh limits) keeps
     // every location within these widths.
@@ -83,9 +77,6 @@ class primary_index_entry {
         uint64_t _size : indexed_size_bits;
     } _packed{};
     api::timestamp_type _timestamp;
-    // Non-owning slot pointing into the shared cache region.
-    // Empty when no cached partition exists for this key.
-    mutable cached_entry_slot _cached_entry;
 
     void set_location(const record_location& l) noexcept {
         _packed._segment = l.segment.value;
@@ -108,39 +99,13 @@ public:
         set_location(e.location);
     }
 
-    ~primary_index_entry() {
-        if (_cached_entry) {
-            on_fatal_internal_error(logstor_logger, "primary_index_entry destroyed while having a cache entry");
-        }
-    }
-
-    primary_index_entry(primary_index_entry&& other) noexcept
-        : _packed(other._packed)
-        , _timestamp(other._timestamp)
-        , _cached_entry(std::move(other._cached_entry))
-    {}
-
-    primary_index_entry& operator=(primary_index_entry&& other) noexcept {
-        if (this == &other) {
-            return *this;
-        }
-        if (_cached_entry) {
-            on_fatal_internal_error(logstor_logger, "primary_index_entry move-assignment overwrote a live cached entry");
-        }
-        _timestamp = other._timestamp;
-        _cached_entry = std::move(other._cached_entry);
-        _packed = other._packed;
-        return *this;
-    }
-
     index_entry entry() const noexcept { return {location(), _timestamp}; }
 
-    friend class cache_tracker;
     friend class primary_index;
 };
 
 // The index holds one entry per key, so a byte here is a byte per key.
-static_assert(sizeof(primary_index_entry) == 24);
+static_assert(sizeof(primary_index_entry) == 16);
 
 // The segments of the locations that came with this guard stay allocated while the guard exists.
 // Compaction and the separator move the records out of a segment and update the index. Then they
@@ -173,13 +138,19 @@ struct primary_index_usage {
 
 // The primary_index class maps each key of one table on one shard to the location and the
 // timestamp of the newest record of the key, and it keeps the entries in a B+tree in index key
-// order. An entry can also link to the cached partition of its key in the logstor cache.
+// order. The index also owns a cache table, which holds the cached partitions of its keys in the
+// logstor cache.
 //
-// The index keeps two rules:
+// The index keeps three rules:
 // - Every change of a location goes to the space accounting, so that the live record bytes of
 //   each segment follow the index.
 // - A location from a lookup or a scan stays readable while the read guard that came with the
 //   location exists.
+// - The cache table holds a partition for a key only while the index has an entry for the key,
+//   and the partition is the decode of the record of that entry. So each operation that changes
+//   or erases the record of a key evicts the cached partition of the key in the same step, with
+//   no yield between the two. A change of the location alone moves the same record, so it does
+//   not evict.
 //
 // The tree is in an LSA region of its own. The region is not evictable, because an entry is the
 // only pointer to its record. LSA can compact the region inside any allocation on the shard, and
@@ -200,13 +171,13 @@ class primary_index final {
     // for the guards that exist.
     mutable utils::phased_barrier _reads_phaser{"logstor_primary_index"};
 
-    // Non-owning pointer to the cache tracker, which is null when the cache is not set up.
-    cache_tracker* _cache_tracker = nullptr;
+    // The cached partitions of the keys of the index, or nullopt when the node has no cache.
+    mutable std::optional<table_cache> _cache;
     // The caching option of the table, which controls only lookups and populates. Evicts depend
-    // only on `_cache_tracker`, so a partition that stays cached while this is false stays correct.
+    // only on `_cache`, so a partition that stays cached while this is false stays correct.
     bool _cache_enabled = false;
     // Set by the first populate, so that drain_cache() does not scan an index that never had a
-    // cached partition. When it is true, `_cache_tracker` is set.
+    // cached partition. When it is true, `_cache` is set.
     mutable bool _cache_used = false;
 
     // Gets the record added, record freed and record moved events of the index. The segment
@@ -244,7 +215,7 @@ class primary_index final {
     }
 
     bool reads_cache() const noexcept {
-        return _cache_tracker && _cache_enabled;
+        return _cache && _cache_enabled;
     }
 
     index_read_guard make_read_guard() const {
@@ -256,19 +227,20 @@ public:
         : _insert_section(abstract_formatter([] (fmt::format_context& ctx) {
             fmt::format_to(ctx.out(), "logstor_index.insert");
         }))
-        , _cache_tracker(ct)
         , _cache_enabled(cache_enabled)
         , _space_accounting(space_accounting)
-        {}
+    {
+        if (ct) {
+            _cache.emplace(*ct);
+        }
+    }
 
-    // Evicts the cached partition of each entry, because an entry must not be destroyed while it
-    // links to a cached partition. Does not report the records of the entries to the space
-    // accounting.
+    // Evicts the cached partitions of the index. Does not report the records of the entries to the
+    // space accounting.
     ~primary_index() {
+        _cache.reset();
         with_allocator(_region.allocator(), [this] {
-            _entries.clear_and_dispose([this] (primary_index_entry* e) noexcept {
-                evict_cached_partition(*e);
-            });
+            _entries.clear_and_dispose([] (primary_index_entry*) noexcept {});
         });
     }
 
@@ -322,7 +294,7 @@ public:
                     return {insert_result::superseded, std::make_optional(i->entry())};
                 }
                 // Overwriting with newer data: evict the stale cached partition.
-                evict_cached_partition(*i);
+                evict_cached_partition(key);
                 auto old_entry = i->entry();
                 i->set_entry(new_entry);
                 space_accounting_on_record_freed(old_entry.location);
@@ -366,7 +338,7 @@ public:
         if (it == _entries.end() || it->location() != location) {
             return false;
         }
-        evict_cached_partition(*it);
+        evict_cached_partition(key);
         with_allocator(_region.allocator(), [&] {
             _entries.erase_and_dispose(it, [this] (primary_index_entry* erased) noexcept { dispose_entry(erased); });
         });
@@ -391,13 +363,17 @@ public:
                 }
 
                 auto page_end = begin;
-                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end) {
-                    evict_cached_partition(*page_end);
-                }
+                for (size_t i = 0; i < page_size && page_end != end; ++i, ++page_end);
 
                 const bool last_page = page_end == end;
                 if (!last_page) {
                     next_key = page_end.key();
+                }
+                // A read can populate between two pages, but only for a key that the index still
+                // has. So each page evicts the cached partitions of its own keys, in the same
+                // step as the erase of the page.
+                if (_cache && begin != page_end) {
+                    _cache->evict_range(begin.key(), page_end == _entries.end() ? std::nullopt : std::make_optional(page_end.key()));
                 }
                 _entries.erase_and_dispose(begin, page_end, dispose);
                 return last_page;
@@ -405,6 +381,7 @@ public:
             if (done) {
                 co_return;
             }
+            co_await utils::get_local_injector().inject("logstor_index_range_erase_between_pages", utils::wait_for_message(std::chrono::seconds{60}));
             co_await coroutine::maybe_yield();
         }
     }
@@ -431,7 +408,7 @@ public:
         logalloc::reclaim_lock lock(_region);
         return find_entry(key).transform([&] (const primary_index_entry& e) -> read_lookup_result {
             if (reads_cache() && uses_cache) {
-                if (auto cached = _cache_tracker->read_partition(e, key.token(), target_schema)) {
+                if (auto cached = read_cached_partition(key, target_schema)) {
                     return std::move(*cached);
                 }
             }
@@ -453,7 +430,7 @@ public:
         return find_entry(key).transform([&] (const primary_index_entry& e) {
             return dump_lookup_result{
                 .entry = e.entry(),
-                .cached_mutation = _cache_tracker ? _cache_tracker->peek(e, key.token(), std::move(target_schema)) : std::nullopt,
+                .cached_mutation = _cache ? _cache->peek(key, std::move(target_schema)) : std::nullopt,
             };
         });
     }
@@ -473,7 +450,7 @@ public:
     // still holds `location`. Returns false if the index does not read the cache or the entry holds
     // another location. The caller must hold a read guard from before the lookup that gave `location`.
     // Without the guard, the segment of `location` can be freed, and a newer record of the key can
-    // get the same location, so that the cache would link the older partition to the newer record.
+    // get the same location, so that the cache would hold the older partition for the newer record.
     bool populate_cache(const index_read_guard&, const primary_index_key& key, record_location location, const schema_ptr& schema,
             const partition_key& pk, const single_row_partition& partition) const {
         if (!reads_cache()) {
@@ -486,7 +463,7 @@ public:
             return false;
         }
         _cache_used = true;
-        _cache_tracker->populate(*e, schema, pk, partition);
+        _cache->populate(key, schema, pk, partition, e->_timestamp);
         return true;
     }
 
@@ -532,7 +509,7 @@ public:
             if (!_index.reads_cache()) {
                 return std::nullopt;
             }
-            return _index._cache_tracker->read_partition(_e, _key.token(), target_schema);
+            return _index.read_cached_partition(_key, target_schema);
         }
     };
 
@@ -662,7 +639,7 @@ public:
     future<> drain_cache() {
         if (_cache_used) {
             auto scan = this->scan();
-            while (scan.next_batch(default_scan_batch_size, [this] (const scanned_entry& e) { evict_cached_partition(e._e); })) {
+            while (scan.next_batch(default_scan_batch_size, [this] (const scanned_entry& e) { evict_cached_partition(e.key()); })) {
                 co_await coroutine::maybe_yield();
             }
         }
@@ -696,10 +673,43 @@ public:
     }
 
 private:
-    void evict_cached_partition(const primary_index_entry& e) noexcept {
-        if (e._cached_entry) {
-            _cache_tracker->evict(e);
+    void evict_cached_partition(const primary_index_key& key) noexcept {
+        if (_cache) {
+            _cache->evict(key);
         }
+    }
+
+    // Returns the cached partition of `key` with its key, or nullopt, and counts a hit or a miss.
+    // The caller must give a key that the index has, because a read of a key that the index does
+    // not have counts no miss.
+    std::optional<keyed_single_row_partition> read_cached_partition(const primary_index_key& key, const schema& target_schema) const {
+        auto cached = _cache->read(key, target_schema);
+        if (cached) {
+            check_cached_partition(key);
+        } else {
+            _cache->count_miss();
+        }
+        return cached;
+    }
+
+    // The index entry does not point at its cached partition, so an operation that changes a record
+    // and does not evict leaves a partition that later reads return, with no error. In a debug
+    // build, this check fails with an internal error at a cached partition of `key` whose record
+    // is not the record of the index entry of `key`. The timestamp identifies the record, so the
+    // check does not find a missed evict at an overwrite with an equal timestamp.
+    void check_cached_partition([[maybe_unused]] const primary_index_key& key) const {
+#ifdef SEASTAR_DEBUG
+        logalloc::reclaim_lock lock(_region);
+        const auto cached_timestamp = _cache->record_timestamp(key);
+        if (!cached_timestamp) {
+            return;
+        }
+        const auto e = find_entry(key);
+        if (!e || e->_timestamp != *cached_timestamp) {
+            on_internal_error(logstor_logger, fmt::format("The cache holds a partition of token {} from a record with timestamp {}, and the index {}",
+                    key.token(), *cached_timestamp, e ? fmt::format("has a record with timestamp {}", e->_timestamp) : "does not have the key"));
+        }
+#endif
     }
 
     void space_accounting_on_record_added(record_location location) noexcept {
@@ -727,7 +737,7 @@ private:
     }
 
     // Reports the record of an entry that the tree erases to the space accounting as freed.
-    // The caller must evict the cached partition of the entry before the erase.
+    // The caller must evict the cached partition of the key of the entry before the erase.
     void dispose_entry(primary_index_entry* e) noexcept {
         space_accounting_on_record_freed(e->location());
         --_key_count;

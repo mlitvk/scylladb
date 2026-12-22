@@ -6,19 +6,23 @@
  * SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
  */
 #include "replica/logstor/cache.hh"
+#include "replica/logstor/cache.hh"
 #include "db/cache_tracker.hh"
-#include "replica/logstor/index.hh"
-#include "utils/assert.hh"
 
 namespace replica::logstor {
 
 // cached_partition_entry
 
-cached_partition_entry::cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition, cached_entry_slot& slot)
+cached_partition_entry::cached_partition_entry(schema_ptr schema, const partition_key& key, const single_row_partition& partition, key_hash hash,
+        [[maybe_unused]] api::timestamp_type record_timestamp)
         : _schema(std::move(schema))
         , _key(key)
         , _partition(partition.copy(*_schema))
-        , _slot_link(entangled::make_paired_with(slot._entry_link)) {
+        , _hash(hash)
+#ifdef SEASTAR_DEBUG
+        , _record_timestamp(record_timestamp)
+#endif
+{
 }
 
 void cached_partition_entry::upgrade(schema_ptr schema) {
@@ -38,8 +42,11 @@ void cached_partition_entry::on_evicted() noexcept {
     if (auto* ct = get_current_cache_tracker()) {
         ct->on_partition_eviction();
     }
-    // Destroy and free this object using the LSA allocator that allocated it.
-    current_allocator().destroy(this);
+    // The entry is an element of the array of its token, and the array is an element of the tree
+    // of its table. So the address of the entry gives its position in the table, and the entry
+    // needs no pointer to the table.
+    table_cache::partitions_type::iterator it(this);
+    it.erase(dht::raw_token_less_comparator{});
 }
 
 // cache_tracker
@@ -54,53 +61,63 @@ cache_tracker::cache_tracker(::cache_tracker& shared_tracker)
     })) {
 }
 
-void cache_tracker::evict(const primary_index_entry& pie) noexcept {
-    if (!pie._cached_entry) {
-        return;
-    }
+// table_cache
 
-    with_allocator(allocator(), [&] {
-        auto& e = *pie._cached_entry;
-        get_lru().remove(e);
-        current_allocator().destroy(&e);
-        _shared_tracker.on_partition_remove();
+table_cache::table_cache(cache_tracker& tracker)
+    : _tracker(tracker)
+    , _partitions(dht::raw_token_less_comparator{}) {
+}
+
+table_cache::~table_cache() {
+    with_allocator(_tracker.allocator(), [this] {
+        _partitions.clear_and_dispose([this] (cached_partition_entry* e) noexcept { dispose(e); });
     });
 }
 
-std::optional<keyed_single_row_partition> cache_tracker::read_partition(const primary_index_entry& pie, dht::token token, const schema& target_schema) {
+std::optional<keyed_single_row_partition> table_cache::read(const primary_index_key& key, const schema& target_schema) {
+    if (_partitions.empty()) {
+        return std::nullopt;
+    }
     // The partition is built inside the section and returned out of it by value: an allocation
     // failure re-runs the section's function from the start, and nothing outside it has been
-    // touched by then.
-    auto cached = _read_section(region(), [&] () -> std::optional<keyed_single_row_partition> {
-        if (!pie._cached_entry) {
+    // touched by then. The function seeks the key at each run, because the allocation of a run
+    // that failed can evict or move the entry.
+    auto cached = _tracker._read_section(_tracker.region(), [&] () -> std::optional<keyed_single_row_partition> {
+        auto it = _partitions.find(key, cached_partition_entry::hash_compare{});
+        if (it == _partitions.end()) {
             return std::nullopt;
         }
-        auto& e = *pie._cached_entry;
-        get_lru().touch(e);
+        auto& e = *it;
+        _tracker.get_lru().touch(e);
         if (e.schema().get() != &target_schema) {
-            with_allocator(allocator(), [&] {
+            with_allocator(_tracker.allocator(), [&] {
                 e.upgrade(target_schema.shared_from_this());
             });
         }
-        return keyed_single_row_partition{dht::decorated_key(token, e.key()), e.partition().copy(*e.schema())};
+        return keyed_single_row_partition{dht::decorated_key(key.token(), e.key()), e.partition().copy(*e.schema())};
     });
 
     if (cached) {
-        _shared_tracker.on_partition_hit();
-    } else {
-        _shared_tracker.on_partition_miss();
+        _tracker._shared_tracker.on_partition_hit();
     }
-
     return cached;
 }
 
-std::optional<mutation> cache_tracker::peek(const primary_index_entry& pie, dht::token token, schema_ptr target_schema) {
-    auto cached_mut = _read_section(region(), [&] () -> std::optional<mutation> {
-        if (!pie._cached_entry) {
+void table_cache::count_miss() noexcept {
+    _tracker._shared_tracker.on_partition_miss();
+}
+
+std::optional<mutation> table_cache::peek(const primary_index_key& key, schema_ptr target_schema) {
+    if (_partitions.empty()) {
+        return std::nullopt;
+    }
+    auto cached_mut = _tracker._read_section(_tracker.region(), [&] () -> std::optional<mutation> {
+        auto it = _partitions.find(key, cached_partition_entry::hash_compare{});
+        if (it == _partitions.end()) {
             return std::nullopt;
         }
-        const auto& e = *pie._cached_entry;
-        dht::decorated_key dk(token, e.key());
+        const auto& e = *it;
+        dht::decorated_key dk(key.token(), e.key());
         return to_mutation(e.schema(), std::move(dk), e.partition().copy(*e.schema()));
     });
 
@@ -111,19 +128,76 @@ std::optional<mutation> cache_tracker::peek(const primary_index_entry& pie, dht:
     return cached_mut;
 }
 
-void cache_tracker::populate(const primary_index_entry& pie, const schema_ptr& schema, const partition_key& key,
-        const single_row_partition& partition) {
-    _populate_section(region(), [&] {
-        with_allocator(allocator(), [&] {
-            if (pie._cached_entry) {
-                _shared_tracker.on_miss_already_populated();
+void table_cache::populate(const primary_index_key& key, const schema_ptr& schema, const partition_key& pk, const single_row_partition& partition,
+        api::timestamp_type record_timestamp) {
+    _tracker._populate_section(_tracker.region(), [&] {
+        with_allocator(_tracker.allocator(), [&] {
+            const cached_partition_entry::hash_compare cmp;
+            partitions_type::bound_hint hint;
+            auto pos = _partitions.lower_bound(key, cmp, hint);
+            if (hint.match) {
+                _tracker._shared_tracker.on_miss_already_populated();
                 return;
             }
-            auto* e = current_allocator().construct<cached_partition_entry>(schema, key, partition, pie._cached_entry);
-            get_lru().add(*e);
-            _shared_tracker.on_partition_insert();
+            if (hint.key_match) {
+                // The token has an array. An array has at least one entry, and its last entry has
+                // the tail flag.
+                size_t count = 1;
+                const primary_index_key first_of_token(key.raw_token(), key_hash::min());
+                for (auto i = _partitions.lower_bound(first_of_token, cmp); !i->is_tail(); ++i) {
+                    ++count;
+                }
+                if (count >= max_partitions_per_token) {
+                    _tracker._shared_tracker.on_mispopulate();
+                    return;
+                }
+            }
+            auto e = _partitions.emplace_before(pos, key.raw_token().value, hint, schema, pk, partition, key.hash(), record_timestamp);
+            _tracker.get_lru().add(*e);
+            _tracker._shared_tracker.on_partition_insert();
         });
     });
+}
+
+void table_cache::evict(const primary_index_key& key) noexcept {
+    if (_partitions.empty()) {
+        return;
+    }
+    // An evict frees and never allocates, so LSA does not compact the region under it, and the
+    // iterator stays valid with no lock of the region.
+    with_allocator(_tracker.allocator(), [&] {
+        auto it = _partitions.find(key, cached_partition_entry::hash_compare{});
+        if (it != _partitions.end()) {
+            it.erase_and_dispose(dht::raw_token_less_comparator{}, [this] (cached_partition_entry* e) noexcept { dispose(e); });
+        }
+    });
+}
+
+void table_cache::evict_range(const primary_index_key& first, const std::optional<primary_index_key>& end) noexcept {
+    if (_partitions.empty()) {
+        return;
+    }
+    with_allocator(_tracker.allocator(), [&] {
+        const cached_partition_entry::hash_compare cmp;
+        auto range_begin = _partitions.lower_bound(first, cmp);
+        auto range_end = end ? _partitions.lower_bound(*end, cmp) : _partitions.end();
+        _partitions.erase_and_dispose(range_begin, range_end, [this] (cached_partition_entry* e) noexcept { dispose(e); });
+    });
+}
+
+#ifdef SEASTAR_DEBUG
+std::optional<api::timestamp_type> table_cache::record_timestamp(const primary_index_key& key) {
+    auto it = _partitions.find(key, cached_partition_entry::hash_compare{});
+    if (it == _partitions.end()) {
+        return std::nullopt;
+    }
+    return it->record_timestamp();
+}
+#endif
+
+void table_cache::dispose(cached_partition_entry* e) noexcept {
+    _tracker.get_lru().remove(*e);
+    _tracker._shared_tracker.on_partition_remove();
 }
 
 } // namespace replica::logstor
