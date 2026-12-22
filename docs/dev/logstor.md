@@ -87,7 +87,7 @@ To compare the two records, the write reads the stored record from the disk. Two
 
 **Read Path:**
 1. Application requests data for a partition key
-2. Index lookup returns the cached partition, if the cache has it, or the record location
+2. The cache table of the index returns the cached partition, if it has one. If not, the index lookup returns the record location
 3. Segment manager reads record from disk
 4. Record is decoded into a partition, which is added to the cache and returned
 
