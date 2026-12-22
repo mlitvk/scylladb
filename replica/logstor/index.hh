@@ -461,12 +461,18 @@ public:
             return false;
         }
 
-        logalloc::reclaim_lock lock(_region);
-        auto e = find_entry_at(key, location);
-        if (!e) {
-            return false;
+        api::timestamp_type record_timestamp;
+        {
+            logalloc::reclaim_lock lock(_region);
+            auto e = find_entry_at(key, location);
+            if (!e) {
+                return false;
+            }
+            record_timestamp = e->_timestamp;
         }
-        _cache->populate(key, schema, pk, partition, e->_timestamp);
+        // The populate needs nothing more from the entry, so the index region is not locked during
+        // it, and LSA can compact the index region to give the populate memory.
+        _cache->populate(key, schema, pk, partition, record_timestamp);
         return true;
     }
 
