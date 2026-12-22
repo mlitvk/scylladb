@@ -84,8 +84,10 @@ FAILURES: dict[str, Failure] = {f.name: f for f in (
     Failure("fail_compaction_after_rewrite", "logstor_compaction_fail_after_rewrite", "error", 2, one_shot=True),
     Failure("fail_separator_flush", "fail_flush_separator_buffer", "error", 2, one_shot=True),
     # Pauses.  The point waits for a message for at most 60 s; the loop disables it before.
+    # The paused compaction frees no segment, and a write that waits for a free
+    # segment fails after 10 s (SCYLLADB-7113), so a pause ends after at most 8 s.
     Failure("pause_before_compaction_free", "logstor_compaction_wait_before_remove_segments", "pause", 2,
-            duration=(2.0, 30.0)),
+            duration=(2.0, 8.0)),
     # The writes of the node wait for the paused separator, and the space level of
     # their shard counts them in the meantime.  At the load of the profiles, a
     # shard reaches the critical level after about 20 s of a pause and rejects

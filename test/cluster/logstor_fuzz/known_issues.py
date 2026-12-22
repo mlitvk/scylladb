@@ -101,10 +101,10 @@ KNOWN_ISSUES: tuple[KnownIssue, ...] = (
                 "to that shard fails with CRITICAL_DISK_UTILIZATION.  Found in 4 of 46 runs in Dec 2026, "
                 "before the load was planned in the units of the space level.",
         disables=(),
-        # The signature matches only a request that overlapped a remove_node,
-        # because a failure that holds the writes of a node can also take a
-        # shard over the level.
-        signatures=(r"^client_error: \w+ CRITICAL_DISK_UTILIZATION during (?:[\w:]+,)*op:remove_node[,:]",),
+        # The signature matches only a request that overlapped a remove_node and
+        # no injected failure, because a failure that holds the writes of a node
+        # can also take a shard over the level.
+        signatures=(r"^client_error: \w+ CRITICAL_DISK_UTILIZATION during (?:op:\w+,)*op:remove_node(?:,op:\w+)*: ",),
         remove_when="The tablet scheduler does not move or rebuild a logstor tablet into a shard above "
                     "its migration level (SCYLLADB-7110, with the balancer part).",
     ),
