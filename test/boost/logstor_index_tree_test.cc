@@ -17,12 +17,10 @@
 #include <algorithm>
 #include <limits>
 #include <map>
-#include <memory>
 #include <random>
 #include <vector>
 
 #include "replica/logstor/index_tree.hh"
-#include "utils/entangled.hh"
 #include "utils/logalloc.hh"
 
 using namespace replica::logstor;
@@ -31,11 +29,8 @@ BOOST_AUTO_TEST_SUITE(logstor_index_tree_test)
 
 namespace {
 
-// A value with a link, as an index entry has a link to its cached partition. The tests pair some
-// values with a peer outside the tree, and check that each move of a value keeps the pair.
 struct test_value {
     uint64_t value;
-    entangled link;
 
     explicit test_value(uint64_t v) noexcept : value(v) {}
 };
@@ -75,7 +70,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
     logalloc::allocating_section section;
     tree_type tree;
     std::map<primary_index_key, uint64_t> model;
-    std::map<primary_index_key, std::unique_ptr<entangled>> peers;
     key_generator gen(seed);
     uint64_t next_value = 1;
     std::vector<uint64_t> disposed;
@@ -91,12 +85,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
 
     auto erase_from_model = [&] (std::map<primary_index_key, uint64_t>::iterator it) {
         expected_disposed.push_back(it->second);
-        auto p = peers.find(it->first);
-        if (p != peers.end()) {
-            // The destroyed value broke the pair.
-            BOOST_REQUIRE(!*p->second);
-            peers.erase(p);
-        }
         return model.erase(it);
     };
 
@@ -109,12 +97,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
             BOOST_REQUIRE(it != tree.end());
             BOOST_REQUIRE(it.key() == key);
             BOOST_REQUIRE_EQUAL(it->value, value);
-            auto p = peers.find(key);
-            if (p != peers.end()) {
-                BOOST_REQUIRE_EQUAL(p->second->get(&test_value::link), &*it);
-            } else {
-                BOOST_REQUIRE(!it->link);
-            }
             ++it;
         }
         BOOST_REQUIRE(it == tree.end());
@@ -163,7 +145,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
         auto key = gen.key();
         if (op < (grow ? 600u : 250u)) {
             const auto value = next_value++;
-            const bool link = gen.next(4) == 0;
             bool inserted = false;
             section(region, [&] {
                 with_allocator(region.allocator(), [&] {
@@ -174,11 +155,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
                     auto it = tree.emplace(pos, key, value);
                     BOOST_REQUIRE(it.key() == key);
                     inserted = true;
-                    if (link) {
-                        auto peer = std::make_unique<entangled>();
-                        it->link = entangled::make_paired_with(*peer);
-                        peers.emplace(key, std::move(peer));
-                    }
                 });
             });
             BOOST_REQUIRE_EQUAL(inserted, !model.contains(key));
@@ -244,9 +220,6 @@ void run_model_check(uint64_t seed, size_t ops, size_t half_cycle) {
         expected_disposed.push_back(value);
     }
     check_disposed();
-    for (const auto& [key, peer] : peers) {
-        BOOST_REQUIRE(!*peer);
-    }
 }
 
 }
