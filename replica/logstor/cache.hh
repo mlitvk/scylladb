@@ -199,6 +199,10 @@ public:
     // order, or to the end of the table if `end` is nullopt.
     void evict_range(const primary_index_key& first, const std::optional<primary_index_key>& end) noexcept;
 
+    // Evicts all the cached partitions of the table, with a yield between pages. The table is
+    // empty when the future resolves, so a populate that runs during a yield makes the drain longer.
+    future<> drain();
+
 #ifdef SEASTAR_DEBUG
     // Returns the timestamp of the record of the cached partition of `key`, or nullopt.
     std::optional<api::timestamp_type> record_timestamp(const primary_index_key& key);
@@ -207,6 +211,10 @@ public:
 private:
     cache_tracker& _tracker;
     partitions_type _partitions;
+
+    // The number of partitions that drain() evicts between two yields, which limits the time of
+    // one run without a yield.
+    static constexpr size_t drain_page_size = 1024;
 
     // Takes an entry that the table erases out of the LRU, and counts the removal.
     void dispose(cached_partition_entry* e) noexcept;

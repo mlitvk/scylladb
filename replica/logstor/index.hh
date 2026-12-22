@@ -176,9 +176,6 @@ class primary_index final {
     // The caching option of the table, which controls only lookups and populates. Evicts depend
     // only on `_cache`, so a partition that stays cached while this is false stays correct.
     bool _cache_enabled = false;
-    // Set by the first populate, so that drain_cache() does not scan an index that never had a
-    // cached partition. When it is true, `_cache` is set.
-    mutable bool _cache_used = false;
 
     // Gets the record added, record freed and record moved events of the index. The segment
     // manager is the only subscriber.
@@ -469,7 +466,6 @@ public:
         if (!e) {
             return false;
         }
-        _cache_used = true;
         _cache->populate(key, schema, pk, partition, e->_timestamp);
         return true;
     }
@@ -649,13 +645,9 @@ public:
         _cache_enabled = enabled;
     }
 
+    // Evicts all the cached partitions of the index, with a yield between pages.
     future<> drain_cache() {
-        if (_cache_used) {
-            auto scan = this->scan();
-            while (scan.next_batch(default_scan_batch_size, [this] (const scanned_entry& e) { evict_cached_partition(e.key()); })) {
-                co_await coroutine::maybe_yield();
-            }
-        }
+        return _cache ? _cache->drain() : make_ready_future<>();
     }
 
     // Returns the number of keys whose token is in the range.

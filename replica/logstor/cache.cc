@@ -7,6 +7,7 @@
  */
 #include "replica/logstor/cache.hh"
 #include "replica/logstor/cache.hh"
+#include <seastar/coroutine/maybe_yield.hh>
 #include "db/cache_tracker.hh"
 
 namespace replica::logstor {
@@ -183,6 +184,21 @@ void table_cache::evict_range(const primary_index_key& first, const std::optiona
         auto range_end = end ? _partitions.lower_bound(*end, cmp) : _partitions.end();
         _partitions.erase_and_dispose(range_begin, range_end, [this] (cached_partition_entry* e) noexcept { dispose(e); });
     });
+}
+
+future<> table_cache::drain() {
+    while (!_partitions.empty()) {
+        // Each page starts at the first entry again, because an LRU evict or a populate can
+        // change the table during the yield.
+        with_allocator(_tracker.allocator(), [this] {
+            auto page_end = _partitions.begin();
+            for (size_t count = 0; count < drain_page_size && page_end != _partitions.end(); ++count) {
+                ++page_end;
+            }
+            _partitions.erase_and_dispose(_partitions.begin(), page_end, [this] (cached_partition_entry* e) noexcept { dispose(e); });
+        });
+        co_await coroutine::maybe_yield();
+    }
 }
 
 #ifdef SEASTAR_DEBUG

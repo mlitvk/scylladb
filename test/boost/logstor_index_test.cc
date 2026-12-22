@@ -656,6 +656,27 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_drain_cache_preserves_index_
     BOOST_REQUIRE(!lookup_exists(index, key1, schema));
 }
 
+// A drain of more partitions than the drain evicts between two yields leaves no cached partition.
+SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_drain_cache_evicts_more_than_one_page) {
+    auto schema = make_logstor_schema();
+    shared_logstor_cache cache;
+    primary_index index(noop_space_accounting, &cache.logstor_tracker, true);
+
+    constexpr int key_count = 2500;
+    for (int i = 0; i < key_count; ++i) {
+        const auto pk = format("pk-{:06d}", i);
+        const auto key = make_fixed_token_key(*schema, i / 2, pk);
+        BOOST_REQUIRE(!index.insert(key, make_index_entry(1 + i / 1024, (i % 1024) * 16, 10, 1)).previous_entry);
+        populate(index, key, make_mutation(schema, pk, "v"));
+    }
+    BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().partitions, uint64_t(key_count));
+
+    index.drain_cache().get();
+
+    BOOST_REQUIRE_EQUAL(cache.shared_tracker.get_stats().partitions, 0u);
+    BOOST_REQUIRE_EQUAL(index.get_usage().key_count, size_t(key_count));
+}
+
 // Checks that the destructor of the index evicts the cached partitions of its entries, so that an
 // index can be destroyed without drain_cache() first.
 SEASTAR_THREAD_TEST_CASE(test_logstor_primary_index_destructor_evicts_cached_partitions) {
