@@ -157,6 +157,9 @@ async def start_failure(ctx: FuzzContext, failure: Failure, rng: random.Random, 
     server = rng.choice(await ctx.servers())
     params = failure.params(rng)
     duration = rng.uniform(*failure.duration)
+    if failure.kind == "fatal":
+        # end_failure() settles the node again after its restart.
+        ctx.unsettled.add(server.server_id)
     events.add("failure_start", failure=failure.name, node=server.ip_addr, params=params,
                duration_s=round(duration, 1))
     await ctx.manager.api.enable_injection(server.ip_addr, failure.injection, failure.one_shot, params)
@@ -174,6 +177,7 @@ async def end_failure(ctx: FuzzContext, failure: Failure, server: ServerInfo, du
         await ctx.manager.server_stop(server.server_id, convict=False)
         await start_node(ctx.manager, server, ctx.limits.node_start_s)
         await ctx.wait_healthy()
+        ctx.unsettled.discard(server.server_id)
 
 
 async def failure_task(ctx: FuzzContext, schedule: Sequence[ScheduledFailure], stop: asyncio.Event,
