@@ -331,7 +331,12 @@ public:
             ptr--;
         }
 
+        // A T with a virtual function makes the array a type that is not standard-layout. The
+        // compiler still computes the offset for such a type, and it gives a warning.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Winvalid-offsetof"
         static_assert(offsetof(intrusive_array, _data[0].object) == 0);
+#pragma clang diagnostic pop
         return *reinterpret_cast<intrusive_array*>(ptr);
     }
 };
