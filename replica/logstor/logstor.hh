@@ -36,6 +36,8 @@ namespace replica {
 
 namespace logstor {
 
+struct record_classification;
+
 extern seastar::logger logstor_logger;
 
 struct logstor_config {
@@ -226,7 +228,7 @@ public:
 private:
     future<> do_flush_to_separator();
 
-    future<> do_write(const schema&, dht::decorated_key, api::timestamp_type, record_value,
+    future<> do_write(const schema&, dht::decorated_key, record_classification, record_value,
             write_target target, db::timeout_clock::time_point timeout);
 };
 

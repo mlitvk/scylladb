@@ -329,6 +329,17 @@ kind gives the layout of the record header, so a reader fails on a record whose 
 know. The time block holds `deletion_time` and then `expiry`, each as a signed 32-bit count of
 seconds from the epoch, so the block takes 8 bytes and does not change the padding of a frame.
 
+The write path sets the kind and the times from the mutation (`classify_record()` in
+[replica/logstor/record_value.hh](../../replica/logstor/record_value.hh)). It gives `deletion` or
+`expiring` only when it can show that all the data of the mutation is of that kind, and `plain` in
+each other case, because a wrong `plain` only keeps a record whose data is all deleted or expired.
+So these records are `plain`, although all their data can be deleted or expired at some time:
+
+- A record with a row marker or a cell without a TTL next to data with a TTL.
+- A record with a dead cell that no partition tombstone covers, for example from an `INSERT` of a
+  null value with a TTL.
+- A record with a time that does not fit in the time block, which is a time after January 2038.
+
 Each copy of a record keeps the kind and the time block: compaction and tablet streaming copy the
 bytes of the frame as they are, and the separator writes the record again with the same record
 header.

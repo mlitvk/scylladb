@@ -66,29 +66,195 @@ ser::mutation_partition_view frozen_partition(const frozen_mutation& m) {
     return ser::deserialize(in, std::type_identity<ser::mutation_view>{}).partition();
 }
 
-// Returns the timestamp of a serialized row marker, or nullopt if the row has no marker. Follows
-// read_row_marker() in mutation/mutation_partition_view.cc, but reads only the timestamp.
-std::optional<api::timestamp_type> marker_timestamp(
+// record_classifier collects the row markers, the cells and the tombstones of a partition, and
+// gives the timestamp and the GC info of the record that stores the partition. The two forms of a
+// mutation use the same classifier, so that they give the same result.
+//
+// The timestamp is the maximum of the row marker timestamps and the partition tombstone timestamp.
+// A converged partition that repair produces can hold both a live row marker and a newer partition
+// tombstone, and with the maximum the record wins against the versions that it replaces.
+//
+// The classifier gives `deletion` or `expiring` only if it can show that all the data of the
+// partition is of that kind, and `plain` in each other case. A wrong `plain` only keeps a record
+// whose data is all deleted or expired, but with a wrong `deletion` or `expiring`, code handles
+// data that a read must return as deleted or expired. The rules are:
+// - A partition is `deletion` if it has a partition tombstone, and no row marker or cell has a
+//   higher timestamp than the tombstone, so that the tombstone covers all of them.
+// - A partition is `expiring` if it has no partition tombstone, and each row marker and each cell
+//   is live with a TTL.
+// - A partition is `plain` if it has a row marker or a cell that is live without a TTL, or one
+//   that is dead and that no partition tombstone covers.
+// - A partition is `plain` if it has data that the classifier does not classify: a row tombstone,
+//   a range tombstone, a static cell, a counter cell or a collection.
+// - A partition is `plain` if one of its times does not fit in a record_gc_info (see
+//   record_gc_info::can_store()).
+class record_classifier {
+public:
+    // The caller must add the partition tombstone before the row markers and the cells.
+    void add_partition_tombstone(tombstone t) noexcept {
+        if (t) {
+            _partition_tombstone = t;
+            _record_timestamp = std::max(_record_timestamp, t.timestamp);
+        }
+    }
+
+    // Adds a row marker that is live without a TTL, or dead.
+    void add_marker(api::timestamp_type ts) noexcept {
+        _record_timestamp = std::max(_record_timestamp, ts);
+        add_data(ts);
+    }
+
+    void add_expiring_marker(api::timestamp_type ts, gc_clock::duration ttl, gc_clock::time_point expiry) noexcept {
+        _record_timestamp = std::max(_record_timestamp, ts);
+        add_expiring_data(ts, ttl, expiry);
+    }
+
+    // Adds a cell that is live without a TTL, or dead.
+    void add_cell(api::timestamp_type ts) noexcept {
+        add_data(ts);
+    }
+
+    void add_expiring_cell(api::timestamp_type ts, gc_clock::duration ttl, gc_clock::time_point expiry) noexcept {
+        add_expiring_data(ts, ttl, expiry);
+    }
+
+    // Adds data that the classifier does not classify, which makes the record `plain`.
+    void add_unclassified() noexcept {
+        _has_unclassified = true;
+    }
+
+    // Returns true if the kind is `plain` whatever the caller adds next. The caller can then
+    // leave out the cells and the data that the classifier does not classify. The caller must
+    // still add each row marker, because the timestamp needs all of them.
+    bool is_plain() const noexcept {
+        if (_has_unclassified) {
+            return true;
+        }
+        if (_partition_tombstone) {
+            // A tombstone covers data of the same timestamp.
+            return _data_timestamp > _partition_tombstone.timestamp;
+        }
+        return _has_not_expiring;
+    }
+
+    // Throws std::runtime_error if the partition has no row marker and no partition tombstone.
+    record_classification result() const {
+        if (_record_timestamp == api::missing_timestamp) {
+            throw std::runtime_error("logstor mutation has no row marker or partition tombstone timestamp");
+        }
+        return record_classification{
+            .timestamp = _record_timestamp,
+            .gc_info = gc_info(),
+        };
+    }
+
+private:
+    tombstone _partition_tombstone;
+    api::timestamp_type _record_timestamp = api::missing_timestamp;
+    // The highest timestamp of the row markers and the cells.
+    api::timestamp_type _data_timestamp = api::missing_timestamp;
+    bool _has_expiring = false;
+    // True if a row marker or a cell is live without a TTL, or dead.
+    bool _has_not_expiring = false;
+    bool _has_unclassified = false;
+    // The latest expiry and the latest write time (the expiry less the TTL) of the row markers and
+    // the cells that are live with a TTL.
+    gc_clock::time_point _expiry = gc_clock::time_point::min();
+    gc_clock::time_point _write_time = gc_clock::time_point::min();
+
+    void add_data(api::timestamp_type ts) noexcept {
+        _data_timestamp = std::max(_data_timestamp, ts);
+        _has_not_expiring = true;
+    }
+
+    void add_expiring_data(api::timestamp_type ts, gc_clock::duration ttl, gc_clock::time_point expiry) noexcept {
+        _data_timestamp = std::max(_data_timestamp, ts);
+        _has_expiring = true;
+        _expiry = std::max(_expiry, expiry);
+        _write_time = std::max(_write_time, expiry - ttl);
+    }
+
+    record_gc_info gc_info() const {
+        if (is_plain()) {
+            return record_gc_info::plain();
+        }
+        if (_partition_tombstone) {
+            if (record_gc_info::can_store(_partition_tombstone.deletion_time)) {
+                return record_gc_info::deletion(_partition_tombstone.deletion_time);
+            }
+            return record_gc_info::plain();
+        }
+        if (_has_expiring && record_gc_info::can_store(_write_time) && record_gc_info::can_store(_expiry)) {
+            return record_gc_info::expiring(_write_time, _expiry);
+        }
+        return record_gc_info::plain();
+    }
+};
+
+// Adds a serialized row marker to `classifier`. Follows read_row_marker() in
+// mutation/mutation_partition_view.cc.
+void add_marker(record_classifier& classifier,
         boost::variant<ser::live_marker_view, ser::expiring_marker_view, ser::dead_marker_view,
                 ser::no_marker_view, ser::unknown_variant_type> marker) {
-    struct visitor : boost::static_visitor<std::optional<api::timestamp_type>> {
-        std::optional<api::timestamp_type> operator()(ser::live_marker_view& v) const {
-            return v.created_at();
+    struct visitor : boost::static_visitor<> {
+        record_classifier& classifier;
+
+        explicit visitor(record_classifier& classifier) noexcept : classifier(classifier) {}
+
+        void operator()(ser::live_marker_view& v) const {
+            classifier.add_marker(v.created_at());
         }
-        std::optional<api::timestamp_type> operator()(ser::expiring_marker_view& v) const {
-            return v.lm().created_at();
+        void operator()(ser::expiring_marker_view& v) const {
+            auto [live_marker, ttl, expiry] = v.read_all();
+            classifier.add_expiring_marker(live_marker.created_at(), ttl, expiry);
         }
-        std::optional<api::timestamp_type> operator()(ser::dead_marker_view& v) const {
-            return v.tomb().timestamp();
+        void operator()(ser::dead_marker_view& v) const {
+            classifier.add_marker(v.tomb().timestamp());
         }
-        std::optional<api::timestamp_type> operator()(ser::no_marker_view&) const {
-            return std::nullopt;
+        void operator()(ser::no_marker_view&) const {
         }
-        std::optional<api::timestamp_type> operator()(ser::unknown_variant_type&) const {
+        void operator()(ser::unknown_variant_type&) const {
             throw std::runtime_error("logstor: record has a row marker of an unknown type");
         }
     };
-    return boost::apply_visitor(visitor(), marker);
+    boost::apply_visitor(visitor(classifier), marker);
+}
+
+using serialized_atomic_cell = boost::variant<ser::live_cell_view, ser::expiring_cell_view, ser::dead_cell_view,
+        ser::counter_cell_view, ser::unknown_variant_type>;
+
+// Adds a serialized cell to `classifier`.
+void add_cell(record_classifier& classifier,
+        boost::variant<serialized_atomic_cell, ser::collection_cell_view, ser::unknown_variant_type> cell) {
+    struct visitor : boost::static_visitor<> {
+        record_classifier& classifier;
+
+        explicit visitor(record_classifier& classifier) noexcept : classifier(classifier) {}
+
+        void operator()(serialized_atomic_cell& v) const {
+            boost::apply_visitor(*this, v);
+        }
+        void operator()(ser::live_cell_view& v) const {
+            classifier.add_cell(v.created_at());
+        }
+        void operator()(ser::expiring_cell_view& v) const {
+            auto [ttl, expiry, live_cell] = v.read_all();
+            classifier.add_expiring_cell(live_cell.created_at(), ttl, expiry);
+        }
+        void operator()(ser::dead_cell_view& v) const {
+            classifier.add_cell(v.tomb().timestamp());
+        }
+        void operator()(ser::counter_cell_view&) const {
+            classifier.add_unclassified();
+        }
+        void operator()(ser::collection_cell_view&) const {
+            classifier.add_unclassified();
+        }
+        void operator()(ser::unknown_variant_type&) const {
+            classifier.add_unclassified();
+        }
+    };
+    boost::apply_visitor(visitor(classifier), cell);
 }
 
 // Returns the column mapping that converts a record written under another schema version than `s`.
@@ -111,10 +277,12 @@ const column_mapping& mapping_for_conversion(const column_mapping_registry& mapp
 
 } // anonymous namespace
 
-api::timestamp_type record_timestamp(const mutation& m) {
+record_classification classify_record(const mutation& m) {
+    const auto& s = *m.schema();
     const auto& partition = m.partition();
 
-    api::timestamp_type ts = api::missing_timestamp;
+    record_classifier classifier;
+    classifier.add_partition_tombstone(partition.partition_tombstone());
 
     for (const auto& row_entry : partition.clustered_rows()) {
         // mutation_partition_serializer does not write dummy rows, so the frozen overload has no
@@ -122,40 +290,70 @@ api::timestamp_type record_timestamp(const mutation& m) {
         if (row_entry.dummy()) {
             continue;
         }
-        if (!row_entry.row().marker().is_missing()) {
-            ts = std::max(ts, row_entry.row().marker().timestamp());
+        const auto& row = row_entry.row();
+        if (const auto& marker = row.marker(); !marker.is_missing()) {
+            if (marker.is_live() && marker.is_expiring()) {
+                classifier.add_expiring_marker(marker.timestamp(), marker.ttl(), marker.expiry());
+            } else {
+                classifier.add_marker(marker.timestamp());
+            }
         }
+        if (classifier.is_plain()) {
+            continue;
+        }
+        if (row.deleted_at()) {
+            classifier.add_unclassified();
+            continue;
+        }
+        row.cells().for_each_cell_until([&] (column_id id, atomic_cell_or_collection_view cell) {
+            const auto& column = s.regular_column_at(id);
+            if (!column.is_atomic() || column.is_counter()) {
+                classifier.add_unclassified();
+                return stop_iteration::yes;
+            }
+            const auto atomic_cell = cell.as_atomic_cell(column);
+            if (atomic_cell.is_live_and_has_ttl()) {
+                classifier.add_expiring_cell(atomic_cell.timestamp(), atomic_cell.ttl(), atomic_cell.expiry());
+            } else {
+                classifier.add_cell(atomic_cell.timestamp());
+            }
+            return stop_iteration(classifier.is_plain());
+        });
     }
 
-    if (const auto partition_tombstone = partition.partition_tombstone(); partition_tombstone) {
-        ts = std::max(ts, partition_tombstone.timestamp);
+    if (!classifier.is_plain() && (!partition.static_row().empty() || !partition.row_tombstones().empty())) {
+        classifier.add_unclassified();
     }
-
-    if (ts == api::missing_timestamp) {
-        throw std::runtime_error("logstor mutation has no row marker or partition tombstone timestamp");
-    }
-    return ts;
+    return classifier.result();
 }
 
-api::timestamp_type record_timestamp(const frozen_mutation& m) {
+record_classification classify_record(const frozen_mutation& m) {
     auto partition = frozen_partition(m);
 
-    api::timestamp_type ts = api::missing_timestamp;
+    record_classifier classifier;
+    classifier.add_partition_tombstone(partition.tomb());
 
-    for (auto row : partition.rows()) {
-        if (auto marker_ts = marker_timestamp(row.marker())) {
-            ts = std::max(ts, *marker_ts);
+    for (auto&& row : partition.rows()) {
+        add_marker(classifier, row.marker());
+        if (classifier.is_plain()) {
+            continue;
+        }
+        if (tombstone(row.deleted_at()) || tombstone(row.shadowable_deleted_at())) {
+            classifier.add_unclassified();
+            continue;
+        }
+        for (auto&& column : row.cells().columns()) {
+            add_cell(classifier, column.c());
+            if (classifier.is_plain()) {
+                break;
+            }
         }
     }
 
-    if (const auto partition_tombstone = tombstone(partition.tomb()); partition_tombstone) {
-        ts = std::max(ts, partition_tombstone.timestamp);
+    if (!classifier.is_plain() && (!partition.static_row().columns().empty() || !partition.range_tombstones().empty())) {
+        classifier.add_unclassified();
     }
-
-    if (ts == api::missing_timestamp) {
-        throw std::runtime_error("logstor mutation has no row marker or partition tombstone timestamp");
-    }
-    return ts;
+    return classifier.result();
 }
 
 record_value encode_record_value(const mutation& m) {

@@ -897,23 +897,24 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_frozen_record_value_matches_the_unfrozen_o
     for (const auto& m : ms) {
         const auto frozen = freeze(m);
         BOOST_REQUIRE(encode_record_value(frozen) == encode_record_value(m));
-        BOOST_REQUIRE_EQUAL(record_timestamp(m), ts);
-        BOOST_REQUIRE_EQUAL(record_timestamp(frozen), ts);
+        BOOST_REQUIRE_EQUAL(classify_record(m).timestamp, ts);
+        BOOST_REQUIRE_EQUAL(classify_record(frozen).timestamp, ts);
+        BOOST_REQUIRE(classify_record(frozen).gc_info == classify_record(m).gc_info);
 
         // The value decodes to the original mutation.
         assert_that(decode_to_mutation(encode_record_value(frozen), schema, make_header(m, ts), test_registry())).is_equal_to(m);
     }
 }
 
-// Checks that record_timestamp() throws for both forms of a mutation that has no row marker and
+// Checks that classify_record() throws for both forms of a mutation that has no row marker and
 // no partition tombstone.
-SEASTAR_THREAD_TEST_CASE(test_logstor_record_timestamp_requires_a_marker_or_a_tombstone) {
+SEASTAR_THREAD_TEST_CASE(test_logstor_classify_record_requires_a_marker_or_a_tombstone) {
     auto schema = make_multi_column_schema();
     auto key = partition_key::from_single_value(*schema, serialized(sstring("pk0")));
 
     mutation empty(schema, dht::decorate_key(*schema, key));
-    BOOST_REQUIRE_THROW(record_timestamp(empty), std::runtime_error);
-    BOOST_REQUIRE_THROW(record_timestamp(freeze(empty)), std::runtime_error);
+    BOOST_REQUIRE_THROW(classify_record(empty), std::runtime_error);
+    BOOST_REQUIRE_THROW(classify_record(freeze(empty)), std::runtime_error);
 
     // A row with cells and no marker.
     mutation cells_only(schema, dht::decorate_key(*schema, key));
@@ -922,8 +923,204 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_timestamp_requires_a_marker_or_a_to
         const auto& v_def = *schema->get_column_definition("v");
         row.cells().apply(*schema, v_def, atomic_cell::make_live(*v_def.type, api::timestamp_type(51), serialized(sstring("v"))));
     }
-    BOOST_REQUIRE_THROW(record_timestamp(cells_only), std::runtime_error);
-    BOOST_REQUIRE_THROW(record_timestamp(freeze(cells_only)), std::runtime_error);
+    BOOST_REQUIRE_THROW(classify_record(cells_only), std::runtime_error);
+    BOOST_REQUIRE_THROW(classify_record(freeze(cells_only)), std::runtime_error);
+}
+
+namespace {
+
+// classified_mutation builds a mutation for the classification tests. The mutation has one
+// partition with one row, and the test adds the parts of the partition one by one.
+class classified_mutation {
+    schema_ptr _schema;
+    mutation _mutation;
+
+    deletable_row& row() {
+        return _mutation.partition().clustered_row(*_schema, clustering_key::make_empty());
+    }
+
+    void apply_cell(const char* column, atomic_cell cell) {
+        const auto& def = *_schema->get_column_definition(column);
+        row().cells().apply(*_schema, def, std::move(cell));
+    }
+
+public:
+    // write_time is the time at which the test writes its data. The time is fixed, so that the test
+    // does not depend on the clock.
+    static constexpr gc_clock::time_point write_time{gc_clock::duration(1800000000)};
+
+    explicit classified_mutation(schema_ptr schema)
+        : _schema(schema)
+        , _mutation(schema, dht::decorate_key(*schema, partition_key::from_single_value(*schema, serialized(sstring("pk0")))))
+    {}
+
+    classified_mutation& partition_tombstone(api::timestamp_type ts, gc_clock::time_point deletion_time = write_time) {
+        _mutation.partition().apply(tombstone(ts, deletion_time));
+        return *this;
+    }
+    classified_mutation& row_tombstone(api::timestamp_type ts) {
+        row().apply(tombstone(ts, write_time));
+        return *this;
+    }
+    classified_mutation& marker(api::timestamp_type ts) {
+        row().apply(row_marker(ts));
+        return *this;
+    }
+    // The test writes a row marker or a cell with a TTL at `age` after write_time.
+    classified_mutation& expiring_marker(api::timestamp_type ts, gc_clock::duration ttl, gc_clock::duration age = {}) {
+        row().apply(row_marker(ts, ttl, write_time + age + ttl));
+        return *this;
+    }
+    classified_mutation& dead_marker(api::timestamp_type ts) {
+        row().apply(row_marker(tombstone(ts, write_time)));
+        return *this;
+    }
+    classified_mutation& cell(api::timestamp_type ts) {
+        apply_cell("v", atomic_cell::make_live(*utf8_type, ts, serialized(sstring("value"))));
+        return *this;
+    }
+    classified_mutation& expiring_cell(api::timestamp_type ts, gc_clock::duration ttl, gc_clock::duration age = {}) {
+        apply_cell("w", atomic_cell::make_live(*int32_type, ts, serialized(int32_t(42)), write_time + age + ttl, ttl));
+        return *this;
+    }
+    classified_mutation& dead_cell(api::timestamp_type ts) {
+        apply_cell("x", atomic_cell::make_dead(ts, write_time));
+        return *this;
+    }
+
+    const mutation& get() const noexcept { return _mutation; }
+};
+
+} // anonymous namespace
+
+// Checks the GC info that classify_record() gives for both forms of a mutation: `deletion` and
+// `expiring` only when all the data of the mutation is of that kind, and `plain` in each other
+// case.
+SEASTAR_THREAD_TEST_CASE(test_logstor_classify_record) {
+    using namespace std::chrono_literals;
+    auto schema = make_multi_column_schema();
+    const auto write_time = classified_mutation::write_time;
+    const auto make = [&] { return classified_mutation(schema); };
+    const auto plain = record_gc_info::plain();
+    const auto deletion = record_gc_info::deletion(write_time);
+    // The time block cannot hold this time.
+    const auto after_2038 = gc_clock::time_point(gc_clock::duration(int64_t(std::numeric_limits<int32_t>::max()) + 1));
+    BOOST_REQUIRE(write_time + max_ttl > after_2038);
+
+    struct test_case {
+        const char* name;
+        classified_mutation mutation;
+        api::timestamp_type timestamp;
+        record_gc_info gc_info;
+    };
+    const test_case cases[] = {
+        {"live row", make().marker(10).cell(10), 10, plain},
+        {"dead marker", make().dead_marker(10), 10, plain},
+        {"row tombstone", make().marker(10).row_tombstone(10), 10, plain},
+
+        {"partition tombstone", make().partition_tombstone(10), 10, deletion},
+        {"partition tombstone over a row", make().partition_tombstone(10).marker(5).cell(5).dead_cell(5), 10, deletion},
+        {"partition tombstone over a row of the same timestamp", make().partition_tombstone(10).marker(10).cell(10), 10, deletion},
+        {"partition tombstone over an expiring row", make().partition_tombstone(10).expiring_marker(5, 1h).expiring_cell(5, 1h), 10, deletion},
+        {"partition tombstone with an old deletion time", make().partition_tombstone(10, write_time - 240h), 10,
+                record_gc_info::deletion(write_time - 240h)},
+        {"partition tombstone under a row", make().partition_tombstone(10).marker(11).cell(11), 11, plain},
+        {"partition tombstone under a cell", make().partition_tombstone(10).marker(5).cell(11), 10, plain},
+        {"partition tombstone under a dead cell", make().partition_tombstone(10).dead_cell(11), 10, plain},
+        {"partition tombstone under an expiring row", make().partition_tombstone(10).expiring_marker(11, 1h).expiring_cell(11, 1h), 11, plain},
+        {"partition tombstone and a row tombstone", make().partition_tombstone(10).row_tombstone(5), 10, plain},
+        {"partition tombstone with a deletion time after 2038", make().partition_tombstone(10, after_2038), 10, plain},
+
+        {"expiring marker", make().expiring_marker(10, 1h), 10, record_gc_info::expiring(write_time, write_time + 1h)},
+        // The cell has the latest write time and the latest expiry.
+        {"expiring row", make().expiring_marker(10, 1h).expiring_cell(10, 2h, 100s), 10,
+                record_gc_info::expiring(write_time + 100s, write_time + 100s + 2h)},
+        // The marker has the latest write time, and the cell has the latest expiry.
+        {"expiring row with an older cell of a longer TTL", make().expiring_marker(10, 1h, 100s).expiring_cell(9, 2h), 10,
+                record_gc_info::expiring(write_time + 100s, write_time + 2h)},
+        {"expiring marker and a cell without a TTL", make().expiring_marker(10, 1h).cell(10), 10, plain},
+        {"marker without a TTL and an expiring cell", make().marker(10).expiring_cell(10, 1h), 10, plain},
+        {"expiring row with a dead cell", make().expiring_marker(10, 1h).expiring_cell(10, 1h).dead_cell(10), 10, plain},
+        {"expiring row with an expiry after 2038", make().expiring_marker(10, max_ttl).expiring_cell(10, 1h), 10, plain},
+    };
+
+    for (const auto& c : cases) {
+        BOOST_TEST_CONTEXT(c.name) {
+            const auto& m = c.mutation.get();
+            for (const auto& classification : {classify_record(m), classify_record(freeze(m))}) {
+                BOOST_REQUIRE_EQUAL(classification.timestamp, c.timestamp);
+                BOOST_REQUIRE(classification.gc_info.kind() == c.gc_info.kind());
+                BOOST_REQUIRE(classification.gc_info.deletion_time() == c.gc_info.deletion_time());
+                BOOST_REQUIRE(classification.gc_info.expiry() == c.gc_info.expiry());
+            }
+        }
+    }
+}
+
+// Checks that a write of each form of a mutation stores the GC info of the mutation in its record,
+// and that the record which the separator writes to a full segment has the same GC info.
+SEASTAR_THREAD_TEST_CASE(test_logstor_write_stores_the_record_gc_info) {
+    using namespace std::chrono_literals;
+    auto schema = make_kv_schema();
+    tmpdir dir;
+
+    shared_logstor_cache cache;
+    logstor ls(make_test_logstor_config(dir.path()), cache.shared_tracker);
+    test_recovery_catalog no_tables;
+    ls.do_recovery(no_tables).get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    test_logstor_group cg(schema, ls);
+
+    const auto ts = api::timestamp_type(71);
+    const auto now = gc_clock::now();
+    const auto& v_def = *schema->get_column_definition("v");
+    const auto make = [&] (record_kind kind, sstring pk) {
+        mutation m(schema, dht::decorate_key(*schema, partition_key::from_single_value(*schema, serialized(pk))));
+        switch (kind) {
+        case record_kind::plain:
+            return make_kv_mutation(schema, pk, "value", ts);
+        case record_kind::expiring: {
+            auto& row = m.partition().clustered_row(*schema, clustering_key::make_empty());
+            row.apply(row_marker(ts, 1h, now + 1h));
+            row.cells().apply(*schema, v_def, atomic_cell::make_live(*v_def.type, ts, serialized(sstring("value")), now + 1h, 1h));
+            return m;
+        }
+        case record_kind::deletion:
+            m.partition().apply(tombstone(ts, now));
+            return m;
+        }
+        BOOST_FAIL("Unknown record kind");
+        return m;
+    };
+    const auto stored_gc_info = [&] (const mutation& m) {
+        const auto found = cg.logstor_index().lookup_for_read(primary_index_key(m.decorated_key()), *schema, use_cache::no);
+        BOOST_REQUIRE(found);
+        const auto& [location, guard] = std::get<primary_index::guarded_location>(*found);
+        return ls.get_segment_manager().read(guard, location).get().header.gc_info;
+    };
+
+    const std::pair<record_kind, record_gc_info> kinds[] = {
+        {record_kind::plain, record_gc_info::plain()},
+        {record_kind::expiring, record_gc_info::expiring(now, now + 1h)},
+        {record_kind::deletion, record_gc_info::deletion(now)},
+    };
+    for (const auto& [kind, gc_info] : kinds) {
+        BOOST_TEST_CONTEXT("kind " << int(kind)) {
+            const auto from_mutation = make(kind, fmt::format("mutation{}", int(kind)));
+            const auto from_frozen = make(kind, fmt::format("frozen{}", int(kind)));
+            ls.write(from_mutation, write_target(&cg, {}), db::no_timeout).get();
+            ls.write(freeze(from_frozen), *schema, write_target(&cg, {}), db::no_timeout).get();
+            BOOST_REQUIRE(stored_gc_info(from_mutation) == gc_info);
+            BOOST_REQUIRE(stored_gc_info(from_frozen) == gc_info);
+
+            ls.flush_to_separator().get();
+            cg.flush_separator().get();
+            BOOST_REQUIRE(stored_gc_info(from_mutation) == gc_info);
+            BOOST_REQUIRE(stored_gc_info(from_frozen) == gc_info);
+        }
+    }
 }
 
 // Checks that a frozen mutation written through logstor::write() reads back as the original

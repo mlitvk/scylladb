@@ -26,15 +26,20 @@ struct single_row_partition;
 // the record come from it. The layout of the value is described in replica/logstor/record_value.cc,
 // next to the encoder.
 
-// Returns the timestamp of the record that stores m: the maximum of the row marker timestamps and
-// the partition tombstone timestamp. Throws if m has neither. The two overloads must give the same
-// result.
-//
-// A converged partition produced by repair may carry both a live row marker and a newer partition
-// tombstone. The maximum makes the record win against, and not be later resurrected by, the
-// versions it supersedes.
-api::timestamp_type record_timestamp(const mutation& m);
-api::timestamp_type record_timestamp(const frozen_mutation& m);
+// record_classification holds the fields of a record header that come from the data of a mutation.
+struct record_classification {
+    api::timestamp_type timestamp;
+    record_gc_info gc_info;
+};
+
+// Returns the timestamp and the GC info of the record that stores `m`. The two overloads give the
+// same result.
+// The timestamp is the maximum of the row marker timestamps and the partition tombstone timestamp.
+// The kind is `deletion` or `expiring` only if all the data of `m` is of that kind and its times
+// fit in a record_gc_info, and `plain` otherwise (see record_kind).
+// Throws std::runtime_error if `m` has no row marker and no partition tombstone.
+record_classification classify_record(const mutation& m);
+record_classification classify_record(const frozen_mutation& m);
 
 // Encodes the partition of m as the value of a record whose header is built from m. The two
 // overloads give the same bytes.
