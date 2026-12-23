@@ -476,6 +476,7 @@ record_sizes measure_record(const schema& s, const mutation& m) {
         .key = m.decorated_key(),
         .timestamp = api::new_timestamp(),
         .schema_version = s.version(),
+        .gc_info = record_gc_info::plain(),
     };
     record_sizes sizes {
         .header_size = ondisk::record_header_size(header),
@@ -962,6 +963,7 @@ private:
             .key = key,
             .timestamp = api::new_timestamp(),
             .schema_version = _schema->version(),
+            .gc_info = record_gc_info::plain(),
         };
     }
 

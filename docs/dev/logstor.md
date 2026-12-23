@@ -279,10 +279,11 @@ chunk whose header is durable but whose body was only partly written.
 A record frame holds one record and has these parts, in this order:
 
 - the **frame header**, which gives the sizes of the parts that follow, the flags of the record and
-  a CRC of the frame.
+  a CRC of the frame. The flags hold the kind of the record (see [Record Kinds](#record-kinds)).
 - the **record header**, which holds the token, the timestamp, the schema version and the partition
-  key. It does not hold the table, because a schema version belongs to one table (see
-  [Schema Table](#schema-table)).
+  key. The record header of a record that is not `plain` also holds a time block, between the schema
+  version and the key. It does not hold the table, because a schema version belongs to one table
+  (see [Schema Table](#schema-table)).
 - the **record value**, which is the encoded partition.
 - zero padding to a multiple of `ondisk::record_alignment`.
 
@@ -303,13 +304,34 @@ them are otherwise easy to confuse:
 
 | Name | Bytes |
 |------|-------|
-| `header_size`  | The serialized `record_header`: its fixed part plus `key_size`. |
+| `header_size`  | The serialized `record_header`: its fixed part, the time block of a record that is not `plain`, and `key_size`. |
 | `value_size`   | The serialized `record_value`. Stored in the frame header. |
 | `record_size`  | `header_size + value_size`, the record without its frame header. This is what `max_record_size()` bounds. |
 | `frame_size`   | `record_frame_header_size + record_size`, the frame without its padding. This is what `record_location::size` holds. |
 | `records_size` | All the frames of one chunk, their padding included. Stored in the chunk header. |
 | `record_bytes` | The frame sizes of a set of records summed, their padding excluded. What a `segment_descriptor` and the `live_record_bytes` metric count. |
 | `padded_record_bytes` | The frame sizes of a set of records summed, each with its padding to `record_alignment`. What the space level counts (`segment_manager::live_padded_record_bytes()`). |
+
+### Record Kinds
+
+Each record has a kind (`record_kind`), which says which data the record holds. The kind and its
+times let logstor find a record whose data is all deleted or expired without a decode of the record
+value.
+
+| Kind | Value | The record holds | Times in the time block |
+|------|-------|------------------|-------------------------|
+| `plain`    | 0 | Data that does not expire, or data that logstor does not classify. | The record has no time block. |
+| `expiring` | 1 | Only data that expires: each row marker and each cell has a TTL. | `expiry`, the time at which all the data is expired, and `deletion_time`, the latest write time of the data (the expiry less the TTL). |
+| `deletion` | 2 | A partition tombstone that covers all the other data of the record. | `deletion_time`, the deletion time of the tombstone. `expiry` is zero. |
+
+The kind is in bits 0 and 1 of the frame header flags. These bits are required flags, because the
+kind gives the layout of the record header, so a reader fails on a record whose kind it does not
+know. The time block holds `deletion_time` and then `expiry`, each as a signed 32-bit count of
+seconds from the epoch, so the block takes 8 bytes and does not change the padding of a frame.
+
+Each copy of a record keeps the kind and the time block: compaction and tablet streaming copy the
+bytes of the frame as they are, and the separator writes the record again with the same record
+header.
 
 ### Schema Table
 

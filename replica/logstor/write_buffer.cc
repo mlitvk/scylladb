@@ -101,11 +101,12 @@ void chunk_builder::validate_append(const Writer& writer) const {
     if (_finished_body) {
         on_internal_error(logstor_logger, "Cannot append a record to a finished chunk");
     }
-    if (const size_t header_size = writer.header_size(); !ondisk::validate_record_header_size(header_size)) {
-        on_internal_error(logstor_logger, fmt::format("Record header size {} is outside the range [{}, {}]",
-                header_size, ondisk::record_header_fixed_size, ondisk::max_record_header_size));
-    }
     const auto& header = writer.header();
+    const auto kind = header.gc_info.kind();
+    if (const size_t header_size = writer.header_size(); !ondisk::validate_record_header_size(kind, header_size)) {
+        on_internal_error(logstor_logger, fmt::format("Record header size {} is outside the range [{}, {}]",
+                header_size, ondisk::record_header_size(kind, 0), ondisk::record_header_size(kind, ondisk::max_key_size)));
+    }
     const auto& mapping = writer.mapping();
     if (mapping.schema_version != header.schema_version) {
         on_internal_error(logstor_logger, fmt::format("Record of schema version {} appended with the column mapping of schema version {}",
@@ -754,7 +755,7 @@ future<buffered_write_result> write_buffer_ring::write_to_buffer(log_record_writ
                 writer.record_size(), max_size, head_buf().buffer_size(),
                 chunk_layout::single_version_schema_table_size(writer.mapping()), writer.header().schema_version)));
     }
-    const size_t key_size = ondisk::record_key_size(writer.header_size());
+    const size_t key_size = ondisk::record_key_size(writer.header());
     if (key_size > ondisk::max_key_size) [[unlikely]] {
         return make_exception_future<buffered_write_result>(std::runtime_error(
                 fmt::format("Partition key size {} exceeds the maximum {}", key_size, ondisk::max_key_size)));

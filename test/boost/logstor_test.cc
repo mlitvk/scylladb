@@ -344,18 +344,34 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_ondisk_layout) {
         .mapping_size = 0x13572468,
     }, "8877665544332211" "00ffeeddccbbaa99" "9887766554433221" "100ffeeddccbbaa9" "68245713");
 
-    BOOST_TEST_CONTEXT("record_header") {
-        const record_header header {
-            .key = dht::decorated_key(dht::token::from_int64(-0x0123456789abcdef), partition_key::from_bytes(bytes("pk"))),
-            .timestamp = api::timestamp_type(0x0f0e0d0c0b0a0908),
-            .schema_version = table_schema_version(utils::UUID(int64_t(0x2132435465768798), int64_t(0xa9bacbdcedfe0f10))),
-        };
-        std::vector<char> buf(ondisk::record_header_size(header));
-        seastar::simple_memory_output_stream out(buf.data(), buf.size());
-        ondisk::write_record_header(out, header);
-        BOOST_REQUIRE_EQUAL(out.size(), 0);
-        BOOST_REQUIRE_EQUAL(to_hex(bytes_view(reinterpret_cast<const int8_t*>(buf.data()), buf.size())),
-                "1132547698badcfe" "08090a0b0c0d0e0f" "9887766554433221" "100ffeeddccbbaa9" "706b");
+    check_ondisk_layout("record_time_block", ondisk::record_time_block {
+        .deletion_time = 0x01020304,
+        .expiry = 0x05060708,
+    }, "04030201" "08070605");
+
+    // The time block of a record that is not plain is between the schema version and the key.
+    const auto deletion_time = gc_clock::time_point(gc_clock::duration(0x01020304));
+    const auto expiry = gc_clock::time_point(gc_clock::duration(0x05060708));
+    const std::pair<record_gc_info, const char*> time_blocks[] = {
+        {record_gc_info::plain(), ""},
+        {record_gc_info::expiring(deletion_time, expiry), "04030201" "08070605"},
+        {record_gc_info::deletion(deletion_time), "04030201" "00000000"},
+    };
+    for (const auto& [gc_info, time_block] : time_blocks) {
+        BOOST_TEST_CONTEXT("record_header of kind " << int(gc_info.kind())) {
+            const record_header header {
+                .key = dht::decorated_key(dht::token::from_int64(-0x0123456789abcdef), partition_key::from_bytes(bytes("pk"))),
+                .timestamp = api::timestamp_type(0x0f0e0d0c0b0a0908),
+                .schema_version = table_schema_version(utils::UUID(int64_t(0x2132435465768798), int64_t(0xa9bacbdcedfe0f10))),
+                .gc_info = gc_info,
+            };
+            std::vector<char> buf(ondisk::record_header_size(header));
+            seastar::simple_memory_output_stream out(buf.data(), buf.size());
+            ondisk::write_record_header(out, header);
+            BOOST_REQUIRE_EQUAL(out.size(), 0);
+            BOOST_REQUIRE_EQUAL(to_hex(bytes_view(reinterpret_cast<const int8_t*>(buf.data()), buf.size())),
+                    fmt::format("1132547698badcfe" "08090a0b0c0d0e0f" "9887766554433221" "100ffeeddccbbaa9" "{}" "706b", time_block));
+        }
     }
 
     // The CRC covers the fields of chunk_header_common before `crc`, and chunk_header_full_part in a
@@ -436,8 +452,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_round_trip) {
 
     // A key longer than the inline size of managed_bytes, so the fragmented paths are exercised,
     // and an empty key, which is the smallest frame a scan has to accept.
-    for (const auto& pk : {sstring("pk0"), sstring(100, 'k'), sstring("")}) {
+    for (const auto& [pk, gc_info] : std::views::cartesian_product(
+            std::array{sstring("pk0"), sstring(100, 'k'), sstring("")}, record_gc_infos())) {
         auto record = make_log_record(schema, pk, "a-value-of-some-length", api::timestamp_type(0x0f0e0d0c0b0a0908));
+        record.header.gc_info = gc_info;
         const auto header_size = ondisk::record_header_size(record.header);
         const auto value_size = record.value.size();
 
@@ -449,6 +467,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_round_trip) {
         BOOST_REQUIRE_EQUAL(in.size(), 0u);
         BOOST_REQUIRE(read_back.header == record.header);
         BOOST_REQUIRE(read_back.header.key.equal(*schema, record.header.key));
+        BOOST_REQUIRE(read_back.header.gc_info == gc_info);
         BOOST_REQUIRE(read_back.value == record.value);
 
         // Writing what came back gives the same bytes.
@@ -476,7 +495,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_round_trip) {
         seastar::simple_memory_output_stream flags_out(flagged.data(), ondisk::record_frame_header_size);
         ser::serializer<ondisk::record_frame_header>::write(flags_out, ondisk::record_frame_header {
             .crc = 0x12345678,
-            .flags = 0x8001,
+            .flags = uint16_t(0x8000 | ondisk::to_record_flags(gc_info.kind())),
             .key_size = uint16_t(record.header.key.key().representation().size()),
             .value_size = uint32_t(value_size),
         });
@@ -575,7 +594,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_parse_record_frame) {
     BOOST_REQUIRE(bytes);
     BOOST_REQUIRE_EQUAL(in.size(), ondisk::record_alignment);
     BOOST_REQUIRE_EQUAL(ondisk::record_frame_size(bytes->header.size(), bytes->value.size()), frame_size);
-    BOOST_REQUIRE(ondisk::read_record_header(bytes->header) == record.header);
+    BOOST_REQUIRE(ondisk::read_record_header(*bytes) == record.header);
     BOOST_REQUIRE(record_value(bytes->value) == record.value);
 
     seastar::simple_memory_input_stream short_in(frame.data(), frame_size - 1);
@@ -612,41 +631,110 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_parse_record_frame) {
     BOOST_REQUIRE(parses_with_header(frame, {.flags = uint16_t(~ondisk::required_flags), .key_size = key_size, .value_size = value_size}));
 }
 
-// Checks that read_record_header() returns the record header that write_record_header() wrote,
-// also with a key that is longer than the inline size of managed_bytes, that the header size is the
-// fixed part plus the key, and that read_record_header() rejects a header that is shorter than its
-// fixed part.
+// Checks that read_record_header() returns the record header that write_record_header() wrote, for
+// each record kind, also with a key that is longer than the inline size of managed_bytes, that the
+// header size is the fixed part, the time block of the kind and the key, and that
+// read_record_header() rejects a header that is shorter than its fixed part and its time block.
 SEASTAR_THREAD_TEST_CASE(test_logstor_record_header_round_trip) {
     auto schema = make_kv_schema();
     auto m = make_kv_mutation(schema, sstring(100, 'k'), "v");
-    record_header header {
-        .key = m.decorated_key(),
-        .timestamp = api::timestamp_type(0x0f0e0d0c0b0a0908),
-        .schema_version = table_schema_version(utils::UUID(int64_t(0x2132435465768798), int64_t(0xa9bacbdcedfe0f10))),
-    };
-    // The representation is the key bytes plus their length prefix.
-    const auto key_size = header.key.key().representation().size();
-    BOOST_REQUIRE_GE(key_size, 100u);
+    for (const auto& gc_info : record_gc_infos()) {
+        const auto kind = gc_info.kind();
+        BOOST_TEST_CONTEXT("kind " << int(kind)) {
+            record_header header {
+                .key = m.decorated_key(),
+                .timestamp = api::timestamp_type(0x0f0e0d0c0b0a0908),
+                .schema_version = table_schema_version(utils::UUID(int64_t(0x2132435465768798), int64_t(0xa9bacbdcedfe0f10))),
+                .gc_info = gc_info,
+            };
+            // The representation is the key bytes plus their length prefix.
+            const auto key_size = header.key.key().representation().size();
+            BOOST_REQUIRE_GE(key_size, 100u);
 
-    const auto expected_size = ondisk::record_header_fixed_size + key_size;
-    BOOST_REQUIRE_EQUAL(ondisk::record_header_size(header), expected_size);
+            const size_t time_block_size = kind == record_kind::plain ? 0 : 8;
+            const auto expected_size = ondisk::record_header_fixed_size + time_block_size + key_size;
+            BOOST_REQUIRE_EQUAL(ondisk::record_header_size(header), expected_size);
 
-    seastar::measuring_output_stream ms;
-    ondisk::write_record_header(ms, header);
-    BOOST_REQUIRE_EQUAL(ms.size(), expected_size);
+            seastar::measuring_output_stream ms;
+            ondisk::write_record_header(ms, header);
+            BOOST_REQUIRE_EQUAL(ms.size(), expected_size);
 
-    std::vector<char> buf(expected_size);
-    seastar::simple_memory_output_stream out(buf.data(), buf.size());
-    ondisk::write_record_header(out, header);
-    BOOST_REQUIRE_EQUAL(out.size(), 0u);
+            std::vector<char> buf(expected_size);
+            seastar::simple_memory_output_stream out(buf.data(), buf.size());
+            ondisk::write_record_header(out, header);
+            BOOST_REQUIRE_EQUAL(out.size(), 0u);
 
-    const bytes_view header_bytes(reinterpret_cast<const int8_t*>(buf.data()), buf.size());
-    auto read_back = ondisk::read_record_header(header_bytes);
-    BOOST_REQUIRE(read_back == header);
-    BOOST_REQUIRE(read_back.key.equal(*schema, header.key));
-    BOOST_REQUIRE(read_back.index_key() == header.index_key());
+            const bytes_view header_bytes(reinterpret_cast<const int8_t*>(buf.data()), buf.size());
+            auto read_back = ondisk::read_record_header(kind, header_bytes);
+            BOOST_REQUIRE(read_back == header);
+            BOOST_REQUIRE(read_back.key.equal(*schema, header.key));
+            BOOST_REQUIRE(read_back.index_key() == header.index_key());
+            BOOST_REQUIRE(read_back.gc_info == gc_info);
 
-    BOOST_REQUIRE_THROW(ondisk::read_record_header(header_bytes.substr(0, ondisk::record_header_fixed_size - 1)), std::out_of_range);
+            BOOST_REQUIRE_THROW(ondisk::read_record_header(kind, header_bytes.substr(0, ondisk::record_header_fixed_size + time_block_size - 1)),
+                    std::out_of_range);
+        }
+    }
+}
+
+// Checks that a record_gc_info holds the kind and the times that its factory took, that a time
+// which the kind does not have is the epoch, and that a time which does not fit in the time block
+// fails.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_gc_info) {
+    const auto epoch = gc_clock::time_point();
+    const auto deletion_time = gc_clock::time_point(gc_clock::duration(1700000000));
+    const auto expiry = gc_clock::time_point(gc_clock::duration(1700003600));
+
+    const auto plain = record_gc_info::plain();
+    BOOST_REQUIRE(plain.kind() == record_kind::plain);
+    BOOST_REQUIRE(plain.deletion_time() == epoch);
+    BOOST_REQUIRE(plain.expiry() == epoch);
+
+    const auto expiring = record_gc_info::expiring(deletion_time, expiry);
+    BOOST_REQUIRE(expiring.kind() == record_kind::expiring);
+    BOOST_REQUIRE(expiring.deletion_time() == deletion_time);
+    BOOST_REQUIRE(expiring.expiry() == expiry);
+
+    const auto deletion = record_gc_info::deletion(deletion_time);
+    BOOST_REQUIRE(deletion.kind() == record_kind::deletion);
+    BOOST_REQUIRE(deletion.deletion_time() == deletion_time);
+    BOOST_REQUIRE(deletion.expiry() == epoch);
+
+    BOOST_REQUIRE(expiring != deletion);
+    BOOST_REQUIRE(deletion != record_gc_info::deletion(expiry));
+
+    const auto last = gc_clock::time_point(gc_clock::duration(std::numeric_limits<int32_t>::max()));
+    const auto first = gc_clock::time_point(gc_clock::duration(std::numeric_limits<int32_t>::min()));
+    for (const auto& t : {first, last}) {
+        BOOST_REQUIRE(record_gc_info::can_store(t));
+        BOOST_REQUIRE(record_gc_info::deletion(t).deletion_time() == t);
+    }
+    for (const auto& t : {first - gc_clock::duration(1), last + gc_clock::duration(1)}) {
+        BOOST_REQUIRE(!record_gc_info::can_store(t));
+        BOOST_REQUIRE_THROW(record_gc_info::deletion(t), std::runtime_error);
+        BOOST_REQUIRE_THROW(record_gc_info::expiring(t, expiry), std::runtime_error);
+        BOOST_REQUIRE_THROW(record_gc_info::expiring(deletion_time, t), std::runtime_error);
+    }
+}
+
+// Checks that a read and a scan fail with the unknown-flag error at a record frame whose kind bits
+// hold a value that record_kind does not define, and that the sizes of such a frame are those of a
+// frame with a time block.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_frame_undefined_kind) {
+    auto schema = make_kv_schema();
+    auto record = make_log_record(schema, "pk0", "a-value-of-some-length", api::timestamp_type(1));
+    record.header.gc_info = record_gc_info::deletion(gc_clock::time_point(gc_clock::duration(1700000000)));
+    auto frame = serialize_record_frame(record);
+
+    seastar::simple_memory_output_stream out(frame.data() + offsetof(ondisk::record_frame_header, flags), sizeof(uint16_t));
+    ser::serialize(out, ondisk::record_kind_mask);
+    ondisk::write_record_crc(std::span(frame));
+
+    const auto names_the_kind_bits = exception_predicate::message_contains("unknown flags 0x3");
+    seastar::simple_memory_input_stream read_in(frame.data(), frame.size());
+    BOOST_REQUIRE_EXCEPTION(ondisk::read_record_frame(read_in), std::runtime_error, names_the_kind_bits);
+    seastar::simple_memory_input_stream scan_in(frame.data(), frame.size());
+    BOOST_REQUIRE_EXCEPTION(ondisk::parse_record_frame(scan_in), std::runtime_error, names_the_kind_bits);
 }
 
 namespace {
@@ -681,6 +769,7 @@ record_header make_header(const mutation& m, api::timestamp_type ts) {
         .key = m.decorated_key(),
         .timestamp = ts,
         .schema_version = m.schema()->version(),
+        .gc_info = record_gc_info::plain(),
     };
 }
 
@@ -1841,6 +1930,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_segment_scan_rejects_torn_chunk) {
                     .key = m.decorated_key(),
                     .timestamp = api::timestamp_type(first_ts + i),
                     .schema_version = schema->version(),
+                    .gc_info = record_gc_info::plain(),
                 },
                 .value = encode_record_value(m),
             }));

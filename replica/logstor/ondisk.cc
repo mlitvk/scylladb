@@ -172,6 +172,10 @@ void throw_invalid_record_frame(std::span<const char> frame) {
             frame_header.key_size, frame_header.value_size, frame.size()));
 }
 
+void on_unknown_record_kind(record_kind kind) {
+    on_internal_error(logstor_logger, fmt::format("Unknown record kind {}", std::to_underlying(kind)));
+}
+
 void throw_unknown_record_flags(uint16_t unknown) {
     throw std::runtime_error(fmt::format("Record frame has unknown flags {:#x}", unknown));
 }
@@ -180,6 +184,8 @@ namespace {
 
 static_assert(offsetof(record_frame_header, crc) == 0,
         "crc must be the first field of record_frame_header, because calculate_record_crc() covers the bytes after it");
+static_assert(offsetof(record_frame_header, flags) == record_frame_flags_offset,
+        "flags must follow crc in record_frame_header, because record_frame_flags_offset gives its offset");
 constexpr size_t record_crc_size = sizeof(record_frame_header::crc);
 
 uint32_t stored_record_crc(std::span<const char> frame) noexcept {

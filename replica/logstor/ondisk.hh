@@ -16,10 +16,12 @@
 #include <variant>
 
 #include <seastar/core/align.hh>
+#include <seastar/core/byteorder.hh>
 #include <seastar/core/simple-stream.hh>
 
 #include "dht/token.hh"
 #include "dht/decorated_key.hh"
+#include "gc_clock.hh"
 #include "keys/keys.hh"
 #include "replica/logstor/fixed_serializer.hh"
 #include "replica/logstor/types.hh"
@@ -46,13 +48,18 @@ static constexpr uint8_t current_version = 1;
 static constexpr uint8_t min_read_version = 1;
 // known_chunk_flags holds the chunk header flags that this code defines.
 static constexpr uint16_t known_chunk_flags = 0;
+// record_kind_mask covers the bits of the record frame header flags that hold the record_kind of the
+// record. The bits are required flags (see required_flags), because the kind gives the layout of the
+// record header, so a reader that does not know the kind cannot find the partition key.
+static constexpr uint16_t record_kind_mask = 0x0003;
 // known_record_flags holds the record frame header flags that this code defines.
-static constexpr uint16_t known_record_flags = 0;
+static constexpr uint16_t known_record_flags = record_kind_mask;
 // required_flags holds the flag bits of the chunk header and of the record frame header that a reader
 // must know, so a reader fails on a chunk or a record with such a flag that it does not know.
 // A flag of bits 8 to 15 gives information that a reader can do without, so a reader ignores such a
 // flag that it does not know, and a later release can add such a flag with no new format version.
 static constexpr uint16_t required_flags = 0x00ff;
+static_assert((record_kind_mask & ~required_flags) == 0, "The bits of the record kind must be required flags");
 static constexpr uint32_t chunk_header_magic = 0x4c475342;
 
 // max_key_size is the size of the largest partition key that a record can hold. CQL limits the
@@ -231,8 +238,8 @@ struct record_frame_header : fixed_layout {
     // CRC uses the polynomial of gzip, and not the CRC32C polynomial of the chunk CRCs.
     // The crc field is first, so that the CRC covers one range of bytes.
     uint32_t crc;
-    // flags gives properties of the record. No flag is defined yet. required_flags gives the bits
-    // that a reader must know.
+    // flags gives properties of the record. The bits of record_kind_mask hold the record_kind, and
+    // no other flag is defined. required_flags gives the bits that a reader must know.
     uint16_t flags;
     // key_size is the size of the partition key in the record_header that follows. 16 bits are
     // enough for max_key_size.
@@ -245,6 +252,9 @@ struct record_frame_header : fixed_layout {
 static_assert(max_key_size == std::numeric_limits<decltype(record_frame_header::key_size)>::max(),
         "record_frame_header::key_size must hold every key size up to max_key_size");
 
+// record_frame_flags_offset is the offset of the flags in the bytes of a record frame header.
+static constexpr size_t record_frame_flags_offset = field<decltype(record_frame_header::crc)>::size;
+
 // A record header starts with the token, the timestamp and the schema version, as four little-endian
 // 64-bit words. The partition key follows them, in key_size bytes of its internal representation:
 //
@@ -253,8 +263,18 @@ static_assert(max_key_size == std::numeric_limits<decltype(record_frame_header::
 //   |  token  |  timestamp  |  schema version  |   partition key   |
 //   +---------+-------------+------------------+-------------------+
 //
+// The record header of a record that is not `plain` (see record_kind) has a time block between the
+// schema version and the partition key, which holds the times of the record_gc_info:
+//
+//   0         8             16                 32                36         40                  40 + key_size
+//   +---------+-------------+------------------+-----------------+----------+-------------------+
+//   |  token  |  timestamp  |  schema version  |  deletion_time  |  expiry  |   partition key   |
+//   +---------+-------------+------------------+-----------------+----------+-------------------+
+//
 // The fixed fields come first so that they are at constant offsets. The key is the only variable
-// part, and the record_frame_header before the record header holds the key size.
+// part, and the record_frame_header before the record header holds the key size and the kind.
+// A `plain` record has no time block, so the time block adds no bytes to a record that has no
+// times.
 // The record header does not hold the table of the record, because a schema version belongs to one
 // table, and the schema table of the chunk gives the table of each version.
 struct record_header_fixed : fixed_layout {
@@ -262,6 +282,14 @@ struct record_header_fixed : fixed_layout {
     api::timestamp_type timestamp;
     table_schema_version schema_version;
 };
+
+// Each time is in whole seconds from the epoch of gc_clock. `expiry` is zero in a `deletion` record.
+struct record_time_block : fixed_layout {
+    int32_t deletion_time;
+    int32_t expiry;
+};
+static_assert(fixed_size<record_time_block> % record_alignment == 0,
+        "The time block must not change the padding of a record frame");
 
 // The start of an entry of the schema table. The column mapping follows it, `mapping_size` bytes.
 struct schema_table_entry_fixed : fixed_layout {
@@ -401,12 +429,45 @@ inline bool validate_chunk_body(const chunk_header& ch, std::span<const char> bo
     return calculate_body_crc(body) == ch.body_crc;
 }
 
-// Returns the required flags of `frame_header` that are not in known_record_flags (see
-// required_flags). A record with such a flag is from a release that this code cannot read, so a read
-// or a scan must fail. A scan must not stop at that record as at the end of the chunk's frames,
-// because the scan would then lose the records after that record.
+// Returns the record kind that `flags` hold, which can be a value that record_kind does not define
+// (see is_defined()).
+constexpr record_kind record_kind_of(uint16_t flags) noexcept {
+    return static_cast<record_kind>(flags & record_kind_mask);
+}
+
+// Returns the record frame header flags that hold `kind`.
+constexpr uint16_t to_record_flags(record_kind kind) noexcept {
+    return static_cast<uint16_t>(kind);
+}
+
+// Returns true if record_kind defines `kind`.
+constexpr bool is_defined(record_kind kind) noexcept {
+    // The switch has no default, so that the build fails here at a new record kind until this
+    // function handles it. A value from disk that record_kind does not define goes past the switch.
+    switch (kind) {
+    case record_kind::plain:
+    case record_kind::expiring:
+    case record_kind::deletion:
+        return true;
+    }
+    return false;
+}
+
+// Reports an internal error for a `kind` that record_kind does not define. This function is out of
+// line, so that the formatting is not in the inlined code.
+[[noreturn]] void on_unknown_record_kind(record_kind kind);
+
+// Returns the required flags of `frame_header` that this code cannot read: the flags that are not
+// in known_record_flags (see required_flags), and the bits of record_kind_mask if they hold a value
+// that record_kind does not define. A record with such a flag is from a release that this code
+// cannot read, so a read or a scan must fail. A scan must not stop at that record as at the end of
+// the chunk's frames, because the scan would then lose the records after that record.
 inline uint16_t unknown_required_record_flags(const record_frame_header& frame_header) noexcept {
-    return frame_header.flags & required_flags & ~known_record_flags;
+    uint16_t unknown = frame_header.flags & required_flags & ~known_record_flags;
+    if (!is_defined(record_kind_of(frame_header.flags))) [[unlikely]] {
+        unknown |= frame_header.flags & record_kind_mask;
+    }
+    return unknown;
 }
 
 // These functions are out of line, so that the formatting and the throw are not in the inlined read
@@ -426,31 +487,40 @@ uint32_t write_record_crc(std::span<char> frame) noexcept;
 // the frame. `frame` holds the frame without its padding.
 void check_record_crc(std::span<const char> frame);
 
-constexpr size_t record_header_size(size_t key_size) noexcept {
-    return record_header_fixed_size + key_size;
+// Returns the size of the time block in the record header of a record of `kind`. A value of `kind`
+// that record_kind does not define counts as a kind with a time block.
+constexpr size_t record_time_block_size(record_kind kind) noexcept {
+    return kind == record_kind::plain ? 0 : fixed_size<record_time_block>;
+}
+
+constexpr size_t record_header_size(record_kind kind, size_t key_size) noexcept {
+    return record_header_fixed_size + record_time_block_size(kind) + key_size;
+}
+
+// Returns the size of the partition key in the record header of `h`.
+inline size_t record_key_size(const record_header& h) noexcept {
+    return h.key.key().representation().size();
 }
 
 inline size_t record_header_size(const record_header& h) noexcept {
-    return record_header_size(h.key.key().representation().size());
+    return record_header_size(h.gc_info.kind(), record_key_size(h));
 }
 
 constexpr size_t record_header_size(const record_frame_header& frame_header) noexcept {
-    return record_header_size(frame_header.key_size);
+    return record_header_size(record_kind_of(frame_header.flags), frame_header.key_size);
 }
 
-// Returns the size of the partition key in a record header of `header_size` bytes.
-// The caller must make sure that `header_size` is at least record_header_fixed_size.
-constexpr size_t record_key_size(size_t header_size) noexcept {
-    return header_size - record_header_fixed_size;
+// Returns true if a record frame header can describe a record header of `header_size` bytes of a
+// record of `kind`: the record header holds the fixed part and the time block of the kind, and its
+// key fits in record_frame_header::key_size.
+constexpr bool validate_record_header_size(record_kind kind, size_t header_size) noexcept {
+    return header_size >= record_header_size(kind, 0) && header_size <= record_header_size(kind, max_key_size);
 }
 
-// The size of the largest record header, whose partition key has max_key_size bytes.
-inline constexpr size_t max_record_header_size = record_header_size(max_key_size);
-
-// Returns true if a record frame header can describe a record header of `header_size` bytes: the
-// record header holds the fixed part, and its key fits in record_frame_header::key_size.
-constexpr bool validate_record_header_size(size_t header_size) noexcept {
-    return header_size >= record_header_fixed_size && header_size <= max_record_header_size;
+// Returns `t` as the time block stores it. A record_gc_info holds only times that fit (see
+// record_gc_info::can_store()).
+inline int32_t to_time_block_seconds(gc_clock::time_point t) noexcept {
+    return static_cast<int32_t>(t.time_since_epoch().count());
 }
 
 template <typename Output>
@@ -460,21 +530,62 @@ void write_record_header(Output& out, const record_header& h) {
         .timestamp = h.timestamp,
         .schema_version = h.schema_version,
     });
+    if (h.gc_info.kind() != record_kind::plain) {
+        ser::serializer<record_time_block>::write(out, record_time_block {
+            .deletion_time = to_time_block_seconds(h.gc_info.deletion_time()),
+            .expiry = to_time_block_seconds(h.gc_info.expiry()),
+        });
+    }
     for (bytes_view frag : fragment_range(managed_bytes_view(h.key.key().representation()))) {
         out.write(reinterpret_cast<const char*>(frag.data()), frag.size());
     }
 }
 
-// Reads the record header that fills all of `header`, which holds the fixed part and then the
-// partition key. Throws std::out_of_range if `header` is shorter than the fixed part.
-inline record_header read_record_header(bytes_view header) {
+// Reads the GC info of a record of `kind` from `in`, which is at the end of the fixed part of the
+// record header. Reads the time block if the kind has one.
+template <typename Input>
+record_gc_info read_record_gc_info(record_kind kind, Input& in) {
+    const auto as_time = [] (int32_t seconds) {
+        return gc_clock::time_point(gc_clock::duration(seconds));
+    };
+    switch (kind) {
+    case record_kind::plain:
+        return record_gc_info::plain();
+    case record_kind::expiring: {
+        const auto block = ser::serializer<record_time_block>::read(in);
+        return record_gc_info::expiring(as_time(block.deletion_time), as_time(block.expiry));
+    }
+    case record_kind::deletion: {
+        const auto block = ser::serializer<record_time_block>::read(in);
+        return record_gc_info::deletion(as_time(block.deletion_time));
+    }
+    }
+    on_unknown_record_kind(kind);
+}
+
+// Reads the record header of a record of `kind` that fills all of `header`, which holds the fixed
+// part, the time block if the kind has one, and then the partition key.
+// Throws std::out_of_range if `header` is shorter than the fixed part and the time block.
+// The caller must give a kind that record_kind defines.
+inline record_header read_record_header(record_kind kind, bytes_view header) {
     seastar::simple_memory_input_stream in(reinterpret_cast<const char*>(header.data()), header.size());
     auto fixed = ser::serializer<record_header_fixed>::read(in);
+    auto gc_info = read_record_gc_info(kind, in);
     return record_header{
-        .key = dht::decorated_key(fixed.token, partition_key::from_bytes(header.substr(record_header_fixed_size))),
+        .key = dht::decorated_key(fixed.token, partition_key::from_bytes(header.substr(record_header_size(kind, 0)))),
         .timestamp = fixed.timestamp,
         .schema_version = fixed.schema_version,
+        .gc_info = gc_info,
     };
+}
+
+// Reads the record header of the record frame in `record_view`, which parse_record_frame() returned.
+inline record_header read_record_header(const log_record_bytes_view& record_view) {
+    // parse_record_frame() decoded the frame header and checked its flags, so this function reads
+    // only the flags again, for the kind.
+    const auto flags = seastar::read_le<decltype(record_frame_header::flags)>(
+            reinterpret_cast<const char*>(record_view.frame_header.data()) + record_frame_flags_offset);
+    return read_record_header(record_kind_of(flags), record_view.header);
 }
 
 // A record frame, as write_record_frame() writes it and parse_record_frame() reads it:
@@ -515,8 +626,8 @@ inline uint32_t write_record_frame(seastar::simple_memory_output_stream& out, co
     const size_t header_size = record_header_size(header);
     ser::serializer<record_frame_header>::write(out, record_frame_header {
         .crc = crc.value_or(0),
-        .flags = 0,
-        .key_size = static_cast<uint16_t>(record_key_size(header_size)),
+        .flags = to_record_flags(header.gc_info.kind()),
+        .key_size = static_cast<uint16_t>(record_key_size(header)),
         .value_size = static_cast<uint32_t>(value.size()),
     });
     write_record_header(out, header);
@@ -548,7 +659,8 @@ void write_record_frame(Output& out, log_record_bytes_view record_view) {
 //
 // Throws std::runtime_error at a frame with an unknown required flag (see
 // unknown_required_record_flags()). The function checks the flags after the sizes, so that bytes that
-// are not a frame do not cause the unknown-flag error.
+// are not a frame do not cause the unknown-flag error. The sizes of a frame whose kind record_kind
+// does not define are those of a frame with a time block.
 inline std::optional<log_record_bytes_view> parse_record_frame(seastar::simple_memory_input_stream& in) {
     if (in.size() < min_record_frame_size) {
         return std::nullopt;
@@ -590,7 +702,7 @@ inline log_record read_record_frame(seastar::simple_memory_input_stream& in) {
     }
     in = rest;
     return log_record {
-        .header = read_record_header(bytes->header),
+        .header = read_record_header(*bytes),
         .value = record_value(bytes->value),
     };
 }
@@ -608,7 +720,7 @@ struct parsed_record_frame {
 inline std::optional<parsed_record_frame> try_read_record_frame(seastar::simple_memory_input_stream& in) {
     return parse_record_frame(in).transform([] (const log_record_bytes_view& bytes) {
         return parsed_record_frame{
-            .header = read_record_header(bytes.header),
+            .header = read_record_header(bytes),
             .bytes = bytes,
         };
     });

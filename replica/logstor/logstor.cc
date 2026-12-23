@@ -288,6 +288,7 @@ future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestam
             .key = std::move(dk),
             .timestamp = ts,
             .schema_version = s.version(),
+            .gc_info = record_gc_info::plain(),
         },
         .value = std::move(value),
     }, _segment_manager.column_mappings().add(s));
