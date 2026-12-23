@@ -172,7 +172,7 @@ future<> logstor::do_flush_to_separator() {
 
 future<> logstor::write(const mutation& m, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
-        return do_write(*m.schema(), m.decorated_key(), record_timestamp(m), encode_record_value(m),
+        return do_write(*m.schema(), m.decorated_key(), classify_record(m), encode_record_value(m),
                 std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
@@ -182,26 +182,27 @@ future<> logstor::write(const mutation& m, write_target target, db::timeout_cloc
 future<> logstor::write(const frozen_mutation& m, const schema& s, write_target target, db::timeout_clock::time_point timeout) noexcept {
     try {
         check_schema_version(m.schema_version(), s);
-        return do_write(s, m.decorated_key(s), record_timestamp(m), encode_record_value(m),
+        return do_write(s, m.decorated_key(s), classify_record(m), encode_record_value(m),
                 std::move(target), timeout);
     } catch (...) {
         return current_exception_as_future();
     }
 }
 
-future<> logstor::do_write(const schema& s, dht::decorated_key dk, api::timestamp_type ts, record_value value,
+future<> logstor::do_write(const schema& s, dht::decorated_key dk, record_classification classification, record_value value,
         write_target target, db::timeout_clock::time_point timeout) {
     auto gate_holder = _async_gate.hold();
 
     auto& index = target.cg->logstor_index();
     const primary_index_key key(dk);
+    const auto ts = classification.timestamp;
     const auto& mapping = _segment_manager.column_mappings().add(s);
     log_record record{
         .header = {
             .key = std::move(dk),
             .timestamp = ts,
             .schema_version = s.version(),
-            .gc_info = record_gc_info::plain(),
+            .gc_info = classification.gc_info,
         },
         .value = std::move(value),
     };
@@ -295,10 +296,12 @@ future<std::expected<bool, std::exception_ptr>> logstor::try_write_tied(const lo
     }
 
     // The merge is a mutation of the current schema of the table, so its record has the schema
-    // version of the table.
+    // version of the table. The kind of the merge can differ from the kind of `incoming`, for
+    // example when only one of the two records expires.
     auto header = incoming.header;
     if (outcome.merged) {
         header.schema_version = schema->version();
+        header.gc_info = classify_record(*outcome.merged).gc_info;
     }
     log_record_writer writer(log_record{
         .header = std::move(header),

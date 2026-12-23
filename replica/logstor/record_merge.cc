@@ -34,8 +34,8 @@ merge_outcome merge_tied_records(schema_ptr s, const dht::decorated_key& dk, sin
     }
     // The index keeps the timestamp of the stored record for the merge, and recovery reads the
     // timestamp of the merge from its record, so the two must be equal.
-    const auto merged_timestamp = record_timestamp(merged);
-    if (const auto stored_timestamp = record_timestamp(stored_mutation); merged_timestamp != stored_timestamp) {
+    const auto merged_timestamp = classify_record(merged).timestamp;
+    if (const auto stored_timestamp = classify_record(stored_mutation).timestamp; merged_timestamp != stored_timestamp) {
         on_internal_error(logstor_logger, fmt::format("The merge of two records of key {} has timestamp {}, and the stored record has timestamp {}",
                 dk, merged_timestamp, stored_timestamp));
     }
