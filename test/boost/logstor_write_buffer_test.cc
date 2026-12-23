@@ -457,26 +457,34 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_chunk_builder_reused_for_another_table_sea
 }
 
 // Checks that a record that compaction or the separator rewrites from the bytes of its frame gets the
-// same frame as the record it was read from.
+// same frame as the record it was read from, for each record kind, so that the copy keeps the kind
+// and the time block.
 SEASTAR_THREAD_TEST_CASE(test_logstor_chunk_builder_bytes_writer_writes_the_same_frame) {
     auto schema = make_kv_schema();
-    auto writer = make_writer(make_log_record(schema, "pk0", "value0", api::timestamp_type(5)));
-    chunk_builder original(32 * 1024, segment_kind::mixed);
-    const auto original_frame = original.append(writer);
-    const auto original_bytes = original.frame_bytes(original_frame);
+    for (const auto& gc_info : record_gc_infos()) {
+        BOOST_TEST_CONTEXT("kind " << int(gc_info.kind())) {
+            auto record = make_log_record(schema, "pk0", "value0", api::timestamp_type(5));
+            record.header.gc_info = gc_info;
+            auto writer = make_writer(std::move(record));
+            chunk_builder original(32 * 1024, segment_kind::mixed);
+            const auto original_frame = original.append(writer);
+            const auto original_bytes = original.frame_bytes(original_frame);
 
-    seastar::simple_memory_input_stream in(reinterpret_cast<const char*>(original_bytes.data()), original_bytes.size());
-    auto parsed = ondisk::try_read_record_frame(in);
-    BOOST_REQUIRE(parsed);
-    BOOST_REQUIRE_EQUAL(in.size(), 0u);
+            seastar::simple_memory_input_stream in(reinterpret_cast<const char*>(original_bytes.data()), original_bytes.size());
+            auto parsed = ondisk::try_read_record_frame(in);
+            BOOST_REQUIRE(parsed);
+            BOOST_REQUIRE_EQUAL(in.size(), 0u);
+            BOOST_REQUIRE(parsed->header.gc_info == gc_info);
 
-    chunk_builder rewritten(32 * 1024, segment_kind::full);
-    const auto bytes_writer = log_record_bytes_writer(parsed->header, parsed->bytes, writer.mapping());
-    BOOST_REQUIRE_EQUAL(bytes_writer.record_size(), writer.record_size());
-    const auto rewritten_frame = rewritten.append(bytes_writer);
+            chunk_builder rewritten(32 * 1024, segment_kind::full);
+            const auto bytes_writer = log_record_bytes_writer(parsed->header, parsed->bytes, writer.mapping());
+            BOOST_REQUIRE_EQUAL(bytes_writer.record_size(), writer.record_size());
+            const auto rewritten_frame = rewritten.append(bytes_writer);
 
-    BOOST_REQUIRE_EQUAL(rewritten_frame.size, original_frame.size);
-    BOOST_REQUIRE(rewritten.frame_bytes(rewritten_frame) == original_bytes);
+            BOOST_REQUIRE_EQUAL(rewritten_frame.size, original_frame.size);
+            BOOST_REQUIRE(rewritten.frame_bytes(rewritten_frame) == original_bytes);
+        }
+    }
 }
 
 // Checks that a second write of a log_record_writer, as the separator does it, writes the same frame

@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <optional>
 #include <span>
 #include <vector>
@@ -18,6 +19,7 @@
 #include <seastar/util/memory-data-source.hh>
 
 #include "dht/i_partitioner.hh"
+#include "gc_clock.hh"
 #include "mutation/mutation.hh"
 #include "replica/logstor/column_mapping_registry.hh"
 #include "replica/logstor/ondisk.hh"
@@ -77,8 +79,20 @@ inline replica::logstor::log_record make_log_record(schema_ptr schema, sstring p
             .key = m.decorated_key(),
             .timestamp = ts,
             .schema_version = schema->version(),
+            .gc_info = replica::logstor::record_gc_info::plain(),
         },
         .value = replica::logstor::encode_record_value(m),
+    };
+}
+
+// Returns one record_gc_info of each record kind, for the tests of the record frame.
+inline std::array<replica::logstor::record_gc_info, 3> record_gc_infos() {
+    const auto deletion_time = gc_clock::time_point(gc_clock::duration(1700000000));
+    const auto expiry = gc_clock::time_point(gc_clock::duration(1700003600));
+    return {
+        replica::logstor::record_gc_info::plain(),
+        replica::logstor::record_gc_info::expiring(deletion_time, expiry),
+        replica::logstor::record_gc_info::deletion(deletion_time),
     };
 }
 

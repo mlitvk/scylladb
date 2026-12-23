@@ -92,6 +92,7 @@ log_record make_log_record(schema_ptr schema, const test_record& r) {
             .key = m.decorated_key(),
             .timestamp = r.timestamp,
             .schema_version = schema->version(),
+            .gc_info = record_gc_info::plain(),
         },
         .value = encode_record_value(m),
     };
