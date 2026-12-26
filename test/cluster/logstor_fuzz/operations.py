@@ -34,7 +34,9 @@ exception policy of the run accepts the errors of the window:
     migration or a resize slows the requests of its tablet, in debug mode most.
 
 An operation returns None when it ran, or a reason when it did not run because
-the cluster state does not allow it.
+the cluster state does not allow it.  A node operation or a fatal failure can
+stop the only node of the cluster while another operation runs, so
+``run_operation`` skips an operation that finds no running node.
 """
 
 from __future__ import annotations
@@ -131,6 +133,13 @@ async def start_node(manager, server: ServerInfo, limit_s: float) -> None:
         raise HangError(f"{server.ip_addr} did not start in {limit_s:.0f}s: {step}") from None
 
 
+class NoRunningNode(Exception):
+    """An operation or a failure needs a running node, and no node of the cluster runs."""
+
+    def __init__(self) -> None:
+        super().__init__("no node of the cluster is running")
+
+
 @dataclass
 class FuzzContext:
     """What the operations need: the cluster, the run and its state."""
@@ -167,7 +176,14 @@ class FuzzContext:
         return self.workloads[0].ks
 
     async def servers(self) -> list[ServerInfo]:
-        return [s for s in await self.manager.running_servers() if s.server_id in self.rack_of]
+        """Returns the running servers of the cluster, at least one.
+
+        Raises NoRunningNode when no server runs.
+        """
+        servers = [s for s in await self.manager.running_servers() if s.server_id in self.rack_of]
+        if not servers:
+            raise NoRunningNode()
+        return servers
 
     async def settled_servers(self) -> list[ServerInfo]:
         """Returns the running servers that no fatal failure disturbs now, or all running servers when none is left."""
@@ -232,6 +248,16 @@ class Operation:
     #   * ``data``: an operation that moves or repairs data.
     kind: str
     fn: OpFn
+
+
+async def run_operation(ctx: FuzzContext, op: Operation, rng: random.Random) -> Optional[str]:
+    """Runs ``op``, and returns None, or the reason that the operation was skipped."""
+    try:
+        # An operation that sends only CQL requests does not ask for the servers itself.
+        await ctx.servers()
+        return await op.fn(ctx, rng)
+    except NoRunningNode as e:
+        return str(e)
 
 
 async def restart_node(ctx: FuzzContext, rng: random.Random) -> Optional[str]:

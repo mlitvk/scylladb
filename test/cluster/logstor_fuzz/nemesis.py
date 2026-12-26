@@ -35,7 +35,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Sequence
 
-from test.cluster.logstor_fuzz.operations import NODE_WINDOW, OPERATIONS, FuzzContext
+from test.cluster.logstor_fuzz.operations import NODE_WINDOW, OPERATIONS, FuzzContext, run_operation
 from test.cluster.logstor_fuzz.results import FuzzFailure, HangError
 from test.pylib.rest_client import ScyllaMetricsLine
 
@@ -202,7 +202,7 @@ async def nemesis_task(ctx: FuzzContext, schedule: Sequence[ScheduledOp], stop: 
         lock = ctx.node_lock if op.window == NODE_WINDOW else contextlib.nullcontext()
         async with lock, ctx.window(op.window, f"op:{op.name}") as forget_activity:
             try:
-                skipped = await asyncio.wait_for(op.fn(ctx, rng), timeout)
+                skipped = await asyncio.wait_for(run_operation(ctx, op, rng), timeout)
             except asyncio.TimeoutError:
                 reason = f"operation {item.index} {op.name} did not finish in {timeout:.0f}s"
                 raise HangError(reason + await diagnostics(ctx, events, reason)) from None
