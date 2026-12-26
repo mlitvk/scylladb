@@ -201,7 +201,7 @@ def test_classify(tmp_path):
     write_result(results, "operations-s5-dev", "violation", "t0: read returned seq 8, which no write of this key has: key=9")
     junit = tmp_path / "junit.xml"
     junit.write_text(JUNIT)
-    assert junit_failures(junit)["test_gating[operations-s1-dev].dev.1"][0] == "node_log"
+    assert junit_failures(junit)["test_gating[operations-s1-dev].dev.1"][0][0] == "node_log"
 
     note = "result=fail\nsig=" + signature("node_log", "ERROR 2026-11-15 01:02:03,004 [shard 1:main] logstor - boom 99") + "\n"
     assert len(base_signatures(note)) == 1

@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
 import random
 import re
@@ -50,6 +51,8 @@ from typing import Iterable, Mapping, Optional
 from test.cluster.logstor_fuzz.known_issues import KnownIssues, fixed_by
 from test.cluster.logstor_fuzz.params import ENV_PREFIX, PROFILES, Profile, workload_items
 from test.cluster.logstor_fuzz.results import RunResult, node_log_failure, signature
+
+logger = logging.getLogger(__name__)
 
 # The fixed seeds of the gating cases.  Do not change them: a case id names its
 # seed, and the base records of earlier gating runs name the case ids.
@@ -192,25 +195,28 @@ def case_of(run_id: str) -> str:
     return m.group(1) if m else run_id
 
 
-def junit_failures(path: Path) -> dict[str, tuple[str, str]]:
-    """Returns the failures of the gating runs in a JUnit XML file of test.py.
+def junit_failures(path: Path) -> dict[str, list[tuple[str, str]]]:
+    """Returns the failures of all the test cases in a JUnit XML file of test.py.
 
-    The result is the run id mapped to the kind and the message.  It holds
-    the failures that a result file cannot hold: the node log errors that the
-    teardown found, and a test that ended before it wrote its result.
+    The result maps the name of each test case, which is the run id of a fuzz
+    run, to the kind and the message of each failure.  A case that did not
+    fail has an empty list.  The file has the failures that a result file
+    cannot hold: the node log errors that the teardown found, and a test that
+    ended before it wrote its result.
+    A case that is not a run, for example a test file that pytest cannot
+    import, is in the result too, so that no failure is lost.
     """
-    failures = {}
+    failures: dict[str, list[tuple[str, str]]] = {}
     for testcase in ET.parse(path).getroot().iter("testcase"):
-        run_id = testcase.get("name", "")
-        if not _RUN_ID.search(run_id):
-            continue
+        # A run whose call and teardown both failed has two test cases with one name.
+        found = failures.setdefault(testcase.get("name") or "<no name>", [])
         for element in list(testcase.findall("failure")) + list(testcase.findall("error")):
             text = (element.get("message") or "") + "\n" + (element.text or "")
             line = node_log_failure(text)
             if line is not None:
-                failures[run_id] = ("node_log", line)
+                found.append(("node_log", line))
             else:
-                failures.setdefault(run_id, ("error", text.strip().splitlines()[0] if text.strip() else ""))
+                found.append(("error", text.strip().splitlines()[0] if text.strip() else ""))
     return failures
 
 
@@ -228,26 +234,34 @@ class FailureGroup:
 
 def classify(results_dir: Path, junits: Iterable[Path], base_note: str,
              known: KnownIssues) -> tuple[list[str], list[FailureGroup]]:
-    """Returns the run ids that passed, and the failures grouped by signature and classified."""
-    failures: dict[str, tuple[str, str]] = {}
+    """Returns the run ids that passed, and the failures grouped by signature and classified.
+
+    A run whose own checks failed and whose teardown found a node log error is
+    in the groups of both failures.
+    """
+    failures: dict[str, list[tuple[str, str]]] = {}
     passed = []
     for path in sorted(results_dir.glob("*.json")):
         r = RunResult.read(path)
         if r.outcome == "fail":
-            failures[r.run_id] = (r.kind, r.message)
+            failures[r.run_id] = [(r.kind, r.message)]
         else:
             passed.append(r.run_id)
     for junit in junits:
-        for run_id, (kind, message) in junit_failures(junit).items():
-            # A node log error of a run that passed its own checks, or a run with no result file.
-            if kind == "node_log" or run_id not in failures:
-                failures[run_id] = (kind, message)
+        for run_id, found in junit_failures(junit).items():
+            if run_id in failures:
+                # The result file has the failure of the run itself, with its kind.
+                found = [(kind, message) for kind, message in found if kind == "node_log"]
+            elif not found and run_id not in passed:
+                logger.warning("%s: the test case %s did not fail, and it has no result file", junit, run_id)
+            if found:
+                failures.setdefault(run_id, []).extend(found)
                 if run_id in passed:
                     passed.remove(run_id)
 
     base = base_signatures(base_note)
     groups: dict[str, FailureGroup] = {}
-    for run_id, (kind, message) in sorted(failures.items()):
+    for run_id, kind, message in sorted((r, k, m) for r, found in failures.items() for k, m in found):
         sig = signature(kind, message)
         group = groups.get(sig)
         if group is None:
@@ -262,7 +276,8 @@ def classify(results_dir: Path, junits: Iterable[Path], base_note: str,
             else:
                 classification = "unclassified"
             group = groups[sig] = FailureGroup(sig, kind, message, [], classification)
-        group.runs.append(run_id)
+        if run_id not in group.runs:
+            group.runs.append(run_id)
     return passed, list(groups.values())
 
 
