@@ -40,7 +40,8 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional, Sequence
 
-from test.cluster.logstor_fuzz.operations import FAILURE_WINDOW, NODE_WINDOW, FuzzContext, start_node
+from test.cluster.logstor_fuzz.operations import (FAILURE_WINDOW, NODE_WINDOW, FuzzContext, NoRunningNode,
+                                                  start_node)
 from test.cluster.logstor_fuzz.results import FuzzFailure, HangError
 from test.pylib.internal_types import ServerInfo
 
@@ -165,6 +166,7 @@ async def _disable(ctx: FuzzContext, ip: str, injection: str) -> None:
 async def start_failure(ctx: FuzzContext, failure: Failure, rng: random.Random, events) -> tuple[ServerInfo, float]:
     """Enables ``failure`` on a random running node, and returns the node and the time that the failure lasts.
 
+    Raises NoRunningNode when no node runs.
     The caller must hold the node lock, so that no node operation stops the node meanwhile.
     """
     server = rng.choice(await ctx.servers())
@@ -214,10 +216,16 @@ async def failure_task(ctx: FuzzContext, schedule: Sequence[ScheduledFailure], s
         await ctx.node_lock.acquire()
         locked = True
         try:
-            async with ctx.window(failure.window, f"failure:{failure.name}"):
+            async with ctx.window(failure.window, f"failure:{failure.name}") as forget_activity:
                 step, timeout = "start", start_s
                 try:
-                    server, duration = await asyncio.wait_for(start_failure(ctx, failure, rng, events), start_s)
+                    try:
+                        server, duration = await asyncio.wait_for(start_failure(ctx, failure, rng, events), start_s)
+                    except NoRunningNode as e:
+                        # The failure enabled nothing, so a failed request does not name it.
+                        forget_activity()
+                        events.add("failure_skip", index=item.index, failure=failure.name, reason=str(e))
+                        continue
                     if failure.kind != "fatal":
                         ctx.node_lock.release()
                         locked = False

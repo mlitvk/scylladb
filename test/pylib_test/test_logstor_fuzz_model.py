@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 #
 
-"""Tests of the logstor fuzz test: the read checker, the value codec, the parameters, the known issues and the classifier.
+"""Tests of the logstor fuzz test: the read checker, the value codec, the parameters, the operations, the known issues and the classifier.
 
 The fuzz test trusts the model to accept every correct read and to reject the
 wrong ones, so these tests give the model histories of both kinds.
@@ -421,3 +421,102 @@ def test_classify_reports_the_junit_cases_with_no_run(tmp_path, caplog):
         "<no name>", "test.cluster.logstor_fuzz.test_logstor_fuzz"]
     # A passed case with no result file is not a failure, but the classifier names it.
     assert "test_stress.dev.2" in caplog.text and "test_stress.dev.1" not in caplog.text
+
+
+class _FakeEvents:
+    """The part of ``EventLog`` that the operations and the failures use."""
+
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+        self.recent: list[dict] = []
+
+    def add(self, event: str, **fields) -> None:
+        self.records.append({"event": event, **fields})
+
+
+class _FakeCluster:
+    """A cluster manager whose servers stop after ``calls`` requests for the running servers."""
+
+    def __init__(self, servers=(), calls: int = 0) -> None:
+        self.servers = list(servers)
+        self.calls = calls
+
+    async def running_servers(self):
+        self.calls -= 1
+        return self.servers if self.calls >= 0 else []
+
+    def get_cql(self):
+        raise RuntimeError("a CQL request with no running node")
+
+
+def _nemesis_context(manager, profile_name: str = "operations"):
+    from test.cluster.logstor_fuzz.operations import FuzzContext
+    from test.cluster.logstor_fuzz.params import WorkloadParams
+    from test.cluster.logstor_fuzz.workload import LogstorWorkload
+    wl = LogstorWorkload(ks="ks", table_name="t0", name="t0", seed=5, params=WorkloadParams(keys=3))
+    return FuzzContext(manager=manager, profile=load_profile(profile_name, {"LOGSTOR_FUZZ_SEED": "1"}),
+                       workloads=[wl], known=KnownIssues(), rack_of={1: "rack1"})
+
+
+def _run_operation_in_nemesis(ctx, name: str) -> list[dict]:
+    import asyncio
+    from test.cluster.logstor_fuzz.nemesis import ScheduledOp, nemesis_task
+
+    async def run():
+        events = _FakeEvents()
+        await nemesis_task(ctx, [ScheduledOp(0, name, 0)], asyncio.Event(), events)
+        return events.records
+
+    return asyncio.run(run())
+
+
+def _fake_server():
+    from types import SimpleNamespace
+    return SimpleNamespace(server_id=1, ip_addr="127.0.0.1")
+
+
+def test_operation_with_no_running_node_is_skipped():
+    from test.cluster.logstor_fuzz.operations import OPERATIONS
+    for name in OPERATIONS:
+        ctx = _nemesis_context(_FakeCluster())
+        records = _run_operation_in_nemesis(ctx, name)
+        assert [(r["event"], r.get("reason")) for r in records] == [
+            ("op_start", None), ("op_skip", "no node of the cluster is running")], name
+        assert ctx.balancing_enabled, name
+        assert ctx.workloads[0].activities == [], name
+
+
+def test_operation_whose_last_node_stops_is_skipped():
+    # The node runs when the operation starts, and it is stopped when the operation picks its node.
+    for name in ("move_tablet", "intranode_move", "split_merge", "balancing_toggle", "flush", "compact", "repair"):
+        ctx = _nemesis_context(_FakeCluster([_fake_server()], calls=1))
+        assert _run_operation_in_nemesis(ctx, name)[-1]["event"] == "op_skip", name
+        assert ctx.balancing_enabled, name
+
+
+def test_other_index_error_of_an_operation_fails_the_run(monkeypatch):
+    from test.cluster.logstor_fuzz.operations import OPERATIONS, Operation
+    from test.cluster.logstor_fuzz.results import FuzzFailure
+
+    async def broken(ctx, rng):
+        return [][0]
+
+    monkeypatch.setitem(OPERATIONS, "flush", Operation("flush", 1, None, "quick", broken))
+    with pytest.raises(FuzzFailure, match="op_error: flush: IndexError"):
+        _run_operation_in_nemesis(_nemesis_context(_FakeCluster([_fake_server()], calls=100)), "flush")
+
+
+def test_failure_with_no_running_node_is_skipped():
+    import asyncio
+    from test.cluster.logstor_fuzz.failures import FAILURES, ScheduledFailure, failure_task
+
+    async def run(name):
+        ctx = _nemesis_context(_FakeCluster())
+        events = _FakeEvents()
+        await failure_task(ctx, [ScheduledFailure(0, name, 0)], asyncio.Event(), events)
+        assert not ctx.node_lock.locked() and not ctx.unsettled, name
+        assert ctx.workloads[0].activities == [], name
+        return [(r["event"], r["reason"]) for r in events.records]
+
+    for name in FAILURES:
+        assert asyncio.run(run(name)) == [("failure_skip", "no node of the cluster is running")], name
