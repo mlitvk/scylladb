@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: LicenseRef-ScyllaDB-Source-Available-1.1
 #
 
-"""Tests of the read checker, the value codec, the parameters and the known issues of the logstor fuzz test.
+"""Tests of the logstor fuzz test: the read checker, the value codec, the parameters, the known issues and the classifier.
 
 The fuzz test trusts the model to accept every correct read and to reject the
 wrong ones, so these tests give the model histories of both kinds.
@@ -358,3 +358,66 @@ def test_probe_missing_keys(monkeypatch):
     assert "which a single-key dump at the first dump found; a second full dump has it" in probes[("b", 1)]
     assert probes[("c", 2)] == "a single-key dump at the first dump found no record either"
     assert not errors.errors and len(errors.notes) == 2
+
+
+def _write_run_result(directory, run_id, kind=None, message=None):
+    from test.cluster.logstor_fuzz.results import RunResult
+    r = RunResult(run_id=run_id, case_id="c", profile="operations", seed=1, mode="dev")
+    if kind:
+        r.fail(kind, message)
+    r.write(directory)
+
+
+def _write_junit(path, cases: list[tuple[str, str]]):
+    body = "".join(f'<testcase classname="x" name="{name}">{content}</testcase>' for name, content in cases)
+    path.write_text(f"<testsuites><testsuite>{body}</testsuite></testsuites>")
+    return path
+
+
+# The message of a teardown error, as in the JUnit file of the stress session of Dec 25 2026.
+_TEARDOWN_ERROR = ('<error message="failed on teardown with &quot;Failed: &#10;Server 2: found 1 error(s) (log: s.log)&#10;'
+                   '  ERROR 2026-12-25 12:33:43,539 [shard 0:strm] storage_service - boom&quot;">self = 1</error>')
+_CALL_FAILURE = '<failure message="FuzzFailure: op_error: flush: boom">self = 1</failure>'
+
+
+@pytest.mark.parametrize("name", ["test_stress", "test_gating[operations-s1-dev]"])
+def test_classify_reports_the_teardown_errors(tmp_path, name):
+    from test.cluster.logstor_fuzz.gating import classify
+    results = tmp_path / "results"
+    # The call and the teardown of run 3 fail, and pytest then writes two test cases for the run.
+    _write_run_result(results, f"{name}.dev.1")
+    _write_run_result(results, f"{name}.dev.2")
+    _write_run_result(results, f"{name}.dev.3", "op_error", "flush: boom")
+    _write_run_result(results, f"{name}.dev.4", "op_error", "flush: boom")
+    junit = _write_junit(tmp_path / "junit.xml", [
+        (f"{name}.dev.1", ""),
+        (f"{name}.dev.2", _TEARDOWN_ERROR),
+        (f"{name}.dev.3", _CALL_FAILURE),
+        (f"{name}.dev.3", _TEARDOWN_ERROR),
+        (f"{name}.dev.4", _CALL_FAILURE),
+    ])
+    passed, groups = classify(results, [junit], "", KnownIssues(issues=()))
+    assert passed == [f"{name}.dev.1"]
+    assert {g.kind: g.runs for g in groups} == {
+        "node_log": [f"{name}.dev.2", f"{name}.dev.3"],
+        "op_error": [f"{name}.dev.3", f"{name}.dev.4"],
+    }
+
+
+def test_classify_reports_the_junit_cases_with_no_run(tmp_path, caplog):
+    from test.cluster.logstor_fuzz.gating import classify
+    results = tmp_path / "results"
+    _write_run_result(results, "test_stress.dev.1")
+    junit = _write_junit(tmp_path / "junit.xml", [
+        ("test_stress.dev.1", ""),
+        ("test_stress.dev.2", ""),
+        # A file that pytest cannot import, and a case with no name.
+        ("test.cluster.logstor_fuzz.test_logstor_fuzz", '<error message="collection failure">ImportError</error>'),
+        ("", '<error message="worker crashed"/>'),
+    ])
+    passed, groups = classify(results, [junit], "", KnownIssues(issues=()))
+    assert passed == ["test_stress.dev.1"]
+    assert sorted(run for g in groups for run in g.runs) == [
+        "<no name>", "test.cluster.logstor_fuzz.test_logstor_fuzz"]
+    # A passed case with no result file is not a failure, but the classifier names it.
+    assert "test_stress.dev.2" in caplog.text and "test_stress.dev.1" not in caplog.text
