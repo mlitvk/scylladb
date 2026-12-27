@@ -410,6 +410,39 @@ Available options
        Deletes and overwrites of existing keys are still accepted, but do not free index memory;
        truncating or dropping a table, or migrating tablets to other nodes, does. Range: greater
        than 0, at most 1; ``1`` disables the check. Default: ``0.6``.
+   * - ``logstor_compaction_space_floor``
+     - float
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - The free space, as a fraction of a shard's logstor disk, at which logstor compaction takes
+       any segment from which it can reclaim space, at ``logstor_compaction_max_shares``. Writes can
+       still use this space. A smaller value leaves more of the disk for data, but less room for a
+       burst of writes until compaction reclaims again. The space is at least 16 segments, or an
+       eighth of a smaller disk. Range: ``0`` to ``0.25``. Default: ``0.03``.
+   * - ``logstor_compaction_utilization_threshold``
+     - float
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - Logstor compaction takes a segment when the fraction of it that holds live data is at most
+       this value, while twice ``logstor_compaction_space_floor`` of the disk is free. When less is
+       free, compaction also takes fuller segments. When more is free, it takes only segments under
+       ``logstor_compaction_min_utilization_threshold``. A higher value frees space sooner, at a
+       higher write amplification. ``0`` compacts only segments with no live data, and ``1`` compacts
+       any segment from which compaction can reclaim space. Range: ``0`` to ``1``. Default: ``0.5``.
+   * - ``logstor_compaction_min_utilization_threshold``
+     - float
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - The utilization threshold of logstor compaction while more than twice
+       ``logstor_compaction_space_floor`` of the disk is free. It limits the space that segments with
+       a few long-lived records hold, at a lower write amplification than
+       ``logstor_compaction_utilization_threshold``. A value at or above
+       ``logstor_compaction_utilization_threshold`` keeps that threshold also when more of the disk is
+       free. Range: ``0`` to ``1``. Default: ``0.1``.
+   * - ``logstor_compaction_max_shares``
+     - integer
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - The maximum CPU shares of the logstor compaction scheduling group, reached at
+       ``logstor_compaction_space_floor``. As the free space falls from twice the space floor to the
+       space floor, the shares increase linearly from 50. Range: ``50`` to ``100000``. Default:
+       ``2000``.
 
 .. _cql-cluster-config-yaml-options:
 

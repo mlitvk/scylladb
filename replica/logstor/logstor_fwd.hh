@@ -37,4 +37,10 @@ inline constexpr double default_critical_disk_utilization_level = 0.9;
 // of the index regions, so logstor can take more of the shard memory than the level.
 inline constexpr double default_critical_memory_utilization_level = 0.6;
 
+// The defaults of the logstor_compaction_* options.
+inline constexpr double default_compaction_space_floor = 0.03;
+inline constexpr double default_compaction_utilization_threshold = 0.5;
+inline constexpr double default_compaction_min_utilization_threshold = 0.1;
+inline constexpr int default_compaction_max_shares = 2000;
+
 } // namespace replica::logstor

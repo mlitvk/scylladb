@@ -81,6 +81,10 @@ inline constexpr std::string_view auto_repair_threshold_size_fraction = "auto_re
 inline constexpr std::string_view auto_repair_threshold_min_size_in_bytes = "auto_repair_threshold_min_size_in_bytes";
 inline constexpr std::string_view logstor_critical_disk_utilization_level = "logstor_critical_disk_utilization_level";
 inline constexpr std::string_view logstor_critical_memory_utilization_level = "logstor_critical_memory_utilization_level";
+inline constexpr std::string_view logstor_compaction_space_floor = "logstor_compaction_space_floor";
+inline constexpr std::string_view logstor_compaction_utilization_threshold = "logstor_compaction_utilization_threshold";
+inline constexpr std::string_view logstor_compaction_min_utilization_threshold = "logstor_compaction_min_utilization_threshold";
+inline constexpr std::string_view logstor_compaction_max_shares = "logstor_compaction_max_shares";
 
 }
 

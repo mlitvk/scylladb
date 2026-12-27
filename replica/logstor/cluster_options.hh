@@ -18,6 +18,10 @@ namespace replica::logstor {
 struct cluster_options {
     utils::updateable_value_source<double> critical_disk_utilization_level{default_critical_disk_utilization_level};
     utils::updateable_value_source<double> critical_memory_utilization_level{default_critical_memory_utilization_level};
+    utils::updateable_value_source<double> compaction_space_floor{default_compaction_space_floor};
+    utils::updateable_value_source<double> compaction_utilization_threshold{default_compaction_utilization_threshold};
+    utils::updateable_value_source<double> compaction_min_utilization_threshold{default_compaction_min_utilization_threshold};
+    utils::updateable_value_source<float> compaction_max_shares{default_compaction_max_shares};
 };
 
 } // namespace replica::logstor

@@ -19,8 +19,7 @@
 namespace replica::logstor {
 
 uint64_t compaction_space_floor(uint64_t segment_count, double fraction) noexcept {
-    // The fraction is a config value with no range check at the config layer. Anything that is not
-    // a fraction leaves only the minimum.
+    // Anything that is not a fraction leaves only the minimum.
     fraction = std::isfinite(fraction) ? std::clamp(fraction, 0.0, max_space_floor_fraction) : 0.0;
     // The minimum has its own limit, so that the space floor is not most of a small disk.
     const auto minimum = std::min<uint64_t>(min_space_floor_segments, std::max<uint64_t>(1, segment_count / 8));
@@ -44,8 +43,8 @@ utilization_threshold_curve make_utilization_threshold_curve(uint64_t segment_co
     const auto anchor = std::max<uint64_t>(std::min(segments_of(anchor_fraction).value_or(2 * space_floor), segment_count / 2),
             space_floor + 1);
     const auto ceiling = std::max<uint64_t>(segments_of(ceiling_fraction).value_or(0), anchor + 1);
-    // The thresholds are config values with no range check at the config layer. A negative
-    // threshold or NaN applies as 0, and a threshold above 1 applies as 1.
+    // A negative threshold or NaN applies as 0, and a threshold above 1 applies as 1. Cluster config
+    // checks the range of each option alone, so the minimum threshold can be above the threshold.
     const auto bounded_threshold = !(threshold >= 0) ? 0.0 : std::min(threshold, 1.0);
     return utilization_threshold_curve{
         .space_floor = space_floor,

@@ -269,6 +269,46 @@ constexpr std::array registry_options = {
         .default_value = replica::logstor::default_critical_memory_utilization_level,
         .valid_range = floating_point_range::make({0, false}, {1}),
     },
+    // The logstor compaction options are settings of a node, as the levels are.
+    option{
+        .name = option_name::logstor_compaction_space_floor,
+        .description = "The free space, as a fraction of a shard's logstor disk, at which logstor compaction takes any segment from which it can "
+                "reclaim space, at logstor_compaction_max_shares. Writes can still use this space. A smaller value leaves more of the disk for "
+                "data, but less room for a burst of writes until compaction reclaims again. The space is at least 16 segments, or an eighth of a "
+                "smaller disk",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_compaction_space_floor,
+        // The upper bound is replica::logstor::max_space_floor_fraction.
+        .valid_range = floating_point_range::make({0}, {0.25}),
+    },
+    option{
+        .name = option_name::logstor_compaction_utilization_threshold,
+        .description = "Logstor compaction takes a segment when the fraction of it that holds live data is at most this value, while twice "
+                "logstor_compaction_space_floor of the disk is free. When less is free, compaction also takes fuller segments. When more is free, "
+                "it takes only segments under logstor_compaction_min_utilization_threshold. A higher value frees space sooner, at a higher write "
+                "amplification",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_compaction_utilization_threshold,
+        .valid_range = floating_point_range::make({0}, {1}),
+    },
+    option{
+        .name = option_name::logstor_compaction_min_utilization_threshold,
+        .description = "The utilization threshold of logstor compaction while more than twice logstor_compaction_space_floor of the disk is free. "
+                "It limits the space that segments with a few long-lived records hold. A value at or above "
+                "logstor_compaction_utilization_threshold keeps that threshold also when more of the disk is free",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_compaction_min_utilization_threshold,
+        .valid_range = floating_point_range::make({0}, {1}),
+    },
+    option{
+        .name = option_name::logstor_compaction_max_shares,
+        .description = "The maximum CPU shares of the logstor compaction scheduling group, reached at logstor_compaction_space_floor. As the free "
+                "space falls from twice the space floor to the space floor, the shares increase linearly from 50",
+        .scopes = node_oriented_scopes,
+        .default_value = int64_t(replica::logstor::default_compaction_max_shares),
+        // The lower bound is the shares that compaction has with no space pressure.
+        .valid_range = integer_range{.min = 50, .max = 100000},
+    },
 };
 
 constexpr bool all_registry_options_are_single_domain() {
