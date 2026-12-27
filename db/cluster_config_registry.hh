@@ -88,6 +88,10 @@ inline constexpr std::string_view parquet_page_set_size_in_kb = "parquet_page_se
 inline constexpr std::string_view parquet_min_page_size_in_kb = "parquet_min_page_size_in_kb";
 inline constexpr std::string_view parquet_dictionary_page_size_limit_in_kb = "parquet_dictionary_page_size_limit_in_kb";
 inline constexpr std::string_view parquet_max_streamed_row_group_size_in_kb = "parquet_max_streamed_row_group_size_in_kb";
+inline constexpr std::string_view logstor_compaction_space_floor = "logstor_compaction_space_floor";
+inline constexpr std::string_view logstor_compaction_utilization_threshold = "logstor_compaction_utilization_threshold";
+inline constexpr std::string_view logstor_compaction_min_utilization_threshold = "logstor_compaction_min_utilization_threshold";
+inline constexpr std::string_view logstor_compaction_max_shares = "logstor_compaction_max_shares";
 
 }
 

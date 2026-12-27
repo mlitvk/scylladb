@@ -22,6 +22,7 @@
 #include "bytes_fwd.hh"
 #include "mutation_writer/token_group_based_splitting_writer.hh"
 #include "replica/logstor/column_mapping_registry.hh"
+#include "replica/logstor/logstor_fwd.hh"
 #include "replica/logstor/segment_scanner.hh"
 #include "replica/logstor/write_buffer.hh"
 #include "replica/logstor/compaction.hh"
@@ -48,7 +49,6 @@ class record_stream_sink;
 
 static constexpr uint64_t default_segment_size = 128 * 1024;
 static constexpr uint64_t default_file_size = 32 * 1024 * 1024;
-static constexpr double default_compaction_min_utilization_threshold = 0.1;
 
 /// Configuration for the segment manager
 struct segment_manager_config {
@@ -66,10 +66,10 @@ struct segment_manager_config {
     std::chrono::milliseconds format_retry_interval = std::chrono::seconds(1);
     bool compaction_enabled = true;
     // The space floor as a fraction of the disk, see compaction_space_floor().
-    utils::updateable_value<double> compaction_space_floor{0.03};
+    utils::updateable_value<double> compaction_space_floor{default_compaction_space_floor};
     // A segment is a candidate for automatic compaction while its utilization is at most this.
     // A value outside [0, 1] applies as the nearest bound.
-    utils::updateable_value<double> compaction_utilization_threshold{0.5};
+    utils::updateable_value<double> compaction_utilization_threshold{default_compaction_utilization_threshold};
     // The threshold at the ceiling of the threshold curve and above, see
     // utilization_threshold_curve. At or above compaction_utilization_threshold the threshold is
     // constant above the anchor.
@@ -78,7 +78,7 @@ struct segment_manager_config {
     utils::updateable_value<float> compaction_static_shares;
     // The shares of the compaction scheduling group at the space floor, see
     // compaction_rate_controller.
-    utils::updateable_value<float> compaction_max_shares{2000};
+    utils::updateable_value<float> compaction_max_shares{default_compaction_max_shares};
     seastar::scheduling_group separator_sg;
     seastar::scheduling_group split_compaction_sg;
     // A shard receives at most this many record streams at once. Each stream holds

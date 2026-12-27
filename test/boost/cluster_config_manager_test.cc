@@ -33,6 +33,8 @@
 #include "backlog_controller.hh"
 #include "compaction/compaction_manager.hh"
 #include "replica/database.hh"
+#include "replica/logstor/cluster_options.hh"
+#include "replica/logstor/compaction_policy.hh"
 #include "replica/logstor/logstor_fwd.hh"
 #include "sstables/sstables_manager.hh"
 #include "test/lib/cql_test_env.hh"
@@ -488,14 +490,11 @@ SEASTAR_TEST_CASE(test_lsa_background_reclaim_goal_is_node_oriented) {
     });
 }
 
-// The logstor levels resolve through the node-oriented chain, have the defaults of logstor, and
-// accept a fraction in (0, 1] only.
-SEASTAR_TEST_CASE(test_logstor_levels_are_node_oriented_fractions) {
+// Each logstor option resolves through the node-oriented chain, has the default of logstor, accepts
+// only the values in its range, and reaches the value source that logstor reads.
+SEASTAR_TEST_CASE(test_logstor_options_are_node_oriented) {
     return do_with_cql_env_thread([] (cql_test_env& e) {
-        const std::pair<std::string_view, double> levels[] = {
-            {db::cluster_config_registry::option_name::logstor_critical_disk_utilization_level, replica::logstor::default_critical_disk_utilization_level},
-            {db::cluster_config_registry::option_name::logstor_critical_memory_utilization_level, replica::logstor::default_critical_memory_utilization_level},
-        };
+        namespace registry = db::cluster_config_registry;
         e.execute_cql("CREATE KEYSPACE ks_cfg WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
 
         const auto& topo = e.shared_token_metadata().local().get()->get_topology();
@@ -504,38 +503,65 @@ SEASTAR_TEST_CASE(test_logstor_levels_are_node_oriented_fractions) {
         ctx.rack_name = topo.get_rack();
         ctx.node_uuid = topo.my_host_id().uuid();
 
-        for (const auto& [name, default_level] : levels) {
+        // `lowest` and `highest` are in the range of the option, and each of `bad` is outside it.
+        auto check = [&]<typename T> (std::string_view name, const auto& source, T default_value, T lowest, T highest,
+                std::initializer_list<const char*> bad) {
             BOOST_TEST_CONTEXT(name) {
-                const auto* opt = db::cluster_config_registry::find(name);
+                const auto* opt = registry::find(name);
                 BOOST_REQUIRE(opt != nullptr);
-                BOOST_REQUIRE(!db::cluster_config_registry::is_table_oriented(*opt));
-                using enum db::cluster_config_registry::scope;
+                BOOST_REQUIRE(!registry::is_table_oriented(*opt));
+                using enum registry::scope;
                 for (auto s : {cluster, datacenter, rack, node}) {
-                    BOOST_REQUIRE(db::cluster_config_registry::supports_scope(*opt, s));
+                    BOOST_REQUIRE(registry::supports_scope(*opt, s));
                 }
-                BOOST_REQUIRE_EQUAL(std::get<double>(opt->default_value), default_level);
+                BOOST_REQUIRE_EQUAL(std::get<T>(opt->default_value), default_value);
+                BOOST_REQUIRE_EQUAL(source.get(), default_value);
 
                 BOOST_REQUIRE_THROW(
-                    e.execute_cql(seastar::format("ALTER KEYSPACE ks_cfg WITH {} = 0.5", name)).get(),
+                    e.execute_cql(seastar::format("ALTER KEYSPACE ks_cfg WITH {} = {}", name, highest)).get(),
                     exceptions::syntax_exception);
-                for (const auto* bad : {"0", "-0.5", "1.5"}) {
+                for (const auto* value : bad) {
                     BOOST_REQUIRE_THROW(
-                        e.execute_cql(seastar::format("ALTER CLUSTER WITH {} = {}", name, bad)).get(),
+                        e.execute_cql(seastar::format("ALTER CLUSTER WITH {} = {}", name, value)).get(),
                         exceptions::invalid_request_exception);
                 }
 
-                with_config_manager(e, [&] (sharded<db::cluster_config_manager>& mgr) {
-                    BOOST_REQUIRE_EQUAL(mgr.local().resolve_floating_point_config(*opt, ctx), default_level);
-                });
+                auto require_resolved = [&] (T expected) {
+                    with_config_manager(e, [&] (sharded<db::cluster_config_manager>& mgr) {
+                        if constexpr (std::same_as<T, double>) {
+                            BOOST_REQUIRE_EQUAL(mgr.local().resolve_floating_point_config(*opt, ctx), expected);
+                        } else {
+                            BOOST_REQUIRE_EQUAL(mgr.local().resolve_integer_config(*opt, ctx), expected);
+                        }
+                    });
+                };
+                require_resolved(default_value);
 
-                e.execute_cql(seastar::format("ALTER CLUSTER WITH {} = 1", name)).get();
-                e.execute_cql(seastar::format("ALTER NODE {} WITH {} = 0.25", *ctx.node_uuid, name)).get();
+                e.execute_cql(seastar::format("ALTER CLUSTER WITH {} = {}", name, highest)).get();
+                require_resolved(highest);
+                BOOST_REQUIRE(eventually_true([&] { return source.get() == highest; }));
 
-                with_config_manager(e, [&] (sharded<db::cluster_config_manager>& mgr) {
-                    BOOST_REQUIRE_EQUAL(mgr.local().resolve_floating_point_config(*opt, ctx), 0.25);
-                });
+                e.execute_cql(seastar::format("ALTER NODE {} WITH {} = {}", *ctx.node_uuid, name, lowest)).get();
+                require_resolved(lowest);
+                BOOST_REQUIRE(eventually_true([&] { return source.get() == lowest; }));
             }
-        }
+        };
+
+        using namespace registry::option_name;
+        using namespace replica::logstor;
+        const auto& options = e.local_db().logstor_cluster_options();
+        check(logstor_critical_disk_utilization_level, options.critical_disk_utilization_level,
+                default_critical_disk_utilization_level, 0.25, 1.0, {"0", "-0.5", "1.5"});
+        check(logstor_critical_memory_utilization_level, options.critical_memory_utilization_level,
+                default_critical_memory_utilization_level, 0.25, 1.0, {"0", "-0.5", "1.5"});
+        check(logstor_compaction_space_floor, options.compaction_space_floor,
+                default_compaction_space_floor, 0.0, max_space_floor_fraction, {"-0.1", "0.26"});
+        check(logstor_compaction_utilization_threshold, options.compaction_utilization_threshold,
+                default_compaction_utilization_threshold, 0.0, 1.0, {"-0.5", "1.5"});
+        check(logstor_compaction_min_utilization_threshold, options.compaction_min_utilization_threshold,
+                default_compaction_min_utilization_threshold, 0.0, 1.0, {"-0.5", "1.5"});
+        check(logstor_compaction_max_shares, options.compaction_max_shares,
+                int64_t(default_compaction_max_shares), int64_t(50), int64_t(100000), {"49", "100001", "100.5"});
     });
 }
 

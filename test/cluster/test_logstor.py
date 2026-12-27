@@ -974,11 +974,6 @@ async def test_automatic_compaction_follows_the_utilization_threshold(manager: S
     cfg = {
         'logstor_disk_size_in_mb': 10,
         'logstor_file_size_in_mb': 1,
-        'logstor_compaction_utilization_threshold': threshold,
-        # A minimum at the threshold keeps the threshold constant above the anchor. The default
-        # curve falls to its minimum one segment above the anchor, which is not the threshold that
-        # this test is about.
-        'logstor_compaction_min_utilization_threshold': threshold,
     }
     server = await manager.server_add(cmdline=cmdline, config=cfg)
     cql = manager.get_cql()
@@ -998,6 +993,17 @@ async def test_automatic_compaction_follows_the_utilization_threshold(manager: S
             if bucket is not None and float(bucket.labels["le"]) == pytest.approx(utilization):
                 return bucket.value
         assert False, f"segment_utilization has no bucket with the upper bound {utilization}"
+
+    await cql.run_async(f"ALTER CLUSTER WITH logstor_compaction_utilization_threshold = {threshold}")
+    # A minimum at the threshold keeps the threshold constant above the anchor. The default curve
+    # falls to its minimum one segment above the anchor, which is not the threshold that this test
+    # is about.
+    await cql.run_async(f"ALTER CLUSTER WITH logstor_compaction_min_utilization_threshold = {threshold}")
+    # The empty disk is above the anchor, so the shard applies the minimum.
+    async def threshold_in_effect():
+        if await get("compaction_utilization_threshold") == pytest.approx(threshold):
+            return True
+    await wait_for(threshold_in_effect, time.time() + 60)
 
     async with new_test_keyspace(manager, "WITH tablets={'initial':1}") as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")

@@ -106,6 +106,8 @@ To compare the two records, the write reads the stored record from the disk. Two
 5. A job that runs next to another job starts only if its batch reclaims at least 75% of what the best batch of the shard reclaims per byte copied.
 6. Automatic compaction skips the compaction groups of a table whose automatic compaction is off, for example after `nodetool disableautocompaction`. A compaction that is asked for through the logstor compaction API still runs.
 
+The `logstor_compaction_*` options are cluster config options, see `docs/cql/cluster-config.rst`.
+
 ## Usage
 
 ### Enabling Logstor
