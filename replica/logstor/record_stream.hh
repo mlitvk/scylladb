@@ -47,7 +47,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-// Counts the records of the record streams of a shard.
+// Counts the record streams of a shard and their records.
 struct record_stream_stats {
     // Counts the records that the sources of the shard sent.
     uint64_t records_sent{0};
@@ -56,6 +56,9 @@ struct record_stream_stats {
     // Counts the received records that were older than the record of their key in the index, so
     // they were dead when they were written.
     uint64_t records_superseded{0};
+    // Counts the streams that the shard refused to receive, at the start of the stream or at a
+    // later segment write.
+    uint64_t streams_refused{0};
 };
 
 // The sender of a record stream. It sends the live records of a compaction group from a list of

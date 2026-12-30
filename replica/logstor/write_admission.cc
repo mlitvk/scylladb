@@ -157,6 +157,13 @@ bool write_admission::pool_critical() const noexcept {
     return _tablet_migration.above(live_bytes) || _disk_space.above(live_bytes);
 }
 
+std::optional<std::string> write_admission::tablet_refusal() const {
+    if (!pool_critical()) {
+        return std::nullopt;
+    }
+    return fmt::format("logstor store at {:.0f}% of its space", _segment_manager.space_utilization() * 100);
+}
+
 void write_admission::note_space_rejected() noexcept {
     ++_writes_rejected_space;
     if (_disk_space.set_warned()) {

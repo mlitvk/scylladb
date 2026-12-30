@@ -11,6 +11,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
+#include <string>
 #include <seastar/core/shared_future.hh>
 #include <seastar/core/file.hh>
 #include <seastar/core/rwlock.hh>
@@ -248,7 +250,12 @@ public:
     // waits for it.
     // Fails with gate_closed_exception after stop() starts.
     // Waits while max_record_stream_sinks sinks are open.
-    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id, utils::phased_barrier::operation table_stream);
+    // `refusal` returns the reason when the shard must not take streamed records, and std::nullopt
+    // when the shard takes them. With a reason, the function fails with
+    // critical_disk_utilization_exception, whose text has the reason, and so does an open sink at
+    // its next segment write. When `refusal` is empty, no stream is refused.
+    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id, utils::phased_barrier::operation table_stream,
+            noncopyable_function<std::optional<std::string>()> refusal = {});
 
 private:
     // The tests reach the functions below through segment_manager_test_access.

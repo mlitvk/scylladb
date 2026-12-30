@@ -33,6 +33,7 @@
 #include <seastar/testing/on_internal_error.hh>
 #include <seastar/testing/thread_test_case.hh>
 
+#include "replica/exceptions.hh"
 #include "replica/logstor/index.hh"
 #include "replica/logstor/logstor.hh"
 #include "replica/logstor/ondisk.hh"
@@ -49,6 +50,7 @@
 #include "test/lib/mutation_assertions.hh"
 #include "test/lib/tmpdir.hh"
 #include "utils/phased_barrier.hh"
+#include "utils/updateable_value.hh"
 
 using namespace replica::logstor;
 using namespace tests::logstor;
@@ -223,8 +225,12 @@ struct logstor_env {
 
     // `configure` changes the segment manager config of make_test_logstor_config().
     explicit logstor_env(noncopyable_function<void(segment_manager_config&)> configure = {})
+        : logstor_env(logstor_params{}, std::move(configure)) {
+    }
+
+    explicit logstor_env(logstor_params params, noncopyable_function<void(segment_manager_config&)> configure = {})
         : ls([&] {
-            auto cfg = make_test_logstor_config(dir.path());
+            auto cfg = make_test_logstor_config(dir.path(), std::move(params));
             if (configure) {
                 configure(cfg.segment_manager_cfg);
             }
@@ -1258,6 +1264,53 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_failed_close_releases_the_sink
     high.close_gates().get();
     for (const auto& r : records) {
         BOOST_REQUIRE(!lookup_location(low.logstor_index(), index_key_of(schema, r), *schema));
+    }
+}
+
+// The store refuses a new sink and the next segment of an open sink while the pool is critical.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_refuses_when_the_pool_is_critical) {
+    auto schema = make_schema();
+    utils::updateable_value_source<double> migration_level(1);
+    logstor_env env(logstor_params{
+        .tablet_migration_disk_utilization_level = utils::updateable_value<double>(migration_level),
+    });
+    test_logstor_group group(schema, env.ls);
+    auto compaction_guard = env.ls.get_compaction_manager().disable_compaction(group).get();
+    env.catalog.add(group);
+
+    const auto records = make_records(150, 2000);
+    const auto starts = segment_starts(schema, records);
+    BOOST_REQUIRE_GE(starts.size(), 3);
+    // The records of the first segment and the first record of the second one: the sink writes the
+    // first segment and keeps the record in its buffer.
+    const size_t before_level_change = starts[1] + 1;
+    auto first = make_chunks(schema, std::span(records).first(before_level_change), 7);
+    auto rest = make_chunks(schema, std::span(records).subspan(before_level_change), 7);
+
+    const auto refused_before = segment_manager_metric("streams_refused");
+    auto sink = env.ls.make_record_stream_sink(schema->id(), {}).get();
+    sink->put(first).get();
+    BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
+
+    // The live records of the first segment are above this level.
+    migration_level.set(0.000001);
+    auto names_the_space = [] (const replica::critical_disk_utilization_exception& e) {
+        return std::string_view(e.what()).contains("rejected streamed logstor records: logstor store at");
+    };
+    BOOST_REQUIRE_EXCEPTION(sink->put(rest).get(), replica::critical_disk_utilization_exception, names_the_space);
+    sink->abort().get();
+    sink.reset();
+    BOOST_REQUIRE_EXCEPTION(env.ls.make_record_stream_sink(schema->id(), {}).get(), replica::critical_disk_utilization_exception, names_the_space);
+    BOOST_REQUIRE_EQUAL(segment_manager_metric("streams_refused") - refused_before, 2);
+    group.close_gates().get();
+
+    BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
+    for (size_t i = 0; i < records.size(); ++i) {
+        if (i < starts[1]) {
+            require_reads_back(env.ls, schema, group.logstor_index(), records[i]);
+        } else {
+            BOOST_REQUIRE(!lookup_location(group.logstor_index(), index_key_of(schema, records[i]), *schema));
+        }
     }
 }
 

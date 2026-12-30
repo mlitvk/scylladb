@@ -11,6 +11,8 @@
 #include <exception>
 #include <expected>
 #include <limits>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <seastar/util/noncopyable_function.hh>
 #include "mutation/timestamp.hh"
@@ -147,6 +149,10 @@ public:
     // stops taking tablets before it rejects writes. The function also checks the space level,
     // because an operator can set the two levels in the other order.
     bool pool_critical() const noexcept;
+
+    // Returns std::nullopt when pool_critical() is false. Otherwise returns the reason for the
+    // refusal of a tablet, as a clause for an error text.
+    std::optional<std::string> tablet_refusal() const;
 
     uint64_t writes_rejected_space() const noexcept {
         return _writes_rejected_space;
