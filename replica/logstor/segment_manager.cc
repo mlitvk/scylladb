@@ -1125,6 +1125,8 @@ future<> segment_manager_impl::stop() {
 
     // The stop of the pool frees the segments that the pool holds, so the invalidator stops after
     // the pool. An invalidation writes to a file, so the invalidator stops before the file manager.
+    // The segments that remain in its queue keep a valid first chunk, and the next recovery gives
+    // them to the invalidator again.
     logstor_logger.debug("Stopping segment invalidator");
     co_await _invalidator.stop();
 
@@ -1442,7 +1444,7 @@ future<> segment_manager_impl::invalidate_freed_segment(log_segment_id segment_i
         throw std::runtime_error("segment invalidation failed by injection");
     });
     logstor_logger.trace("Invalidate {}", segment_id);
-    // A freed segment was opened for writes, so its file is allocated.
+    // The segment was opened for writes or found by recovery, so its file is allocated.
     co_await zero_first_block(segment_id);
 }
 
@@ -2229,6 +2231,7 @@ private:
     future<> place_found_segments();
     future<> trim_column_mappings();
     future<> retire_unused_files();
+    future<> invalidate_retired_segments();
     void resume_segment_sequence();
 };
 
@@ -2240,6 +2243,7 @@ future<recovery_summary> segment_manager_impl::recovery::run() {
     co_await place_found_segments();
     co_await trim_column_mappings();
     co_await retire_unused_files();
+    co_await invalidate_retired_segments();
     resume_segment_sequence();
     co_await _files.finish();
 
@@ -2292,9 +2296,14 @@ future<> segment_manager_impl::recovery::index_found_segments() {
 }
 
 // Gives each used full segment back to its compaction group, lists the used segments whose records
-// start() must separate, and puts the free segments below the configured count on the free list. A
-// free segment at or above that count is in a file that an earlier, larger configuration made, and
-// is not used again.
+// start() must separate, and gives the free segments below the configured count to the segment
+// invalidator. A free segment at or above that count is in a file that an earlier, larger
+// configuration made, and is not used again.
+//
+// A free segment with a valid first chunk holds records that a scan finds, for example the
+// records that lost to a newer record. The invalidator makes its first chunk not valid before the
+// segment goes to the free list, as for a segment that is freed after the start. A free segment
+// whose first chunk is not valid goes to the free list here.
 //
 // The scan started every found segment empty, and the indexes charge a segment for each entry that
 // points into it, so a segment is used exactly when it holds records. The placement reads nothing,
@@ -2304,10 +2313,11 @@ future<> segment_manager_impl::recovery::place_found_segments() {
         co_await coroutine::maybe_yield();
         log_segment_id seg_id(seg_idx);
         if (_sm.get_segment_descriptor(seg_id).record_count == 0) {
-            if (_sm._allocator.free(seg_id)) {
-                _summary.free_segments++;
-            } else {
+            if (_sm._allocator.is_retired(seg_id)) {
                 _summary.retired_segments++;
+            } else {
+                _sm._invalidator.submit(seg_id, _first_chunk_headers[seg_idx] ? first_chunk::can_be_valid : first_chunk::not_valid);
+                _summary.free_segments++;
             }
             continue;
         }
@@ -2365,6 +2375,20 @@ future<> segment_manager_impl::recovery::trim_column_mappings() {
 // segment.
 future<> segment_manager_impl::recovery::retire_unused_files() {
     co_await _files.retire_unused_files(_used_file_count);
+}
+
+// Gives the retired segments without a record of an index, in the files that recovery keeps, to
+// the segment invalidator when their first chunk is valid. A file that retire_unused_files()
+// removed needs no invalidation of its segments, because a scan does not read a file that is gone.
+future<> segment_manager_impl::recovery::invalidate_retired_segments() {
+    const uint64_t kept_segment_count = _sm._file_mgr.allocated_file_count() * _sm._geometry.segments_per_file();
+    for (uint64_t seg_idx = _sm._geometry.segment_count(); seg_idx < kept_segment_count; ++seg_idx) {
+        co_await coroutine::maybe_yield();
+        const log_segment_id seg_id(seg_idx);
+        if (_sm.get_segment_descriptor(seg_id).record_count == 0 && _first_chunk_headers[seg_idx]) {
+            _sm._invalidator.submit(seg_id, first_chunk::can_be_valid);
+        }
+    }
 }
 
 // New segments get sequences above every sequence on disk.

@@ -93,8 +93,9 @@ struct recovery_summary {
     // The segments that hold a record of an index. Recovery gives them back to their compaction
     // groups.
     uint64_t used_segments{0};
-    // The segments that recovery puts on the free list: the found segments below the configured
-    // count that hold no record of an index.
+    // The segments that recovery frees: the found segments below the configured count that hold no
+    // record of an index. The ones with a valid first chunk become free segments after start(),
+    // when the segment invalidator made their first chunk not valid.
     uint64_t free_segments{0};
     // The found segments at or above the configured count that hold no record of an index. Recovery
     // does not use them again.

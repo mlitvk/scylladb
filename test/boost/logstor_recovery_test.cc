@@ -655,7 +655,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_continues_the_segment_sequence) {
 
 // With a smaller configuration, recovery removes the files above the configured count that hold no
 // used segment, from the end, and keeps the others. A segment above the configured count never goes
-// on the free list.
+// on the free list, and is invalidated when its file is kept.
 SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_with_a_smaller_configuration) {
     constexpr size_t segment_size = 128 * 1024;
     // The pool keeps segments back for compaction, so the store needs room for the test's segments
@@ -695,19 +695,25 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_with_a_smaller_configuration) {
         test_logstor_group group(schema, ls);
         store.catalog().add(group);
         const auto summary = ls.do_recovery().get();
+        const auto available_segments = segment_manager_metric("free_segments");
         ls.start().get();
         require_value(ls, group.logstor_index(), last);
         const auto& sm = ls.get_segment_manager();
-        return std::tuple(summary, sm.get_usage().disk_usage,
-                on_disk(sm.get_segment_file_path(log_segment_id(2 * segments_per_file))),
-                on_disk(sm.get_segment_file_path(log_segment_id(3 * segments_per_file))));
+        // The first segment of file 2 is a retired segment that holds a dead record.
+        const log_segment_id retired_segment_id(2 * segments_per_file);
+        const bool file2_on_disk = on_disk(sm.get_segment_file_path(retired_segment_id));
+        wait_for_invalidations();
+        const bool retired_first_chunk_is_valid = file2_on_disk && has_valid_first_chunk_header(ls, retired_segment_id);
+        return std::tuple(summary, sm.get_usage().disk_usage, file2_on_disk,
+                on_disk(sm.get_segment_file_path(log_segment_id(3 * segments_per_file))),
+                available_segments, retired_first_chunk_is_valid);
     };
 
     {
         // Files 2 and 3 hold no used segment.
         tmpdir dir;
         const auto last = write_versions(dir, 2);
-        const auto [summary, disk_usage, file2_on_disk, file3_on_disk] = recover_smaller(dir, last);
+        const auto [summary, disk_usage, file2_on_disk, file3_on_disk, available_segments, retired_first_chunk_is_valid] = recover_smaller(dir, last);
         BOOST_REQUIRE_EQUAL(summary.found_segments, 4 * segments_per_file);
         BOOST_REQUIRE_EQUAL(summary.used_segments, 1u);
         BOOST_REQUIRE_EQUAL(summary.free_segments, 2 * segments_per_file - 1);
@@ -715,13 +721,14 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_with_a_smaller_configuration) {
         BOOST_REQUIRE_EQUAL(disk_usage, smaller.disk_size);
         BOOST_REQUIRE(!file2_on_disk);
         BOOST_REQUIRE(!file3_on_disk);
+        BOOST_REQUIRE_EQUAL(available_segments, summary.free_segments);
     }
     {
         // The full segment with the live record is in file 3, so no file is removed. All the segments
         // below the configured count are free, and the unused ones above it are retired.
         tmpdir dir;
         const auto last = write_versions(dir, 3 * segments_per_file);
-        const auto [summary, disk_usage, file2_on_disk, file3_on_disk] = recover_smaller(dir, last);
+        const auto [summary, disk_usage, file2_on_disk, file3_on_disk, available_segments, retired_first_chunk_is_valid] = recover_smaller(dir, last);
         BOOST_REQUIRE_EQUAL(summary.found_segments, 4 * segments_per_file);
         BOOST_REQUIRE_EQUAL(summary.used_segments, 1u);
         BOOST_REQUIRE_EQUAL(summary.free_segments, 2 * segments_per_file);
@@ -729,6 +736,75 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_with_a_smaller_configuration) {
         BOOST_REQUIRE_EQUAL(disk_usage, larger.disk_size);
         BOOST_REQUIRE(file2_on_disk);
         BOOST_REQUIRE(file3_on_disk);
+        // The retired segments that wait for their invalidation are not available segments, and
+        // the invalidator makes their first chunk not valid.
+        BOOST_REQUIRE_EQUAL(available_segments, summary.free_segments);
+        BOOST_REQUIRE(!retired_first_chunk_is_valid);
+    }
+}
+
+// Checks that recovery gives a segment without live records whose first chunk is valid to the
+// segment invalidator and counts it as available, that the start makes its first chunk not valid,
+// and that the next recovery finds no such segment.
+SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_invalidates_a_free_segment_with_a_valid_first_chunk) {
+    auto schema = make_kv_schema("cf");
+    tmpdir dir;
+    const auto m = make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1));
+    const auto m1 = make_kv_mutation(schema, "pk1", "v1", api::timestamp_type(1));
+
+    // The records go to two chunks of a mixed segment and then to a full segment, and the stop
+    // leaves the mixed segment with its copies of the records.
+    log_segment_id mixed_segment_id;
+    {
+        test_store store(dir);
+        auto& ls = store.ls();
+        ls.do_recovery().get();
+        ls.start().get();
+        auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+        test_logstor_group group(schema, ls);
+        write_to_mixed_segment(ls, group, m);
+        write_to_mixed_segment(ls, group, m1);
+        mixed_segment_id = lookup_location(group.logstor_index(), primary_index_key(m.decorated_key()), *schema).value().segment;
+        BOOST_REQUIRE(lookup_location(group.logstor_index(), primary_index_key(m1.decorated_key()), *schema).value().segment == mixed_segment_id);
+        group.flush_separator().get();
+        BOOST_REQUIRE(!segment_ids(ls, group).contains(mixed_segment_id));
+    }
+
+    {
+        test_store store(dir);
+        auto& ls = store.ls();
+        auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+        test_logstor_group group(schema, ls);
+        store.catalog().add(group);
+        const auto summary = ls.do_recovery().get();
+        BOOST_REQUIRE_EQUAL(summary.used_segments, 1u);
+        BOOST_REQUIRE_EQUAL(segment_manager_metric("invalidation_queue_size"), 1u);
+        BOOST_REQUIRE_EQUAL(segment_manager_metric("free_segments"), summary.free_segments);
+        BOOST_REQUIRE(has_valid_first_chunk_header(ls, mixed_segment_id));
+        // A scan finds the two records in the mixed segment and in the full segment.
+        BOOST_REQUIRE_EQUAL(scanned_record_count(ls), 4u);
+
+        ls.start().get();
+        wait_for_invalidations();
+        BOOST_REQUIRE(!has_valid_first_chunk_header(ls, mixed_segment_id));
+        BOOST_REQUIRE_EQUAL(scanned_record_count(ls), 2u);
+        require_value(ls, group.logstor_index(), m);
+        require_value(ls, group.logstor_index(), m1);
+        null_space_accounting accounting;
+        require_equal_indexes(group.logstor_index(), *rebuild_index_from_disk(ls, schema, accounting));
+    }
+
+    {
+        test_store store(dir);
+        auto& ls = store.ls();
+        auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+        test_logstor_group group(schema, ls);
+        store.catalog().add(group);
+        const auto summary = ls.do_recovery().get();
+        BOOST_REQUIRE_EQUAL(summary.used_segments, 1u);
+        BOOST_REQUIRE_EQUAL(segment_manager_metric("invalidation_queue_size"), 0u);
+        ls.start().get();
+        require_value(ls, group.logstor_index(), m);
     }
 }
 

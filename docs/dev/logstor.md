@@ -100,6 +100,7 @@ To compare the two records, the write reads the stored record from the disk. Two
 4. A segment in the queue counts as an available segment, because it becomes free with no other work. A write that needs the segment waits for its invalidation.
 5. An invalidation that fails is repeated after a delay until it succeeds. The `invalidation_queue_size` metric gives the segments in the queue, and the `segment_invalidation_failures` metric counts the failed attempts.
 6. When the data of a compaction group is removed, for example at a tablet cleanup, the segment manager zeroes the first block of each segment of the group itself, because the records must be gone from the disk before the removal completes. These segments go to the free list with no wait in the queue.
+7. Recovery gives each segment without live records whose first chunk is valid to the segment invalidator, and puts the other segments without live records on the free list. Such a segment is for example a segment that was in the queue when the node stopped, or a mixed segment whose records are all in full segments. The stop of a node does not wait for the queue.
 
 **Automatic compaction:**
 1. A segment is a candidate when its utilization (live record bytes / segment size) is at most the utilization threshold, `logstor_compaction_utilization_threshold` (default 0.5).
