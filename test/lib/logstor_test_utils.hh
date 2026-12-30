@@ -147,6 +147,8 @@ struct logstor_params {
     // the level is a fraction of, and a value of an updateable_value_source, to change the level.
     size_t available_memory = 0;
     utils::updateable_value<double> critical_memory_utilization_level{1.0};
+    // At the tablet migration level of 1, the pool is critical only above the space level.
+    utils::updateable_value<double> tablet_migration_disk_utilization_level{1.0};
 };
 
 inline replica::logstor::logstor_config make_test_logstor_config(const std::filesystem::path& base_dir, logstor_params params = {}) {
@@ -171,6 +173,7 @@ inline replica::logstor::logstor_config make_test_logstor_config(const std::file
         .critical_disk_utilization_level = params.critical_disk_utilization_level,
         .available_memory = params.available_memory,
         .critical_memory_utilization_level = params.critical_memory_utilization_level,
+        .tablet_migration_disk_utilization_level = params.tablet_migration_disk_utilization_level,
     };
 }
 

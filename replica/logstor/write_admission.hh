@@ -21,12 +21,12 @@ namespace replica::logstor {
 
 struct primary_index_key;
 
-// Holds one critical level of a shard, which gives a limit as a fraction of a capacity, and the
+// Holds one utilization level of a shard, which gives a limit as a fraction of a capacity, and the
 // state of the warning that the shard logs when it rejects writes for the level. The owner of the
 // level compares a usage of its own with the limit.
 class utilization_level {
 public:
-    // `name` names the level in the log lines, as in "the critical disk utilization level".
+    // `name` names the level in the log lines, for example "critical disk utilization level".
     // `capacity` is the size that the level is a fraction of.
     // A `level` that is not in (0, 1] at start leaves `default_level` in effect, as a live update
     // to such a level leaves the level before it in effect.
@@ -86,8 +86,9 @@ private:
 };
 
 // Admits or rejects each write of a shard before the write takes room in a buffer, for two critical
-// levels. A logstor holds one write admission, which refers to its segment manager.
-// The two levels limit these usages:
+// levels, and tells when the shard must not take a tablet that migrates into it. A logstor holds one
+// write admission, which refers to its segment manager.
+// The two critical levels limit these usages:
 // - The space level keeps the padded live record bytes under the fraction of the usable capacity
 //   that logstor_critical_disk_utilization_level gives. Above it, the shard rejects each write
 //   whose index insert adds to the live records.
@@ -98,6 +99,7 @@ private:
 // The space level counts the frames of the admitted writes until their index insert. The memory
 // level compares the usage that update_memory_usage() gave last with its limit, so the logstor
 // memory can pass the limit by the index entries that the writes add between two updates.
+// A third level, the tablet migration level, does not affect the writes, see pool_critical().
 class write_admission {
 public:
     // Counts the padded frame of an admitted write in the pending bytes until it is destroyed.
@@ -116,7 +118,8 @@ public:
 
     // `available_memory` is the memory of the shard, which `memory_level` is a fraction of.
     write_admission(const segment_manager& segment_manager, utils::updateable_value<double> space_level,
-            size_t available_memory, utils::updateable_value<double> memory_level);
+            size_t available_memory, utils::updateable_value<double> memory_level,
+            utils::updateable_value<double> tablet_migration_level);
 
     write_admission(const write_admission&) = delete;
     write_admission& operator=(const write_admission&) = delete;
@@ -137,6 +140,14 @@ public:
     std::expected<pending_frame, std::exception_ptr> admit(const primary_index& index, const primary_index_key& key,
             api::timestamp_type ts, size_t padded_size);
 
+    // Returns true when the padded live record bytes are above the limit of the tablet migration
+    // level or of the space level. The shard must then not take a tablet that migrates into it.
+    // The tablet migration level, logstor_tablet_migration_disk_utilization_level, is a fraction of
+    // the usable capacity, as the space level is. It is normally the lower one, so that the shard
+    // stops taking tablets before it rejects writes. The function also checks the space level,
+    // because an operator can set the two levels in the other order.
+    bool pool_critical() const noexcept;
+
     uint64_t writes_rejected_space() const noexcept {
         return _writes_rejected_space;
     }
@@ -154,6 +165,8 @@ private:
     utilization_level _disk_space;
     // The memory level, a fraction of the shard memory.
     utilization_level _memory;
+    // The tablet migration level, a fraction of the usable capacity.
+    utilization_level _tablet_migration;
     // The padded frame sizes of the writes that passed the check and are not in the index yet, the
     // writes over the limit that add nothing to the live records included. The padded live record
     // bytes do not count these frames, so without them many writes in flight could pass the check

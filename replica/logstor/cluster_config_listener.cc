@@ -26,6 +26,7 @@ cluster_config_listener::cluster_config_listener(db::cluster_config_manager& ccm
     };
     listen(option_name::logstor_critical_disk_utilization_level, options.critical_disk_utilization_level);
     listen(option_name::logstor_critical_memory_utilization_level, options.critical_memory_utilization_level);
+    listen(option_name::logstor_tablet_migration_disk_utilization_level, options.tablet_migration_disk_utilization_level);
 }
 
 seastar::future<> cluster_config_listener::stop() {

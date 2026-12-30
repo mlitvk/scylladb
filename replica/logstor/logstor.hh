@@ -52,6 +52,10 @@ struct logstor_config {
     // key that the index does not have fails with critical_disk_utilization_exception. The value
     // must be in (0, 1], and 1 disables the check.
     utils::updateable_value<double> critical_memory_utilization_level{1.0};
+    // The fraction of segment_manager::usable_capacity() that the live records may take while the
+    // shard takes the tablets that migrate into it, see write_admission::pool_critical(). The value
+    // must be in (0, 1], and 1 leaves only `critical_disk_utilization_level`.
+    utils::updateable_value<double> tablet_migration_disk_utilization_level{1.0};
 };
 
 // Thrown when the record found at the indexed location holds a different key than the one that was looked up.
@@ -108,6 +112,10 @@ public:
     // The total is get_memory_usage() and the memory of the primary indexes. Each table owns its
     // index, so the database computes the total over its tables and updates it here.
     void update_total_memory_usage(size_t total) noexcept;
+
+    // Returns true when the shard must not take a tablet that migrates into it, see
+    // write_admission::pool_critical().
+    bool refuses_tablets() const noexcept;
 
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;

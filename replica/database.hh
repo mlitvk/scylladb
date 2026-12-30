@@ -2362,6 +2362,9 @@ public:
     uint64_t get_logstor_disk_space_used() const;
     // Space the logstor files of this shard take from the filesystem. Zero when logstor is unused.
     uint64_t logstor_space_on_disk() const;
+    // Returns true when the logstor store of this shard is too full to take a tablet that migrates
+    // into it, see logstor::refuses_tablets(). Returns false when logstor is not in use.
+    bool logstor_refuses_tablets() const;
 
     // Space the storage of this shard takes on disk, which is what a node reports as its load: the
     // sstables of all its tables plus the logstor segments holding their data. Slightly more than

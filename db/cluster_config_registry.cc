@@ -252,7 +252,7 @@ constexpr std::array registry_options = {
         .default_value = int64_t(64),
         .valid_range = integer_range{.min = 32, .max = 1024 * 1024},
     },
-    // The two logstor levels are settings of a node, so that a datacenter, a rack or a node with other
+    // The logstor levels are settings of a node, so that a datacenter, a rack or a node with other
     // hardware can have a level of its own.
     option{
         .name = option_name::logstor_critical_disk_utilization_level,
@@ -268,6 +268,14 @@ constexpr std::array registry_options = {
                 "logstor tables. Deletes and overwrites of existing keys are still accepted. 1 disables the check",
         .scopes = node_oriented_scopes,
         .default_value = replica::logstor::default_critical_memory_utilization_level,
+        .valid_range = floating_point_range::make({0, false}, {1}),
+    },
+    option{
+        .name = option_name::logstor_tablet_migration_disk_utilization_level,
+        .description = "The fraction of a shard's usable logstor disk space above which the shard refuses logstor tablets that migrate into it. A shard "
+                "above logstor_critical_disk_utilization_level also refuses them, so keep this level below that one. 1 leaves only that level",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_tablet_migration_disk_utilization_level,
         .valid_range = floating_point_range::make({0, false}, {1}),
     },
     // A callback sets it in the sstables managers of each shard. A writer of a Parquet Data

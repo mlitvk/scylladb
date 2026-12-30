@@ -495,6 +495,7 @@ SEASTAR_TEST_CASE(test_logstor_levels_are_node_oriented_fractions) {
         const std::pair<std::string_view, double> levels[] = {
             {db::cluster_config_registry::option_name::logstor_critical_disk_utilization_level, replica::logstor::default_critical_disk_utilization_level},
             {db::cluster_config_registry::option_name::logstor_critical_memory_utilization_level, replica::logstor::default_critical_memory_utilization_level},
+            {db::cluster_config_registry::option_name::logstor_tablet_migration_disk_utilization_level, replica::logstor::default_tablet_migration_disk_utilization_level},
         };
         e.execute_cql("CREATE KEYSPACE ks_cfg WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1}").get();
 
