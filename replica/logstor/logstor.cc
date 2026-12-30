@@ -69,7 +69,8 @@ logstor::logstor(logstor_config config, ::cache_tracker& shared_cache_tracker, t
     , _cache_tracker(shared_cache_tracker)
     , _admission(_segment_manager, std::move(config.critical_disk_utilization_level),
             config.available_memory, std::move(config.critical_memory_utilization_level),
-            std::move(config.tablet_migration_disk_utilization_level)) {
+            std::move(config.tablet_migration_disk_utilization_level),
+            std::move(config.tablet_migration_memory_utilization_level)) {
 
     namespace sm = seastar::metrics;
 
@@ -138,7 +139,7 @@ void logstor::update_total_memory_usage(size_t total) noexcept {
 }
 
 bool logstor::refuses_tablets() const noexcept {
-    return _admission.pool_critical();
+    return _admission.refuses_tablets();
 }
 
 future<std::unique_ptr<record_stream_sink>> logstor::make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream) {
@@ -146,6 +147,8 @@ future<std::unique_ptr<record_stream_sink>> logstor::make_record_stream_sink(tab
     // not the free segments, because compaction can reclaim the dead records and not the live ones.
     // The records of a segment count in the live records when the segment is written, so each open
     // sink writes at most one segment above the level.
+    // A streamed tablet also adds index entries, which nothing evicts. For the memory, the check
+    // reads the value of the last update_total_memory_usage().
     return _segment_manager.make_record_stream_sink(table, std::move(table_stream), [this] { return _admission.tablet_refusal(); });
 }
 

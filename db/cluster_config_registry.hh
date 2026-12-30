@@ -83,6 +83,7 @@ inline constexpr std::string_view auto_repair_threshold_min_size_in_bytes = "aut
 inline constexpr std::string_view logstor_critical_disk_utilization_level = "logstor_critical_disk_utilization_level";
 inline constexpr std::string_view logstor_critical_memory_utilization_level = "logstor_critical_memory_utilization_level";
 inline constexpr std::string_view logstor_tablet_migration_disk_utilization_level = "logstor_tablet_migration_disk_utilization_level";
+inline constexpr std::string_view logstor_tablet_migration_memory_utilization_level = "logstor_tablet_migration_memory_utilization_level";
 inline constexpr std::string_view sstable_data_format = "sstable_data_format";
 inline constexpr std::string_view parquet_row_group_size_in_kb = "parquet_row_group_size_in_kb";
 inline constexpr std::string_view parquet_page_set_size_in_kb = "parquet_page_set_size_in_kb";

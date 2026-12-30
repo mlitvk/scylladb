@@ -426,6 +426,14 @@ Available options
        ``logstor_critical_disk_utilization_level`` also refuses tablets, so keep this level below
        that one to make a shard stop taking tablets before it rejects writes. Range: greater than
        0, at most 1; ``1`` leaves only the other level. Default: ``0.85``.
+   * - ``logstor_tablet_migration_memory_utilization_level``
+     - float
+     - ``CLUSTER``, ``DATACENTER``, ``RACK``, ``NODE``
+     - The fraction of a shard's memory that logstor, mostly its index, can use before the shard
+       refuses logstor tablets that migrate into it. User writes are not affected. A shard above
+       ``logstor_critical_memory_utilization_level`` also refuses tablets, so keep this level below
+       that one to make a shard stop taking tablets before it rejects writes that add keys. Range:
+       greater than 0, at most 1; ``1`` leaves only the other level. Default: ``0.5``.
    * - ``sstable_data_format``
      - text
      - ``CLUSTER``, ``KEYSPACE``, ``TABLE``

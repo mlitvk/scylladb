@@ -278,6 +278,15 @@ constexpr std::array registry_options = {
         .default_value = replica::logstor::default_tablet_migration_disk_utilization_level,
         .valid_range = floating_point_range::make({0, false}, {1}),
     },
+    option{
+        .name = option_name::logstor_tablet_migration_memory_utilization_level,
+        .description = "The fraction of a shard's memory that logstor, mostly its index, can use before the shard refuses logstor tablets that "
+                "migrate into it. A shard above logstor_critical_memory_utilization_level also refuses them, so keep this level below that one. "
+                "1 leaves only that level",
+        .scopes = node_oriented_scopes,
+        .default_value = replica::logstor::default_tablet_migration_memory_utilization_level,
+        .valid_range = floating_point_range::make({0, false}, {1}),
+    },
     // A callback sets it in the sstables managers of each shard. A writer of a Parquet Data
     // file reads the budget at each page set boundary.
     option{

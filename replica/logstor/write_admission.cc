@@ -88,13 +88,16 @@ write_admission::pending_frame::~pending_frame() {
 
 write_admission::write_admission(const segment_manager& segment_manager, utils::updateable_value<double> space_level,
         size_t available_memory, utils::updateable_value<double> memory_level,
-        utils::updateable_value<double> tablet_migration_level)
+        utils::updateable_value<double> tablet_migration_disk_level,
+        utils::updateable_value<double> tablet_migration_memory_level)
         : _segment_manager(segment_manager)
         , _disk_space("critical disk utilization level", segment_manager.usable_capacity(), default_critical_disk_utilization_level, std::move(space_level))
         , _memory("critical memory utilization level", available_memory, default_critical_memory_utilization_level, std::move(memory_level),
                 [this] { log_memory_level_crossing(); })
-        , _tablet_migration("tablet migration disk utilization level", segment_manager.usable_capacity(),
-                default_tablet_migration_disk_utilization_level, std::move(tablet_migration_level)) {
+        , _tablet_migration_disk("tablet migration disk utilization level", segment_manager.usable_capacity(),
+                default_tablet_migration_disk_utilization_level, std::move(tablet_migration_disk_level))
+        , _tablet_migration_memory("tablet migration memory utilization level", available_memory,
+                default_tablet_migration_memory_utilization_level, std::move(tablet_migration_memory_level)) {
 }
 
 void write_admission::after_recovery() noexcept {
@@ -152,16 +155,31 @@ std::expected<write_admission::pending_frame, std::exception_ptr> write_admissio
     return pending_frame(*this, padded_size);
 }
 
-bool write_admission::pool_critical() const noexcept {
-    const uint64_t live_bytes = _segment_manager.live_padded_record_bytes();
-    return _tablet_migration.above(live_bytes) || _disk_space.above(live_bytes);
+bool write_admission::refuses_tablets() const noexcept {
+    return memory_critical() || pool_critical();
 }
 
 std::optional<std::string> write_admission::tablet_refusal() const {
-    if (!pool_critical()) {
-        return std::nullopt;
+    // The memory decides first, as in admit().
+    if (memory_critical()) {
+        return fmt::format("logstor memory at {:.0f}% of the shard memory", 100.0 * _memory_usage / _memory.capacity());
     }
-    return fmt::format("logstor store at {:.0f}% of its space", _segment_manager.space_utilization() * 100);
+    if (pool_critical()) {
+        return fmt::format("logstor store at {:.0f}% of its space", _segment_manager.space_utilization() * 100);
+    }
+    return std::nullopt;
+}
+
+// Each of the two functions below also checks the critical level of its resource, because an
+// operator can set the tablet migration level above the critical level, and a shard that rejects
+// writes must not take a tablet.
+bool write_admission::pool_critical() const noexcept {
+    const uint64_t live_bytes = _segment_manager.live_padded_record_bytes();
+    return _tablet_migration_disk.above(live_bytes) || _disk_space.above(live_bytes);
+}
+
+bool write_admission::memory_critical() const noexcept {
+    return _tablet_migration_memory.above(_memory_usage) || _memory.above(_memory_usage);
 }
 
 void write_admission::note_space_rejected() noexcept {

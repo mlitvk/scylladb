@@ -42,4 +42,10 @@ inline constexpr double default_critical_memory_utilization_level = 0.6;
 // writes. A shard uses this level until cluster config gives it the level of its node.
 inline constexpr double default_tablet_migration_disk_utilization_level = 0.85;
 
+// The default of the logstor_tablet_migration_memory_utilization_level option. It is below
+// default_critical_memory_utilization_level, so that a shard stops taking tablets before it rejects
+// the writes of new keys. A shard uses this level until cluster config gives it the level of its
+// node.
+inline constexpr double default_tablet_migration_memory_utilization_level = 0.5;
+
 } // namespace replica::logstor

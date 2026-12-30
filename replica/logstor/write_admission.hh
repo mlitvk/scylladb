@@ -101,7 +101,8 @@ private:
 // The space level counts the frames of the admitted writes until their index insert. The memory
 // level compares the usage that update_memory_usage() gave last with its limit, so the logstor
 // memory can pass the limit by the index entries that the writes add between two updates.
-// A third level, the tablet migration level, does not affect the writes, see pool_critical().
+// The tablet migration levels are two more levels, one for the space and one for the memory. They
+// do not affect the writes, see refuses_tablets().
 class write_admission {
 public:
     // Counts the padded frame of an admitted write in the pending bytes until it is destroyed.
@@ -118,10 +119,12 @@ public:
         ~pending_frame();
     };
 
-    // `available_memory` is the memory of the shard, which `memory_level` is a fraction of.
+    // `available_memory` is the memory of the shard, which `memory_level` and
+    // `tablet_migration_memory_level` are fractions of.
     write_admission(const segment_manager& segment_manager, utils::updateable_value<double> space_level,
             size_t available_memory, utils::updateable_value<double> memory_level,
-            utils::updateable_value<double> tablet_migration_level);
+            utils::updateable_value<double> tablet_migration_disk_level,
+            utils::updateable_value<double> tablet_migration_memory_level);
 
     write_admission(const write_admission&) = delete;
     write_admission& operator=(const write_admission&) = delete;
@@ -142,15 +145,18 @@ public:
     std::expected<pending_frame, std::exception_ptr> admit(const primary_index& index, const primary_index_key& key,
             api::timestamp_type ts, size_t padded_size);
 
-    // Returns true when the padded live record bytes are above the limit of the tablet migration
-    // level or of the space level. The shard must then not take a tablet that migrates into it.
-    // The tablet migration level, logstor_tablet_migration_disk_utilization_level, is a fraction of
-    // the usable capacity, as the space level is. It is normally the lower one, so that the shard
-    // stops taking tablets before it rejects writes. The function also checks the space level,
-    // because an operator can set the two levels in the other order.
-    bool pool_critical() const noexcept;
+    // Returns true when the shard must not take a tablet that migrates into it. The result is true
+    // in each of these cases:
+    // - The padded live record bytes are above the limit of
+    //   logstor_tablet_migration_disk_utilization_level, or of the space level.
+    // - The logstor memory that update_memory_usage() gave last is above the limit of
+    //   logstor_tablet_migration_memory_utilization_level, or of the memory level.
+    // A tablet migration level is a fraction of the same capacity as the critical level of its
+    // resource. It is normally the lower one of the two, so that the shard stops taking tablets
+    // before it rejects writes.
+    bool refuses_tablets() const noexcept;
 
-    // Returns std::nullopt when pool_critical() is false. Otherwise returns the reason for the
+    // Returns std::nullopt when refuses_tablets() is false. Otherwise returns the reason for the
     // refusal of a tablet, as a clause for an error text.
     std::optional<std::string> tablet_refusal() const;
 
@@ -171,8 +177,10 @@ private:
     utilization_level _disk_space;
     // The memory level, a fraction of the shard memory.
     utilization_level _memory;
-    // The tablet migration level, a fraction of the usable capacity.
-    utilization_level _tablet_migration;
+    // The tablet migration level of the space, a fraction of the usable capacity.
+    utilization_level _tablet_migration_disk;
+    // The tablet migration level of the memory, a fraction of the shard memory.
+    utilization_level _tablet_migration_memory;
     // The padded frame sizes of the writes that passed the check and are not in the index yet, the
     // writes over the limit that add nothing to the live records included. The padded live record
     // bytes do not count these frames, so without them many writes in flight could pass the check
@@ -183,6 +191,11 @@ private:
     uint64_t _writes_rejected_space{0};
     uint64_t _writes_admitted_over_space_level{0};
     uint64_t _writes_rejected_memory{0};
+
+    // Returns true when the padded live record bytes are too many for the shard to take a tablet.
+    bool pool_critical() const noexcept;
+    // Returns true when the logstor memory is too large for the shard to take a tablet.
+    bool memory_critical() const noexcept;
 
     // Counts a write that the space level rejects, and logs a warning when the shard starts to
     // reject writes.

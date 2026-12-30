@@ -2748,6 +2748,116 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_keeps_the_default_memory_level_for_a_level
     }
 }
 
+// Returns the parameters of a store whose memory level and tablet migration memory level the test
+// changes through `write_level` and `migration_level`.
+static logstor_params migration_memory_level_params(utils::updateable_value_source<double>& write_level,
+        utils::updateable_value_source<double>& migration_level) {
+    auto params = memory_level_params(write_level);
+    params.tablet_migration_memory_utilization_level = utils::updateable_value<double>(migration_level);
+    return params;
+}
+
+// Checks that a shard whose logstor memory is above the tablet migration memory level refuses
+// tablets, and that this level does not affect the writes.
+SEASTAR_THREAD_TEST_CASE(test_logstor_refuses_tablets_above_the_migration_memory_level) {
+    utils::updateable_value_source<double> write_level(1.0);
+    utils::updateable_value_source<double> migration_level(0.5);
+    space_level_test_store store(1.0, migration_memory_level_params(write_level, migration_level));
+    const size_t limit = memory_level_test_shard_memory / 2;
+
+    store.ls.update_total_memory_usage(limit);
+    BOOST_REQUIRE(!store.ls.refuses_tablets());
+
+    store.ls.update_total_memory_usage(limit + 1);
+    BOOST_REQUIRE(store.ls.refuses_tablets());
+    store.write_new_key().get();
+    BOOST_REQUIRE_EQUAL(read_metric("logstor", "writes_rejected_memory"), 0);
+
+    store.ls.update_total_memory_usage(limit);
+    BOOST_REQUIRE(!store.ls.refuses_tablets());
+}
+
+// Checks that a shard above its memory level refuses tablets also when the tablet migration memory
+// level is higher, so that a shard that rejects new keys does not take tablets.
+SEASTAR_THREAD_TEST_CASE(test_logstor_refuses_tablets_above_the_memory_level) {
+    utils::updateable_value_source<double> write_level(0.5);
+    utils::updateable_value_source<double> migration_level(1.0);
+    space_level_test_store store(1.0, migration_memory_level_params(write_level, migration_level));
+    store.ls.update_total_memory_usage(memory_level_test_shard_memory / 2 + 1);
+
+    for (double level : {1.0, 0.9}) {
+        migration_level.set(level);
+        write_level.set(0.5);
+        BOOST_REQUIRE(store.ls.refuses_tablets());
+        write_level.set(0.6);
+        BOOST_REQUIRE(!store.ls.refuses_tablets());
+    }
+}
+
+// Checks that a live update of the tablet migration memory level takes effect with no new memory
+// usage.
+SEASTAR_THREAD_TEST_CASE(test_logstor_migration_memory_level_applies_a_live_update) {
+    utils::updateable_value_source<double> write_level(1.0);
+    utils::updateable_value_source<double> migration_level(1.0);
+    space_level_test_store store(1.0, migration_memory_level_params(write_level, migration_level));
+
+    store.ls.update_total_memory_usage(memory_level_test_shard_memory * 7 / 10);
+    BOOST_REQUIRE(!store.ls.refuses_tablets());
+    migration_level.set(0.6);
+    BOOST_REQUIRE(store.ls.refuses_tablets());
+    migration_level.set(0.8);
+    BOOST_REQUIRE(!store.ls.refuses_tablets());
+}
+
+// Checks that a tablet migration memory level outside (0, 1] at start leaves the default level in
+// effect.
+SEASTAR_THREAD_TEST_CASE(test_logstor_keeps_the_default_migration_memory_level_for_a_level_outside_the_range_at_start) {
+    for (double bad_level : {0.0, 1.5, std::numeric_limits<double>::quiet_NaN()}) {
+        utils::updateable_value_source<double> write_level(1.0);
+        utils::updateable_value_source<double> migration_level(bad_level);
+        space_level_test_store store(1.0, migration_memory_level_params(write_level, migration_level));
+        const auto limit = static_cast<size_t>(default_tablet_migration_memory_utilization_level * memory_level_test_shard_memory);
+
+        store.ls.update_total_memory_usage(limit);
+        BOOST_REQUIRE(!store.ls.refuses_tablets());
+        store.ls.update_total_memory_usage(limit + 1);
+        BOOST_REQUIRE(store.ls.refuses_tablets());
+    }
+}
+
+// Checks that the database gives the tablet migration memory level of cluster config to the store
+// of each shard.
+SEASTAR_THREAD_TEST_CASE(test_logstor_database_refuses_tablets_above_the_migration_memory_level) {
+    cql_test_config cfg;
+    cfg.db_config->logstor_sparse_files(true);
+    cfg.db_config->experimental_features({db::experimental_features_t::feature::LOGSTOR});
+    cfg.db_config->tablets_mode_for_new_keyspaces(db::tablets_mode_t::mode::enabled);
+    cfg.db_config->logstor_disk_size_in_mb(16);
+    cfg.db_config->logstor_file_size_in_mb(4);
+
+    do_with_cql_env_thread([] (cql_test_env& e) {
+        // Sets the level on each shard, as the listener of cluster config does.
+        auto set_migration_memory_level = [&e] (double level) {
+            e.db().invoke_on_all([level] (replica::database& db) {
+                db.logstor_cluster_options().tablet_migration_memory_utilization_level.set(level);
+            }).get();
+        };
+        auto require_refuses_tablets_on_all_shards = [&e] (bool expected) {
+            e.db().invoke_on_all([expected] (replica::database& db) {
+                BOOST_REQUIRE_EQUAL(db.logstor_refuses_tablets(), expected);
+            }).get();
+        };
+
+        require_refuses_tablets_on_all_shards(false);
+        // The store of each shard takes memory from its start, and the database measured it after
+        // recovery. That memory is above this fraction of the shard memory.
+        set_migration_memory_level(0.000001);
+        require_refuses_tablets_on_all_shards(true);
+        set_migration_memory_level(1);
+        require_refuses_tablets_on_all_shards(false);
+    }, std::move(cfg)).get();
+}
+
 // Checks that a group discarded while the separator still holds unflushed records for it gives up
 // what it was holding: its records are left where they are, and the segments they are in are left
 // allocated. The index still points at them there, so freeing one would let it be reallocated over

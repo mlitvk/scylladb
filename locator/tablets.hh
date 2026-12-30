@@ -557,10 +557,13 @@ struct load_stats {
     // a node that does not support the TABLET_UNREPAIRED_LOAD_STATS cluster feature.
     tablet_unrepaired_load_stats_map tablet_unrepaired_stats;
 
-    // The shards of each host that refuse streamed logstor tablets. A shard refuses them when its
-    // logstor pool is critical, which means that the space utilization of the shard is above
-    // logstor_tablet_migration_disk_utilization_level or above
-    // logstor_critical_disk_utilization_level.
+    // The shards of each host that refuse streamed logstor tablets. A shard refuses them in each of
+    // these cases:
+    // - Its logstor pool is critical, which means that the space utilization of the shard is above
+    //   logstor_tablet_migration_disk_utilization_level or above
+    //   logstor_critical_disk_utilization_level.
+    // - Its logstor memory is above logstor_tablet_migration_memory_utilization_level or above
+    //   logstor_critical_memory_utilization_level.
     // A host that reports is present with an empty vector when none of its shards refuses them.
     // This field is last, as in the IDL, because the deserializer constructs the struct by position.
     std::unordered_map<locator::host_id, std::vector<shard_id>> logstor_shards_refusing_tablets;
