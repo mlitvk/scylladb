@@ -228,7 +228,8 @@ hint for the shard, or fails the write when it cannot reach its consistency leve
 The shard still admits a delete of an existing key above both levels. Deletes bring the shard back
 under the space level, but not under the memory level, because a tombstone keeps its index entry. Only
 a truncate, a drop, or the migration of tablets to other nodes frees index memory. The memory level
-does not limit the keys that tablet migration and recovery add.
+does not limit the keys that recovery adds. The keys that a tablet migration adds have a level of
+their own, see [Tablet migration levels](#tablet-migration-levels).
 
 The space default leaves room for compaction, which frees a segment from `n` segments only when less
 than `1 - 1/n` of them is live. The memory default accounts for the index regions, which hold about a
@@ -239,18 +240,32 @@ The memory default does not protect a very small shard. Each shard has fixed mem
 shrink with the shard, so a shard of 256 MiB can run out of memory before logstor reaches the level.
 Use shards of at least 512 MiB, and set a lower level on small shards.
 
-### Tablet migration level
+### Tablet migration levels
 
-A shard stops taking tablets before it rejects writes. Above
-`logstor_tablet_migration_disk_utilization_level` (0.85 by default), a fraction of the same capacity
-as the space level, the pool of the shard is critical: the shard refuses streamed logstor tablets, and
-the node reports to the topology coordinator that the shard refuses tablets. The coordinator then
+A shard stops taking tablets before it rejects writes. It refuses streamed logstor tablets above
+each of two levels:
+
+- Above `logstor_tablet_migration_disk_utilization_level` (0.85 by default), a fraction of the same
+  capacity as the space level, the pool of the shard is critical. A streamed tablet takes the space
+  that compaction needs.
+- Above `logstor_tablet_migration_memory_utilization_level` (0.5 by default), a fraction of the
+  shard memory as the memory level is, the logstor memory is too large. A streamed tablet adds an
+  index entry for each of its keys, and nothing evicts an index entry.
+
+The node reports to the topology coordinator that the shard refuses tablets. The coordinator then
 rolls a logstor migration into the shard back, and cancels a decommission or a removenode that
 streams into it, as for a node whose disk is full. User writes are not affected.
 
-The pool is also critical above the space level, because an operator can set the two levels in the
-other order. The memory level does not make the pool critical, so a shard above it still takes
-tablets.
+A shard also refuses tablets above the space level and above the memory level, because an operator
+can set the two levels of a resource in the other order.
+
+A tablet migration level is a threshold and not a forecast. The shard does not know the size of a
+tablet, so a shard under both levels starts to receive the tablet, and the stream fails when the
+shard passes a level. The sink of the stream checks the levels before each segment that it writes.
+For the memory it measures the logstor memory first, because a stream adds keys much faster than
+the measurement every 5 seconds follows. So each open sink takes the shard above a level by at
+most the records of one segment and their index entries. After the roll-back, the cleanup of the
+tablet frees the space and the memory that the refused stream took.
 
 The tablet balancer does not read this report, in the same way that it does not read the critical
 disk utilization flag of a node. It keeps tablets away from a full pool only through the load of
@@ -264,6 +279,13 @@ follows the space utilization of the pools only when both of these conditions ho
 In such a cluster, normal balancing selects the node with the lowest space utilization as the
 target. In another cluster the balancer can select a shard whose pool is critical as the target,
 and it plans the same migration again after each roll-back (SCYLLADB-6947).
+
+The load of the balancer is in bytes, so it does not follow the logstor memory in any cluster: a
+shard that holds many small records reaches the tablet migration memory level while its pool has
+room. The balancer can select such a shard as the target, and it plans the same migration again
+after each roll-back (SCYLLADB-6947). To avoid this case, keep the `logstor_bytes` memory metric of
+the shards low enough that each shard has room for the keys of one more tablet below the level, and
+add nodes or memory before the shards reach that point.
 
 A migration can meet a critical pool also when both conditions hold, in these cases:
 
@@ -313,10 +335,11 @@ split mode, the sink packs the records of each of the two groups into segments o
 When a stream fails, the sink drops the records in its buffers, and the segments that it wrote stay
 in their groups. A roll-back of the migration erases these segments with the rest of the tablet.
 
-A shard whose pool is critical (see [Tablet migration level](#tablet-migration-level)) refuses a
-stream: it does not make a sink, and an open sink fails before it writes its next segment. The
-exception is `critical_disk_utilization_exception`, as for an sstable stream on a full disk. The
-`streams_refused` metric counts the streams that the shard refused.
+A shard above a tablet migration level (see [Tablet migration levels](#tablet-migration-levels))
+refuses a stream: it does not make a sink, and an open sink fails before it writes its next segment.
+The exception is `critical_disk_utilization_exception`, as for an sstable stream on a full disk, and
+its text says whether the space or the memory is the reason. The `streams_refused` metric counts
+the streams that the shard refused.
 
 Each sink holds two write buffers, so a shard receives at most
 `tablet_streaming_write_concurrency_per_shard` streams at once. The `stream_records_sent`,
