@@ -18,22 +18,29 @@
 #include <tuple>
 #include <vector>
 
+#include <seastar/core/file.hh>
 #include <seastar/core/on_internal_error.hh>
 #include <seastar/core/seastar.hh>
 #include <seastar/core/shard_id.hh>
+#include <seastar/core/temporary_buffer.hh>
 #include <seastar/core/when_all.hh>
 #include <seastar/testing/thread_test_case.hh>
 #include <seastar/util/defer.hh>
+#include <seastar/util/memory-data-source.hh>
 
 #include "replica/logstor/index.hh"
 #include "replica/logstor/logstor.hh"
+#include "replica/logstor/ondisk.hh"
 #include "replica/logstor/segment_file.hh"
 #include "replica/logstor/segment_manager.hh"
+#include "replica/logstor/segment_scanner.hh"
 #include "schema/schema_builder.hh"
+#include "test/lib/eventually.hh"
 #include "test/lib/exception_utils.hh"
 #include "test/lib/logstor_test_utils.hh"
 #include "test/lib/mutation_assertions.hh"
 #include "test/lib/tmpdir.hh"
+#include "utils/error_injection.hh"
 
 using namespace replica::logstor;
 using namespace tests::logstor;
@@ -139,6 +146,47 @@ void require_no_value(logstor& ls, const primary_index& index, const mutation& m
 
 bool on_disk(const sstring& path) {
     return seastar::file_exists(path).get();
+}
+
+// Returns true if the first chunk header of the segment is valid on disk. A scan reads the chunks
+// of a segment only when this header is valid. The store must have the default parameters.
+bool has_valid_first_chunk_header(logstor& ls, log_segment_id segment_id) {
+    const logstor_params params;
+    const uint64_t offset = segment_id.value % (params.file_size / params.segment_size) * params.segment_size;
+    auto f = seastar::open_file_dma(ls.get_segment_manager().get_segment_file_path(segment_id), seastar::open_flags::ro).get();
+    auto close_file = seastar::defer([&f] noexcept { f.close().get(); });
+    auto buf = temporary_buffer<char>::aligned(f.memory_dma_alignment(), ondisk::block_alignment);
+    BOOST_REQUIRE_EQUAL(f.dma_read(offset, buf.get_write(), buf.size()).get(), buf.size());
+    auto in = seastar::util::as_input_stream(std::move(buf));
+    auto close_in = seastar::defer([&in] noexcept { in.close().get(); });
+    return read_chunk_header(in, segment_id).get().has_value();
+}
+
+// Returns the count of the records that a scan of the segments on disk finds, the dead records
+// too. Nothing may write, separate or compact during the scan.
+uint64_t scanned_record_count(logstor& ls) {
+    uint64_t count = 0;
+    ls.get_segment_manager().rebuild_index_from_disk([&count] (const record_header&) -> primary_index* {
+        ++count;
+        return nullptr;
+    }).get();
+    return count;
+}
+
+// Waits until the segment invalidator has no freed segment in its queue.
+void wait_for_invalidations() {
+    BOOST_REQUIRE(eventually_true([] { return segment_manager_metric("invalidation_queue_size") == 0; }));
+}
+
+// Makes the group own one dead segment and one segment with a live record, and returns the dead
+// segment. The queue of the segment invalidator is empty when this returns.
+log_segment_id make_dead_segment(logstor& ls, test_logstor_group& cg, schema_ptr schema) {
+    write_to_full_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
+    const auto ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(ids.size(), 1u);
+    write_to_full_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0-new", api::timestamp_type(2)));
+    wait_for_invalidations();
+    return *ids.begin();
 }
 
 } // anonymous namespace
@@ -690,8 +738,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_with_a_smaller_configuration) {
 // recovery's own rebuild, run over a quiescent store and compared with the live index.
 
 // After compaction, the records it rewrote exist twice on disk: in the freed source segments,
-// which nothing has overwritten yet, and in its output. The copies have to be the ones recovery
-// picks.
+// until their invalidation, and in its output. The copies have to be the ones recovery picks.
 SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_reproduces_index_after_compaction) {
     auto schema = make_kv_schema("cf");
     tmpdir dir;
@@ -721,6 +768,122 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_recovery_reproduces_index_after_compaction
     const auto rebuilt = rebuild_index_from_disk(ls, schema, accounting);
     require_equal_indexes(cg.logstor_index(), *rebuilt);
 }
+
+#ifdef SCYLLA_ENABLE_ERROR_INJECTION
+
+// Checks the invalidation of a segment that compaction frees. While the invalidation waits, the
+// first chunk of the segment is valid on disk, and the segment is in the queue of the invalidator
+// and counts as available. After the invalidation the first chunk is not valid, and the count of
+// available segments is the same. At both points recovery would rebuild the live index.
+SEASTAR_THREAD_TEST_CASE(test_logstor_freed_segment_is_invalidated) {
+    auto schema = make_kv_schema("cf");
+    tmpdir dir;
+
+    test_store store(dir);
+    auto& ls = store.ls();
+    ls.do_recovery().get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    test_logstor_group cg(schema, ls);
+    auto setup_guard = std::make_optional(ls.get_compaction_manager().disable_compaction(cg).get());
+    const auto dead_segment_id = make_dead_segment(ls, cg, schema);
+    BOOST_REQUIRE(has_valid_first_chunk_header(ls, dead_segment_id));
+
+    constexpr std::string_view wait = "logstor_invalidate_segment_wait";
+    auto& injector = utils::get_local_injector();
+    injector.enable(wait);
+    auto disable = seastar::defer([&injector, wait] noexcept { injector.disable(wait); });
+
+    setup_guard.reset();
+    ls.get_compaction_manager().submit(cg);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+    BOOST_REQUIRE(!segment_ids(ls, cg).contains(dead_segment_id));
+
+    BOOST_REQUIRE(eventually_true([&] { return injector.waiters(wait) >= 1; }));
+    const auto queued_segments = segment_manager_metric("invalidation_queue_size");
+    BOOST_REQUIRE_GE(queued_segments, 1u);
+    BOOST_REQUIRE(has_valid_first_chunk_header(ls, dead_segment_id));
+    const auto available_segments = segment_manager_metric("free_segments");
+    const auto scanned_records = scanned_record_count(ls);
+    null_space_accounting accounting;
+    require_equal_indexes(cg.logstor_index(), *rebuild_index_from_disk(ls, schema, accounting));
+
+    injector.receive_message(wait);
+    wait_for_invalidations();
+    BOOST_REQUIRE(!has_valid_first_chunk_header(ls, dead_segment_id));
+    BOOST_REQUIRE_EQUAL(segment_manager_metric("free_segments"), available_segments);
+    // Each segment in the queue was a full segment with one record, which a scan does not find
+    // after the invalidation.
+    BOOST_REQUIRE_EQUAL(scanned_record_count(ls), scanned_records - queued_segments);
+    require_equal_indexes(cg.logstor_index(), *rebuild_index_from_disk(ls, schema, accounting));
+}
+
+// Checks that discard_segments() makes the first chunk of each of its segments not valid before
+// it returns, and that it does not put the segments in the queue of the invalidator.
+SEASTAR_THREAD_TEST_CASE(test_logstor_discarded_segments_do_not_wait_for_the_invalidator) {
+    auto schema = make_kv_schema("cf");
+    tmpdir dir;
+
+    test_store store(dir);
+    auto& ls = store.ls();
+    ls.do_recovery().get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    test_logstor_group cg(schema, ls);
+    auto guard = ls.get_compaction_manager().disable_compaction(cg).get();
+    write_to_full_segment(ls, cg, make_kv_mutation(schema, "pk0", "v0", api::timestamp_type(1)));
+    wait_for_invalidations();
+    const auto ids = segment_ids(ls, cg);
+    BOOST_REQUIRE_EQUAL(ids.size(), 1u);
+
+    // A segment that goes into the queue stays there, so the check below does not depend on the
+    // time that the invalidator needs.
+    constexpr std::string_view wait = "logstor_invalidate_segment_wait";
+    auto& injector = utils::get_local_injector();
+    injector.enable(wait);
+    auto disable = seastar::defer([&injector, wait] noexcept { injector.disable(wait); });
+
+    cg.logstor_index().clear().get();
+    ls.get_segment_manager().discard_segments(cg).get();
+
+    BOOST_REQUIRE_EQUAL(segment_manager_metric("invalidation_queue_size"), 0u);
+    BOOST_REQUIRE(!has_valid_first_chunk_header(ls, *ids.begin()));
+}
+
+// Checks that a freed segment whose invalidation fails keeps its first chunk and stays in the
+// queue of the invalidator, and that the store stops while the segment waits for the next attempt.
+SEASTAR_THREAD_TEST_CASE(test_logstor_segment_whose_invalidation_fails_stays_in_the_queue) {
+    auto schema = make_kv_schema("cf");
+    tmpdir dir;
+
+    test_store store(dir);
+    auto& ls = store.ls();
+    ls.do_recovery().get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    test_logstor_group cg(schema, ls);
+    auto setup_guard = std::make_optional(ls.get_compaction_manager().disable_compaction(cg).get());
+    const auto dead_segment_id = make_dead_segment(ls, cg, schema);
+    const auto failures_before = segment_manager_metric("segment_invalidation_failures");
+
+    constexpr std::string_view fail = "logstor_invalidate_segment_fail";
+    auto& injector = utils::get_local_injector();
+    injector.enable(fail);
+    auto disable = seastar::defer([&injector, fail] noexcept { injector.disable(fail); });
+
+    setup_guard.reset();
+    ls.get_compaction_manager().submit(cg);
+    auto compaction_guard = ls.get_compaction_manager().disable_compaction(cg).get();
+
+    BOOST_REQUIRE(eventually_true([&] { return segment_manager_metric("segment_invalidation_failures") > failures_before; }));
+    BOOST_REQUIRE_GE(segment_manager_metric("invalidation_queue_size"), 1u);
+    BOOST_REQUIRE(has_valid_first_chunk_header(ls, dead_segment_id));
+}
+
+#endif // SCYLLA_ENABLE_ERROR_INJECTION
 
 // Split compaction moves single-sided segments as they are and rewrites the straddling ones, so
 // after it the index points into segments of both target groups and the freed straddling segment

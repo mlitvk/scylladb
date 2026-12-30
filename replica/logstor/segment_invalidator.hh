@@ -40,7 +40,8 @@ enum class first_chunk {
 // The segments wait in a queue, and the invalidator makes them invalid in the background, a few
 // segments at a time. An invalidation that fails is repeated until it succeeds.
 //
-// The invalidator refers to the allocator, which must outlive it.
+// The segment manager owns the invalidator, and gives it each segment that it frees. The
+// invalidator refers to the allocator, which must outlive it.
 class segment_invalidator {
 public:
     // Makes the first chunk of the segment not valid. The change must be durable when the future

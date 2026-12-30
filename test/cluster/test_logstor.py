@@ -1395,9 +1395,10 @@ async def test_tablet_intranode_migration(manager: ScyllaClusterManager):
 async def test_recovery_after_tablet_migration(manager: ScyllaClusterManager):
     """
     After a tablet migrates to another shard, the source shard still holds the tablet's records on
-    disk: the originals sit in the mixed segments they were written to, which the separator freed
-    without erasing once it had moved them. Recovery must neither fail the node on them nor revive
-    them - they belong to no compaction group of that shard - and it counts what it dropped.
+    disk: the originals sit in the mixed segment they were written to. That segment is still the
+    active segment when the node stops, so it was not freed and its first block was not zeroed.
+    Recovery must neither fail the node on them nor revive them - they belong to no compaction
+    group of that shard - and it counts what it dropped.
     """
     cmdline = ['--logger-log-level', 'logstor=trace', '--smp=2']
     s1 = await manager.server_add(cmdline=cmdline, property_file={"dc": "dc1", "rack": "rack1"})
@@ -1409,13 +1410,16 @@ async def test_recovery_after_tablet_migration(manager: ScyllaClusterManager):
     async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets={'initial': 1}") as ks:
         await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
 
+        # All the records fit in one mixed segment, so the segment stays the active segment. A
+        # mixed segment that is full is freed after the flush below, and a freed segment keeps no
+        # record that recovery can find.
         nrows = 10
-        value = 'x' * (30 * 1024)
+        value = 'x' * (4 * 1024)
         for i in range(nrows):
             await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES ({i}, '{i}_{value}')")
 
-        # Moves the records into the tablet's own segments, which is what the migration streams,
-        # and frees the mixed segments with the originals still in them.
+        # Moves the records into the tablet's own segments, which is what the migration streams.
+        # The active mixed segment keeps the originals.
         await manager.api.keyspace_flush(s1.ip_addr, ks, "test")
 
         tablet_token = 0

@@ -27,6 +27,7 @@
 #include <seastar/core/shared_ptr.hh>
 
 #include "replica/logstor/segment_file.hh"
+#include "replica/logstor/segment_invalidator.hh"
 #include "replica/logstor/segment_types.hh"
 #include "seastarx.hh"
 
@@ -170,10 +171,11 @@ public:
         uint64_t refill_failures{0};
     };
 
-    // The pool refers to the allocator, which must outlive it.
+    // The pool refers to the allocator and to the invalidator of the freed segments, which must
+    // outlive it.
     // The caller must give a capacity that is larger than the two reserves together, so that a
     // normal write can take a segment. A capacity that is not larger is an internal error.
-    segment_pool(config cfg, segment_allocator& allocator);
+    segment_pool(config cfg, segment_allocator& allocator, const segment_invalidator& invalidator);
 
     // Starts the refill in the background.
     void start();
@@ -194,10 +196,11 @@ public:
         return reserve_of(tier_of(src));
     }
 
-    // Returns the count of available segments: the segments in the pool, the free segments and the
-    // segments that were never allocated.
+    // Returns the count of available segments: the segments in the pool, the free segments, the
+    // freed segments that become free after their invalidation, and the segments that were never
+    // allocated.
     uint64_t available_segment_count() const noexcept {
-        return _allocator.free_count() + _allocator.new_count() + _segments.size();
+        return _allocator.free_count() + _invalidator.pending_free_count() + _allocator.new_count() + _segments.size();
     }
 
     // Returns the count of available segments that a consumer of this source can use, which is the
@@ -235,6 +238,7 @@ private:
     using waiter_list = boost::intrusive::list<waiter, boost::intrusive::constant_time_size<false>>;
 
     segment_allocator& _allocator;
+    const segment_invalidator& _invalidator;
     const config _cfg;
     seastar::circular_buffer<seg_ptr> _segments;
 

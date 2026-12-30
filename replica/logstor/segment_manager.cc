@@ -7,6 +7,7 @@
  */
 #include "replica/logstor/segment_manager.hh"
 #include "replica/logstor/segment_file.hh"
+#include "replica/logstor/segment_invalidator.hh"
 #include "replica/logstor/segment_pool.hh"
 #include "replica/logstor/ondisk.hh"
 #include "replica/logstor/record_stream.hh"
@@ -343,6 +344,10 @@ class segment_manager_impl {
     };
     allocator_opener _allocator_opener{*this};
     segment_allocator _allocator;
+    // Takes each freed segment, and gives it to the allocator after its first chunk is not valid.
+    // The active segment and the segments of the pool go to it when they are released, so it is
+    // declared before them.
+    segment_invalidator _invalidator;
 
     seg_ptr _active_segment;
     segment_pool _segment_pool;
@@ -703,7 +708,7 @@ private:
                 auto& desc = get_segment_descriptor(seg_id);
                 --desc.ref_count;
                 if (desc.ref_count == 0 && !desc.kept) {
-                    free_segment(seg_id);
+                    free_segment(seg_id, first_chunk::can_be_valid);
                 } else if (desc.ref_count == 1 && desc.owner) {
                     desc.owner->on_hold_released();
                 }
@@ -738,7 +743,18 @@ private:
         co_return seg;
     }
 
-    void free_segment(log_segment_id) noexcept;
+    // Frees the segment. A segment whose first chunk can be valid, by `state`, becomes a free
+    // segment only after the segment invalidator made its first chunk not valid.
+    // The caller must free only a segment that has no live record and no reference.
+    void free_segment(log_segment_id, first_chunk state) noexcept;
+
+    // Writes zeros over the first block of the segment, so that the first chunk of the segment is
+    // not valid and a scan finds no chunk in the segment. The zeros are durable when the future
+    // resolves.
+    future<> zero_first_block(log_segment_id);
+
+    // Makes the first chunk of a freed segment not valid, for the segment invalidator.
+    future<> invalidate_freed_segment(log_segment_id);
 
     segment_descriptor& get_segment_descriptor(log_segment_id segment_id) noexcept {
         return _segment_descs[segment_id.value];
@@ -848,13 +864,18 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config, table_
     , _catalog(catalog)
     , _segment_descs(static_cast<size_t>(_geometry.segment_count()))
     , _allocator(_geometry.segment_count(), _allocator_opener)
+    // The invalidations run in the scheduling group of the pool refill, because both supply the
+    // segments that the writes take.
+    , _invalidator(segment_invalidator::config{
+            .sg = config.compaction_sg,
+      }, _allocator, [this] (log_segment_id segment_id) { return invalidate_freed_segment(segment_id); })
     // The separator reserve is added to the compaction reserve (see separator_segment_reserve).
     , _segment_pool(segment_pool::config{
             .capacity = segment_pool_capacity,
             .compaction_reserve = compaction_segment_reserve,
             .separator_reserve = separator_segment_reserve,
             .refill_sg = config.compaction_sg,
-      }, _allocator)
+      }, _allocator, _invalidator)
     // Compaction concurrency is limited by buffer availability. Normal compaction
     // uses one buffer; split compaction allocates two buffers. The buffers are built up front and
     // all of them are kept, so that a compaction never waits for memory to build one.
@@ -886,6 +907,7 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config, table_
       }))
     , _separator_task_queue(separator_queue_depth)
     {
+    _invalidator.reserve(_segment_descs.size());
 
     // The free space of a segment is bucketed by segment_descriptor_hist, which indexes a
     // fixed-size bucket array without checking its bounds. A segment larger than the histogram's
@@ -1013,6 +1035,10 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config, table_
                        sm::description("Number of segments that are not freed until the node restarts, because the index can still point into them.")),
         sm::make_gauge("separator_task_queue_size", [this]() { return _separator_task_queue.size(); },
                        sm::description("Current number of pending tasks in the separator task queue.")),
+        sm::make_gauge("invalidation_queue_size", [this] { return _invalidator.queue_size(); },
+                       sm::description("Number of freed segments whose first chunk is not invalidated yet, so they are not on the free list.")),
+        sm::make_counter("segment_invalidation_failures", _invalidator.get_stats().failures,
+                       sm::description("Counts the failed attempts to invalidate the first chunk of a freed segment.")),
     });
 }
 
@@ -1035,6 +1061,8 @@ future<> segment_manager_impl::start() {
     check_lifecycle(lifecycle::recovered, "start()");
     // A start that fails is not repeated, so the stage changes before the work starts.
     _lifecycle = lifecycle::started;
+
+    _invalidator.start();
 
     // The segment pool fills itself in the background.
     _segment_pool.start();
@@ -1094,6 +1122,11 @@ future<> segment_manager_impl::stop() {
     // All the consumers of the segment pool stopped.
     logstor_logger.debug("Stopping segment pool");
     co_await _segment_pool.stop();
+
+    // The stop of the pool frees the segments that the pool holds, so the invalidator stops after
+    // the pool. An invalidation writes to a file, so the invalidator stops before the file manager.
+    logstor_logger.debug("Stopping segment invalidator");
+    co_await _invalidator.stop();
 
     co_await _file_mgr.stop();
 
@@ -1374,7 +1407,7 @@ future<seg_ptr> segment_manager_impl::open_segment(log_segment_id seg_id) {
     co_return std::move(seg);
 }
 
-void segment_manager_impl::free_segment(log_segment_id segment_id) noexcept {
+void segment_manager_impl::free_segment(log_segment_id segment_id, first_chunk state) noexcept {
     // Before freeing a segment, ensure there are no ongoing operations that use
     // locations in this segment. See for example `await_read_guards`.
     logstor_logger.trace("Free segment {}", segment_id);
@@ -1393,8 +1426,24 @@ void segment_manager_impl::free_segment(log_segment_id segment_id) noexcept {
     if (desc.kept) {
         on_fatal_internal_error(logstor_logger, fmt::format("Freeing kept {}", segment_id));
     }
-    _allocator.free(segment_id);
+    _invalidator.submit(segment_id, state);
     _stats.segments_freed++;
+}
+
+future<> segment_manager_impl::zero_first_block(log_segment_id segment_id) {
+    auto [file_id, file_offset] = _geometry.position_of(segment_id);
+    // The file is open with O_DSYNC, so the write is durable when it completes.
+    co_await _file_mgr.zero_region(file_id, file_offset, block_alignment);
+}
+
+future<> segment_manager_impl::invalidate_freed_segment(log_segment_id segment_id) {
+    co_await utils::get_local_injector().inject("logstor_invalidate_segment_wait", utils::wait_for_message(std::chrono::seconds{60}));
+    utils::get_local_injector().inject("logstor_invalidate_segment_fail", [] {
+        throw std::runtime_error("segment invalidation failed by injection");
+    });
+    logstor_logger.trace("Invalidate {}", segment_id);
+    // A freed segment was opened for writes, so its file is allocated.
+    co_await zero_first_block(segment_id);
 }
 
 future<> segment_manager_impl::discard_segments(logstor_group& cg) {
@@ -1440,13 +1489,13 @@ future<> segment_manager_impl::discard_segments(logstor_group& cg) {
 
     logstor_logger.debug("Discarding {} segments", segments.size());
 
-    // Invalidate the first header block so recovery treats the slot as empty.
+    // The records of the group must be gone from the disk when this returns, so the first block
+    // of each segment is zeroed here, and not later by the segment invalidator.
     co_await max_concurrent_for_each(segments, 32, [this] (log_segment_id seg_id) -> future<> {
-        logstor_logger.trace("Discard segment {}", seg_id);
-        auto [file_id, file_offset] = _geometry.position_of(seg_id);
+        logstor_logger.trace("Discard {}", seg_id);
         // The segments being discarded were written, so their file is allocated.
-        co_await _file_mgr.zero_region(file_id, file_offset, block_alignment);
-        free_segment(seg_id);
+        co_await zero_first_block(seg_id);
+        free_segment(seg_id, first_chunk::not_valid);
     });
 }
 
@@ -1815,7 +1864,7 @@ class compaction_input_releaser {
             auto& desc = _sm.get_segment_descriptor(seg_id);
             _segments.remove_segment(desc);
             if (desc.ref_count == 0) {
-                _sm.free_segment(seg_id);
+                _sm.free_segment(seg_id, first_chunk::can_be_valid);
             }
         }
         utils::get_local_injector().inject("logstor_compaction_fail_after_free", [] {
@@ -2216,6 +2265,7 @@ future<> segment_manager_impl::recovery::open_found_files() {
     }
     _summary.found_segments = found_segment_count;
     _sm._segment_descs.resize(std::max(_sm._segment_descs.size(), static_cast<size_t>(found_segment_count)));
+    _sm._invalidator.reserve(_sm._segment_descs.size());
 
     _sm._allocator.set_found_segment_count(found_segment_count);
 

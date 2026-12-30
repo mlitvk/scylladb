@@ -103,8 +103,9 @@ future<> segment_allocator::wait_for_free_segment(abort_source& as) {
     as.check();
 }
 
-segment_pool::segment_pool(config cfg, segment_allocator& allocator)
+segment_pool::segment_pool(config cfg, segment_allocator& allocator, const segment_invalidator& invalidator)
     : _allocator(allocator)
+    , _invalidator(invalidator)
     , _cfg(cfg)
 {
     if (_cfg.capacity <= _cfg.compaction_reserve + _cfg.separator_reserve) {

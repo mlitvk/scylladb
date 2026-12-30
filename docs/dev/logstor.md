@@ -93,6 +93,14 @@ To compare the two records, the write reads the stored record from the disk. Two
 5. Compaction does not pick a segment that another reference holds, for example a record stream source, because it cannot free the segment until the reference is released, and the copies of the records of the segment take new segments until then.
 6. Compaction frees each old segment as soon as all its live records are in new segments that are written and in the index, after the reads that use the old locations. A segment without live records is freed before the compaction writes anything. So a normal compaction holds at most one new segment that the old segments it freed do not make up for, and it can run on the segments that the segment pool reserves for compaction. A split compaction frees an old segment only when both of its buffers wrote the records of the segment.
 
+**Freeing a segment:**
+1. A segment is freed when its last reference is released and it holds no live record. The chunks of its last use are still on disk, so a scan of the segment still finds their records.
+2. A freed segment goes to the queue of the segment invalidator of the shard, and not to the free list. The invalidator writes zeros over the first block of each segment in the queue, a few segments at a time. The first chunk header of the segment is then not valid, so a scan finds no record in the segment. The file is open with `O_DSYNC`, so the zeros are durable when the write completes.
+3. After the write, the segment goes to the free list. So a segment on the free list holds no record that a scan can find.
+4. A segment in the queue counts as an available segment, because it becomes free with no other work. A write that needs the segment waits for its invalidation.
+5. An invalidation that fails is repeated after a delay until it succeeds. The `invalidation_queue_size` metric gives the segments in the queue, and the `segment_invalidation_failures` metric counts the failed attempts.
+6. When the data of a compaction group is removed, for example at a tablet cleanup, the segment manager zeroes the first block of each segment of the group itself, because the records must be gone from the disk before the removal completes. These segments go to the free list with no wait in the queue.
+
 **Automatic compaction:**
 1. A segment is a candidate when its utilization (live record bytes / segment size) is at most the utilization threshold, `logstor_compaction_utilization_threshold` (default 0.5).
 2. The threshold is a function of the free level, the number of available segments on the shard, and it is linear between three points:

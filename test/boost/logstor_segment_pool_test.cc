@@ -26,6 +26,7 @@
 #include <seastar/util/alloc_failure_injector.hh>
 #include <seastar/util/defer.hh>
 
+#include "replica/logstor/segment_invalidator.hh"
 #include "replica/logstor/segment_pool.hh"
 #include "test/lib/eventually.hh"
 
@@ -65,10 +66,14 @@ struct test_opener final : segment_allocator::segment_opener {
 struct test_allocator {
     test_opener opener;
     segment_allocator alloc;
+    // The invalidator of the freed segments, which a pool refers to. A test that submits a segment
+    // to it starts and stops it.
+    segment_invalidator inv;
     abort_source as;
 
     explicit test_allocator(uint64_t configured_segment_count)
         : alloc(configured_segment_count, opener)
+        , inv({}, alloc, [] (log_segment_id) { return make_ready_future<>(); })
     {}
 
     seg_ptr allocate() {
@@ -85,7 +90,7 @@ struct test_pool {
 
     test_pool(uint64_t configured_segment_count, segment_pool::config cfg)
         : ta(configured_segment_count)
-        , p(cfg, ta.alloc)
+        , p(cfg, ta.alloc, ta.inv)
     {
         p.start();
         // The destructor does not run when the constructor throws, so stop the refill here.
@@ -322,13 +327,37 @@ SEASTAR_THREAD_TEST_CASE(test_segment_pool_counts_the_free_and_the_new_segments)
     BOOST_REQUIRE_EQUAL(tp.p.available_segment_count(write_source::compaction), 5);
 }
 
+// Checks that a freed segment that waits for its invalidation is an available segment, before and
+// after it goes to the free list, and that a retired segment that waits is not.
+SEASTAR_THREAD_TEST_CASE(test_segment_pool_counts_the_segments_that_wait_for_their_invalidation) {
+    test_allocator ta(2);
+    ta.inv.reserve(4);
+    auto s0 = ta.allocate();
+    auto s1 = ta.allocate();
+    segment_pool p({.capacity = 1}, ta.alloc, ta.inv);
+    BOOST_REQUIRE_EQUAL(p.available_segment_count(), 0);
+
+    const auto id0 = s0->id();
+    s0 = nullptr;
+    ta.inv.submit(id0, first_chunk::can_be_valid);
+    ta.inv.submit(log_segment_id(3), first_chunk::can_be_valid);
+    BOOST_REQUIRE_EQUAL(ta.alloc.free_count(), 0);
+    BOOST_REQUIRE_EQUAL(p.available_segment_count(), 1);
+
+    ta.inv.start();
+    auto stop_invalidator = defer([&ta] noexcept { ta.inv.stop().get(); });
+    BOOST_REQUIRE(eventually_true([&] { return ta.inv.queue_size() == 0; }));
+    BOOST_REQUIRE_EQUAL(ta.alloc.free_count(), 1);
+    BOOST_REQUIRE_EQUAL(p.available_segment_count(), 1);
+}
+
 // Checks that the count of a source leaves out its reserve also when the pool holds fewer segments
 // than the reserve. Here the refill fails, so the pool stays empty and the new segments stay with the
 // allocator.
 SEASTAR_THREAD_TEST_CASE(test_segment_pool_count_of_a_source_leaves_out_the_reserve_of_an_empty_pool) {
     test_allocator ta(4);
     ta.opener.fail_open = true;
-    segment_pool p({.capacity = 4, .compaction_reserve = 2, .refill_retry_delay = std::chrono::hours(1)}, ta.alloc);
+    segment_pool p({.capacity = 4, .compaction_reserve = 2, .refill_retry_delay = std::chrono::hours(1)}, ta.alloc, ta.inv);
     p.start();
     auto stop_pool = defer([&p] noexcept { p.stop().get(); });
     BOOST_REQUIRE(eventually_true([&] { return p.get_stats().refill_failures >= 1; }));
@@ -533,8 +562,8 @@ SEASTAR_THREAD_TEST_CASE(test_segment_pool_failed_refill_fails_the_waiters) {
 SEASTAR_THREAD_TEST_CASE(test_segment_pool_capacity_must_exceed_the_reserves) {
     seastar::testing::scoped_no_abort_on_internal_error no_abort;
     test_allocator ta(4);
-    BOOST_REQUIRE_THROW(segment_pool({.capacity = 3, .compaction_reserve = 2, .separator_reserve = 1}, ta.alloc), std::runtime_error);
-    segment_pool p({.capacity = 4, .compaction_reserve = 2, .separator_reserve = 1}, ta.alloc);
+    BOOST_REQUIRE_THROW(segment_pool({.capacity = 3, .compaction_reserve = 2, .separator_reserve = 1}, ta.alloc, ta.inv), std::runtime_error);
+    segment_pool p({.capacity = 4, .compaction_reserve = 2, .separator_reserve = 1}, ta.alloc, ta.inv);
     BOOST_REQUIRE_EQUAL(p.size(), 0);
 }
 
@@ -543,7 +572,7 @@ SEASTAR_THREAD_TEST_CASE(test_segment_pool_capacity_must_exceed_the_reserves) {
 SEASTAR_THREAD_TEST_CASE(test_segment_pool_take_after_stop_fails) {
     seastar::testing::scoped_no_abort_on_internal_error no_abort;
     test_allocator ta(1);
-    segment_pool p({.capacity = 1}, ta.alloc);
+    segment_pool p({.capacity = 1}, ta.alloc, ta.inv);
     p.start();
     // The test stops the pool itself below, so the guard stops the pool only when a check fails
     // before that.
