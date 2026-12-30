@@ -105,8 +105,6 @@ async def placement(manager: ScyllaClusterManager, server, ks: str):
     return sorted((t.last_token, t.replicas) for t in await get_all_tablet_replicas(manager, server, ks, 'test'))
 
 
-migration_level_option = 'logstor_tablet_migration_disk_utilization_level'
-
 # The topology coordinator logs this line when it rolls a migration back.
 rollback_log = 'Will set tablet .* stage to cleanup_target'
 
@@ -117,18 +115,20 @@ def refusal_reason(host, shard: int) -> str:
     return f'logstor refuses tablets on {host} shard {shard}'
 
 
-async def set_migration_level(manager: ScyllaClusterManager, servers, level: float, shards: int = 1):
-    """Changes the tablet migration level of the running nodes, which have `shards` shards each, and
-    waits until each shard uses the new level. The new level must differ from the level in effect.
+async def set_migration_level(manager: ScyllaClusterManager, servers, level: float, shards: int = 1, resource: str = 'disk'):
+    """Changes the tablet migration level of `resource`, which is 'disk' or 'memory', on the running
+    nodes, which have `shards` shards each, and waits until each shard uses the new level. The new
+    level must differ from the level in effect.
     A node applies the change some time after the statement, and a stream that starts before that
     meets the old level."""
+    option = f'logstor_tablet_migration_{resource}_utilization_level'
     cql = manager.get_cql()
     for s in servers:
         log = await manager.server_open_log(s.server_id)
         mark = await log.mark()
-        await cql.run_async(f"ALTER NODE {await manager.get_host_id(s.server_id)} WITH {migration_level_option} = {level}")
+        await cql.run_async(f"ALTER NODE {await manager.get_host_id(s.server_id)} WITH {option} = {level}")
         async def level_in_use() -> bool | None:
-            updates = await log.grep('Updating the tablet migration disk utilization level to', from_mark=mark)
+            updates = await log.grep(f'Updating the tablet migration {resource} utilization level to', from_mark=mark)
             return True if len(updates) == shards else None
         await wait_for(level_in_use, time.time() + 60)
 
@@ -465,6 +465,87 @@ async def test_pool_critical_rolls_back_migration(manager: ScyllaClusterManager)
         rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test WHERE pk IN ({', '.join(map(str, moved_keys))})")
         assert sorted(r.pk for r in rows) == sorted(moved_keys)
         assert all(r.v == value for r in rows)
+
+
+async def test_migration_memory_level_rolls_back_migration(manager: ScyllaClusterManager):
+    """
+    The logstor memory of a node is under logstor_tablet_migration_memory_utilization_level, and the
+    index entries of one tablet take it above the level. The node must refuse the stream of that
+    tablet when its memory passes the level, which is during the stream, and the topology
+    coordinator must roll the migration back rather than retry it, because the node reports that the
+    shard refuses tablets. The cleanup of the refused tablet must free the memory again. Once the
+    level is raised, the move succeeds.
+    """
+    key_count = 20000
+    memory_metric = 'scylla_memory_logstor_bytes'
+
+    servers = await manager.servers_add(2, cmdline=cmdline, config=cfg, property_file={'dc': 'dc1', 'rack': 'r1'})
+    source, target = servers
+    cql = manager.get_cql()
+    await manager.disable_tablet_balancing()
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 2}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+
+        source_host = await manager.get_host_id(source.server_id)
+        target_host = await manager.get_host_id(target.server_id)
+        tablets = await keys_by_tablet(manager, source, ks, 'test', key_count)
+        assert sorted(host for _, host, _ in tablets) == sorted([source_host, target_host]), f"expected 1 tablet on each node, got {tablets}"
+        moved_token, _, moved_keys = next(t for t in tablets if t[1] == source_host)
+
+        async def move(from_host, to_host):
+            await manager.api.move_tablet(source.ip_addr, ks, 'test', from_host, 0, to_host, 0, moved_token)
+
+        # The first stream into a node makes the node allocate the buffers of its sinks, which count
+        # in the logstor memory. The tablet moves to the target and back with a few keys, so that
+        # the memory that the test reads below already has these buffers on both nodes.
+        await write(cql, ks, moved_keys[:4], 'v')
+        await move(source_host, target_host)
+        await move(target_host, source_host)
+        assert await get_tablet_replica(manager, source, ks, 'test', moved_token) == (source_host, 0)
+
+        # The memory that the keys of the tablet take on the source is close to the memory that they
+        # take on the target, so the test needs no size of an index entry.
+        source_memory = await get_metric(manager, source, memory_metric)
+        await write(cql, ks, moved_keys, 'v')
+        await flush_and_refresh(manager, servers)
+        tablet_memory = await get_metric(manager, source, memory_metric) - source_memory
+        target_memory = await get_metric(manager, target, memory_metric)
+        shard_memory = await get_metric(manager, target, 'scylla_memory_total_memory')
+        # The target passes this limit after about half of the keys of the tablet.
+        limit = target_memory + tablet_memory // 2
+        logger.info(f"tablet memory {tablet_memory}, target memory {target_memory}, shard memory {shard_memory}, limit {limit}")
+        assert tablet_memory > 1024 * 1024, f"the keys of the tablet take only {tablet_memory} bytes of memory"
+        await set_migration_level(manager, [target], limit / shard_memory, resource='memory')
+
+        target_log = await manager.server_open_log(target.server_id)
+        target_mark = await target_log.mark()
+        coordinator = await manager.find_server_by_host_id(servers, await get_topology_coordinator(manager))
+        coordinator_log = await manager.server_open_log(coordinator.server_id)
+        coordinator_mark = await coordinator_log.mark()
+
+        try:
+            await move(source_host, target_host)
+        except Exception as e:
+            logger.info(f"move_tablet failed: {e}")
+        await target_log.wait_for('rejected streamed logstor records: logstor memory at', from_mark=target_mark, timeout=60)
+        await coordinator_log.wait_for(f'{rollback_log}: .*{refusal_reason(target_host, 0)}', from_mark=coordinator_mark, timeout=60)
+        await manager.api.quiesce_topology(source.ip_addr)
+        assert await get_tablet_replica(manager, source, ks, 'test', moved_token) == (source_host, 0)
+        assert await get_metric(manager, target, 'scylla_logstor_sm_streams_refused') >= 1
+
+        # The cleanup of the target erased the keys that the refused stream added, and measured the
+        # memory again.
+        async def memory_is_under_the_limit() -> bool | None:
+            return True if await get_metric(manager, target, memory_metric) < limit else None
+        await wait_for(memory_is_under_the_limit, time.time() + 60)
+
+        await set_migration_level(manager, [target], 0.99, resource='memory')
+        await move(source_host, target_host)
+        assert await get_tablet_replica(manager, source, ks, 'test', moved_token) == (target_host, 0)
+
+        rows = await cql.run_async(f"SELECT pk FROM {ks}.test")
+        assert sorted(r.pk for r in rows) == sorted(moved_keys)
 
 
 @pytest.mark.skip_mode(mode='release', reason='error injections are not supported in release mode')
