@@ -236,6 +236,10 @@ public:
     }
 
 private:
+    // The failure of the first separator flush that gave up after the stop of logstor began. It is
+    // set only while logstor stops.
+    std::exception_ptr _stop_flush_failure;
+
     // compaction_driver::host
     future<compaction_driver::ranking> find_top_compaction_candidates(const compaction_batch_limits&, size_t max_candidates,
             compaction_driver::host::group_filter filter) override;
@@ -303,7 +307,7 @@ static thread_local logger::rate_limit separator_retry_rate_limit{std::chrono::s
 // The retry policy of one separator operation: one flush of a separator buffer, one separator
 // task, or the writes of one separator task to one compaction group. Each error is tried again,
 // after a sleep that grows up to 10 seconds, until the operation succeeds or its table or logstor
-// stops.
+// stops. The sleep does not grow after a wait for a segment that reached its time bound.
 // One object serves all the steps of one operation, so the steps share the backoff.
 //
 // No error aborts the node here, because the records stay readable in their source segments, and a
@@ -364,7 +368,13 @@ future<bool> separator_retry::after_failed_step(std::exception_ptr ex) noexcept 
     logstor_logger.log(log_level::warn, separator_retry_rate_limit,
             "Separator {} failed: {}. It is tried again in {} ms", subject, ex, _sleep_time.count());
 
-    const auto deadline = timer<>::clock::now() + std::exchange(_sleep_time, std::min(_sleep_time * 2, max_sleep_time));
+    const auto deadline = timer<>::clock::now() + _sleep_time;
+    // A take that failed at the time bound of the segment pool already waited for the bound, so the
+    // attempts are far apart without a longer sleep. During a sleep the flush is not in the queue of
+    // the pool, and a normal write can take a segment that becomes free.
+    if (!try_catch<out_of_space_error>(ex) && !try_catch<timed_out_error>(ex)) {
+        _sleep_time = std::min(_sleep_time * 2, max_sleep_time);
+    }
     while (timer<>::clock::now() < deadline && !_stopped()) {
         _sleep_done = {};
         _sleep_timer.arm(std::min(deadline, timer<>::clock::now() + stop_check_period));
@@ -1034,7 +1044,7 @@ segment_manager_impl::segment_manager_impl(segment_manager_config config, table_
         sm::make_counter("segment_pool_separator_segments_wait", _segment_pool.get_stats().segments_wait[static_cast<size_t>(write_source::separator)],
                        sm::description("Counts the times a separator flush waited for a segment from the segment pool.")),
         sm::make_counter("segment_pool_out_of_space", _segment_pool.get_stats().out_of_space,
-                       sm::description("Counts the waits of normal writes and streams for a segment that failed as out of space, because no segment reached them for the time bound of the segment pool and no segment was available to them.")),
+                       sm::description("Counts the waits of normal writes, streams and separator flushes for a segment that failed as out of space, because no segment reached them for the time bound of the segment pool and no segment was available to them.")),
         sm::make_counter("bytes_written", _stats.bytes_written[static_cast<size_t>(write_source::normal)],
                        sm::description("Counts number of bytes written to the disk.")),
         sm::make_counter("data_bytes_written", _stats.data_bytes_written[static_cast<size_t>(write_source::normal)],
@@ -2335,14 +2345,19 @@ future<> compaction_manager_impl::flush_separator_buffer(separator_buffer& buf, 
                 utils::wait_for_message(std::chrono::seconds{60}), false);
     }))).ignore_ready_future();
 
+    // When logstor stops and a flush gave up, for example because the store is full, the flushes
+    // after it give up without an attempt. Each attempt can wait for the time bound of the segment
+    // pool, and the separator fiber waits for the flushes of its groups one after the other, so the
+    // stop would otherwise take one bound for each of them.
+    std::exception_ptr failure = buf.empty() ? nullptr : _stop_flush_failure;
+
     // The loop below is the one place that tries a failed attempt again. A failed attempt does not
     // change the index or the buffer, so each attempt starts from the first step.
     separator_retry retry("flush", cg.table_id(), [this, &cg] {
         return cg.table_stopped() || _sm.stopping();
     }, _stats.separator_flush_failures);
-    std::exception_ptr failure;
 
-    if (!buf.empty()) {
+    if (!failure && !buf.empty()) {
         while (true) {
             auto attempt = co_await coroutine::as_future(with_scheduling_group(_cfg.separator_sg, [&] {
                 return try_write_separator_buffer(buf, cg);
@@ -2354,6 +2369,9 @@ future<> compaction_manager_impl::flush_separator_buffer(separator_buffer& buf, 
             auto ex = attempt.get_exception();
             if (!co_await retry.after_failed_step(ex)) {
                 failure = std::move(ex);
+                if (_sm.stopping() && !_stop_flush_failure) {
+                    _stop_flush_failure = failure;
+                }
                 break;
             }
         }

@@ -64,8 +64,8 @@ struct segment_manager_config {
     // After the format of the next file fails, an allocation of the file starts the format again
     // only when this interval has passed.
     std::chrono::milliseconds format_retry_interval = std::chrono::seconds(1);
-    // A normal write or a stream that waits for a segment fails when no segment reaches it for this
-    // time. The time is meant to be longer than the longest gap between two segments of a healthy
+    // A normal write, a stream or an attempt of a separator flush that waits for a segment fails when
+    // no segment reaches it for this time. The time is meant to be longer than the longest gap between two segments of a healthy
     // shard under load, which comes from the start of a compaction job, the format of a new file,
     // a retry of the segment pool refill, or an I/O stall.
     // Nothing enforces this, so a longer gap fails the waits as timeouts while segments are
@@ -169,6 +169,8 @@ public:
     future<> rebuild_index_from_disk(index_resolver);
 
     future<> start();
+    // Makes a separator flush or a separator task that fails from now on give up, and not try again.
+    // Its records stay readable in their source segments, which are kept until the next start.
     void begin_stop() noexcept;
     future<> stop();
 

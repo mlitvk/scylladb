@@ -286,14 +286,13 @@ private:
     // config::out_of_space_timeout.
     // A compaction wait has no bound, because compaction takes the compaction reserve and the abort
     // source of its job ends the wait.
-    // A separator wait has no bound, which is a known limit. So a separator flush on a full store can
-    // wait without an end, and the stop of its table waits with it.
+    // A separator flush whose take fails keeps its records and tries again, so the bound ends the
+    // flush only when its table or logstor stops.
     static constexpr bool has_wait_bound(tier t) noexcept {
         switch (t) {
         case tier::compaction:
             return false;
         case tier::separator:
-            return false;
         case tier::other:
             return true;
         }

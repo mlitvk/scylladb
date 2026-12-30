@@ -262,8 +262,13 @@ of the write until the bound, so a tablet migration and the stop of the shard wa
 at most the bound.
 
 Compaction has no such bound, because it takes the segments that the pool reserves for it, and the
-abort of its job ends its wait. A separator flush has no bound either, so the stop of a table on a
-full store can still wait for its separator flush.
+abort of its job ends its wait.
+
+A separator flush has the bound too, with a clock of its own, but a flush that fails at the bound
+keeps its records and waits again. So on a full store the operations that need the flush, for example
+a tablet cleanup, a tablet merge or a truncate, wait until a segment becomes free, and each failed
+attempt logs a warning. The flush gives up only when its table or logstor stops. Its records then stay
+readable in their mixed segments, and recovery separates them at the next start.
 
 ## Tablet Streaming
 

@@ -655,10 +655,10 @@ SEASTAR_THREAD_TEST_CASE(test_segment_pool_refill_survives_allocation_failures) 
     }
 }
 
-// Checks that the waits of normal writes and of streams fail with out_of_space_error when no
-// segment reaches their tier for the time bound, and that the waits of compaction and of the
-// separator do not fail. A take after the failure waits for a full bound again.
-SEASTAR_THREAD_TEST_CASE(test_segment_pool_bound_fails_the_waits_of_normal_writes_and_streams) {
+// Checks that the waits of normal writes, of streams and of the separator fail with
+// out_of_space_error when no segment reaches their tier for the time bound, and that the wait of
+// compaction does not fail. A take after the failure waits for a full bound again.
+SEASTAR_THREAD_TEST_CASE(test_segment_pool_bound_fails_the_waits_of_all_consumers_but_compaction) {
     test_pool tp(2, {.capacity = 2, .compaction_reserve = 1, .out_of_space_timeout = test_bound});
     auto n = tp.take_now(write_source::normal);
     auto c = tp.take_now(write_source::compaction);
@@ -669,42 +669,45 @@ SEASTAR_THREAD_TEST_CASE(test_segment_pool_bound_fails_the_waits_of_normal_write
 
     wait_for_out_of_space(std::move(nw));
     wait_for_out_of_space(std::move(stw));
-    BOOST_REQUIRE_EQUAL(tp.p.get_stats().out_of_space, 2);
-    BOOST_REQUIRE(!sw.available() && !cw.available());
-
-    const auto retry_time = lowres_clock::now();
-    BOOST_REQUIRE(wait_for_out_of_space(tp.p.take(write_source::normal)) >= retry_time + test_bound);
+    wait_for_out_of_space(std::move(sw));
     BOOST_REQUIRE_EQUAL(tp.p.get_stats().out_of_space, 3);
+    BOOST_REQUIRE(!cw.available());
 
-    // The pool must have no waiter when it stops, so the case serves the waits that have no bound.
+    for (auto source : {write_source::normal, write_source::separator}) {
+        const auto retry_time = lowres_clock::now();
+        BOOST_REQUIRE(wait_for_out_of_space(tp.p.take(source)) >= retry_time + test_bound);
+    }
+    BOOST_REQUIRE_EQUAL(tp.p.get_stats().out_of_space, 5);
+    BOOST_REQUIRE(!cw.available());
+
+    // The pool must have no waiter when it stops, so the case serves the wait that has no bound.
     tp.free(std::move(n));
     BOOST_REQUIRE(eventually_true([&] { return cw.available(); }));
-    tp.free(cw.get());
-    tp.free(std::move(c));
-    BOOST_REQUIRE(eventually_true([&] { return sw.available(); }));
-    sw.get();
+    cw.get();
 }
 
-// Checks that a segment that compaction takes does not start the bound of the normal writes again,
+// Checks that a segment that compaction takes does not start the bound of the other tiers again,
 // because the bound measures the progress of a tier. Compaction takes a segment many times while
-// a normal write waits, and the normal write fails before the case stops the compactions.
-SEASTAR_THREAD_TEST_CASE(test_segment_pool_compaction_takes_do_not_extend_the_bound_of_normal_writes) {
+// a normal write and a separator flush wait, and both fail before the case stops the compactions.
+SEASTAR_THREAD_TEST_CASE(test_segment_pool_compaction_takes_do_not_extend_the_bound_of_other_tiers) {
     test_pool tp(2, {.capacity = 2, .compaction_reserve = 1, .out_of_space_timeout = test_bound});
     auto n = tp.take_now(write_source::normal);
     auto seg = tp.take_now(write_source::compaction);
     auto nw = tp.p.take(write_source::normal);
+    auto sw = tp.p.take(write_source::separator);
 
     const auto limit = lowres_clock::now() + std::chrono::seconds(30);
     uint64_t compaction_takes = 0;
-    while (!nw.available() && lowres_clock::now() < limit) {
+    while (!(nw.available() && sw.available()) && lowres_clock::now() < limit) {
         auto cw = tp.p.take(write_source::compaction);
         tp.free(std::move(seg));
         BOOST_REQUIRE(eventually_true([&] { return cw.available(); }));
         seg = cw.get();
         ++compaction_takes;
     }
-    BOOST_REQUIRE(nw.available());
+    BOOST_REQUIRE(nw.available() && sw.available());
     wait_for_out_of_space(std::move(nw));
+    wait_for_out_of_space(std::move(sw));
     BOOST_REQUIRE_GT(compaction_takes, 1);
 }
 

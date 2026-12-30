@@ -52,6 +52,7 @@
 
 #include "replica/logstor/record_stream.hh"
 #include "replica/logstor/segment_file.hh"
+#include "replica/logstor/segment_pool.hh"
 #include "replica/logstor/segment_scanner.hh"
 #include "replica/database.hh"
 #include "replica/exceptions.hh"
@@ -6520,4 +6521,62 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_write_to_a_full_store_fails_after_the_boun
         break;
     }
     BOOST_REQUIRE_EQUAL(read_metric("logstor_sm", "segment_pool_out_of_space"), 2);
+}
+
+// Checks the separator flush of a group on a full store. The flush waits for a segment, fails at the
+// time bound and tries again, and it keeps no segment. After the stop of logstor begins, the flush
+// gives up, and the flush of another group then gives up without a wait for a segment, so that the
+// stop does not take one bound for each group.
+SEASTAR_THREAD_TEST_CASE(test_logstor_separator_flush_on_a_full_store_gives_up_when_logstor_stops) {
+    auto schema = make_kv_schema();
+    tmpdir dir;
+    shared_logstor_cache cache;
+    test_table_catalog no_tables;
+    logstor ls(make_test_logstor_config(dir.path(), logstor_params{
+        .compaction_enabled = false,
+        .out_of_space_timeout = std::chrono::milliseconds(200),
+    }), cache.shared_tracker, no_tables);
+    ls.do_recovery().get();
+    ls.start().get();
+    auto stop_store = seastar::defer([&ls] noexcept { ls.stop().get(); });
+
+    // More groups than the separator reserve has segments. Each mixed segment has records of each
+    // group, so it becomes free only after the flush of each group.
+    std::vector<std::unique_ptr<test_logstor_group>> groups;
+    for (size_t i = 0; i < separator_segment_reserve + 4; ++i) {
+        groups.push_back(std::make_unique<test_logstor_group>(schema, ls));
+    }
+    const sstring value(3900, 'v');
+    size_t written = 0;
+    for (bool full = false; !full; ) {
+        BOOST_REQUIRE_LT(written, 100000);
+        auto& cg = *groups[written % groups.size()];
+        auto f = ls.write(make_kv_mutation(schema, fmt::format("key{:06}", written++), value), cg.target(), db::no_timeout);
+        f.wait();
+        full = f.failed();
+        f.ignore_ready_future();
+    }
+
+    std::vector<future<>> flushes;
+    for (size_t i = 0; i + 1 < groups.size(); ++i) {
+        flushes.push_back(ls.flush_group(*groups[i]));
+    }
+    const auto failures = read_segment_manager_metric("separator_flush_failures");
+    BOOST_REQUIRE(eventually_true([&] { return read_segment_manager_metric("separator_flush_failures") >= failures + 2 * flushes.size(); }));
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("kept_segments"), 0u);
+
+    ls.get_segment_manager().begin_stop();
+    size_t failed_flushes = 0;
+    for (auto& f : flushes) {
+        f.wait();
+        failed_flushes += f.failed();
+        f.ignore_ready_future();
+    }
+    BOOST_REQUIRE_GT(failed_flushes, 0u);
+    BOOST_REQUIRE_GT(read_segment_manager_metric("kept_segments"), 0u);
+
+    const auto waits = read_segment_manager_metric("segment_pool_separator_segments_wait");
+    BOOST_REQUIRE(groups.back()->separator_has_data());
+    BOOST_REQUIRE_THROW(ls.flush_group(*groups.back()).get(), out_of_space_error);
+    BOOST_REQUIRE_EQUAL(read_segment_manager_metric("segment_pool_separator_segments_wait"), waits);
 }
