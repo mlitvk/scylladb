@@ -130,6 +130,13 @@ public:
     // A failure is not tried again. flush_group() does the same wait with a retry.
     future<> flush_to_separator();
 
+    // Makes the separator flushes that fail from now on give up, and not try again, so that a stop
+    // that flushes the tables does not wait for a flush that cannot succeed.
+    // A flush of a group whose records were given up fails, and so do a tablet stream, cleanup, merge
+    // or split that needs the flush. No record is lost, because recovery separates the records.
+    // The caller must stop logstor after it. Reads and writes continue until stop().
+    void begin_stop() noexcept;
+
     // Removes the state that the store keeps for `table` and that is not needed after the table is
     // dropped.
     // The caller must call it after the table stopped and was dropped, when the compaction groups of

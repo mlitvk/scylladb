@@ -388,6 +388,29 @@ SEASTAR_TEST_CASE(test_tablet_cleanup_whose_flush_gives_up_stops_each_compaction
     });
 }
 
+// Checks that the drain of the database ends while a separator flush keeps failing, also when a
+// tablet stream waits for the flush. The drain waits for the streams before it flushes the tables,
+// so it must end the flush of the stream first. The stream fails, because it cannot send the record.
+SEASTAR_TEST_CASE(test_drain_ends_the_retry_of_a_separator_flush) {
+    return with_failing_separator_flush([] (cql_test_env& env, unsigned shard) {
+        future<> stream = make_ready_future<>();
+        run_on_shard(env, shard, [&stream] (replica::database& db) {
+            auto& table = db.find_column_family("test_ks", "tbl");
+            stream = table.make_logstor_record_sources(dht::token_range::make_open_ended_both_sides()).discard_result()
+                    .finally([op = table.stream_in_progress()] {});
+            wait_for_failed_flush_attempts();
+            BOOST_REQUIRE(!stream.available());
+        });
+
+        env.db().invoke_on_all(&replica::database::drain).get();
+
+        run_on_shard(env, shard, [&stream] (replica::database&) {
+            BOOST_REQUIRE_THROW(stream.get(), std::runtime_error);
+            BOOST_REQUIRE_EQUAL(tests::logstor::read_segment_manager_metric("kept_segments"), 1);
+        });
+    });
+}
+
 #endif // SCYLLA_ENABLE_ERROR_INJECTION
 
 BOOST_AUTO_TEST_SUITE_END()

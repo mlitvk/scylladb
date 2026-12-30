@@ -113,13 +113,17 @@ future<> logstor::start() {
     logstor_logger.info("logstor started");
 }
 
+void logstor::begin_stop() noexcept {
+    _segment_manager.begin_stop();
+}
+
 future<> logstor::stop() {
     if (_async_gate.is_closed()) {
         co_return;
     }
     logstor_logger.info("Stopping logstor");
 
-    _segment_manager.begin_stop();
+    begin_stop();
     co_await _async_gate.close();
     co_await _flush_to_separator_action.join();
     co_await _write_buffer.stop();

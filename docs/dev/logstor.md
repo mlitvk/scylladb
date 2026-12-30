@@ -270,6 +270,10 @@ a tablet cleanup, a tablet merge or a truncate, wait until a segment becomes fre
 attempt logs a warning. The flush gives up only when its table or logstor stops. Its records then stay
 readable in their mixed segments, and recovery separates them at the next start.
 
+A graceful shutdown and `nodetool drain` tell logstor about the stop before they flush the user
+tables. When a separator flush then gives up, the later flushes of the shard give up without a wait,
+so the shutdown waits for a full store for about one bound, and not one for each tablet.
+
 ## Tablet Streaming
 
 A tablet migration sends the live records of the tablet, not its segments, so the size of the

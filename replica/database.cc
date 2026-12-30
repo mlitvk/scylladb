@@ -3923,7 +3923,16 @@ future<> database::flush_non_system_column_families() {
         // object storage both need the sstables registry that system_keyspace
         // shutdown unplugs.
         return when_all_succeed(cf->close_writes(), cf->close_streams()).discard_result().then([cf] {
-            return cf->flush();
+            if (!cf->uses_logstor()) {
+                return cf->flush();
+            }
+            // The records of a logstor table are on disk before the flush, which only moves them to
+            // segments of their tablets. So the drain goes on without a flush that gave up, and
+            // recovery moves the records at the next start.
+            return cf->flush().handle_exception([cf] (std::exception_ptr ex) {
+                dblog.warn("Cannot flush the logstor table {}.{} during the drain, so the next start separates its records: {}",
+                        cf->schema()->ks_name(), cf->schema()->cf_name(), ex);
+            });
         }).then([this] {
             _drain_progress.remaining_cfs--;
         });
@@ -3949,6 +3958,12 @@ future<> database::flush_system_column_families() {
 
 future<> database::drain() {
     auto b = defer([this] noexcept { _stop_barrier.abort(); });
+    // A separator flush tries again until logstor stops, and on a full store it cannot succeed. The
+    // flush of the tables below waits for such a flush, and so does the close of their streams, when
+    // a stream waits for the flush of its tablet.
+    if (_logstor) {
+        _logstor->begin_stop();
+    }
     // Interrupt on going compaction and shutdown to prevent further compaction
     co_await _compaction_manager.drain();
 

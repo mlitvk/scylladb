@@ -164,9 +164,8 @@ async def test_recovery_basic(manager: ScyllaClusterManager, fail_separator_flus
     6. Performs additional writes and reads to verify system continues functioning
 
     With fail_separator_flush, each attempt of a separator flush fails, so the records stay in
-    their mixed segments while the flush tries again, and recovery must separate them. A graceful
-    stop flushes the tables first and waits for a failing flush, as for a memtable flush, so this
-    variant kills the server.
+    their mixed segments while the flush tries again. The flush gives up at the stop of the server,
+    and recovery must separate the records.
     """
     cmdline = ['--logger-log-level', 'logstor=trace']
     servers = await manager.servers_add(1, cmdline=cmdline)
@@ -205,10 +204,7 @@ async def test_recovery_basic(manager: ScyllaClusterManager, fail_separator_flus
             assert rows[0].v == expected_v
 
         # restart the server
-        if fail_separator_flush:
-            await manager.server_stop(servers[0].server_id, convict=False)
-        else:
-            await manager.server_stop_gracefully(servers[0].server_id)
+        await manager.server_stop_gracefully(servers[0].server_id)
         await manager.server_start(servers[0].server_id)
         cql, _ = await manager.get_ready_cql(servers)
 
@@ -2387,3 +2383,66 @@ async def test_restarted_node_has_its_memory_usage_before_logstor_starts(manager
         assert "logstor memory at" in str(failure.value), str(failure.value)
         # An overwrite adds no key to the index, so it passes.
         await cql.run_async(f"INSERT INTO {ks}.test (pk, v) VALUES (0, 1)")
+
+async def test_graceful_stop_of_a_full_shard(manager: ScyllaClusterManager):
+    """
+    Check that a graceful stop of a node ends when its logstor shard has no segment for the
+    separator, and that no row is lost.
+
+    Reproduces SCYLLADB-5943.
+
+    The records of the 8 tablets share the mixed segments, so a mixed segment becomes free only
+    after the separator flush of each tablet, and each flush needs a segment of its own. Automatic
+    compaction is off, so nothing else frees a segment, and the separator cannot get a segment for
+    each tablet.
+    """
+    cfg = {
+        'logstor_disk_size_in_mb': 8,
+        'logstor_file_size_in_mb': 1,
+    }
+    server = await manager.server_add(cmdline=['--smp=1', '--logger-log-level', 'logstor=debug'], config=cfg)
+    cql = manager.get_cql()
+    log = await manager.server_open_log(server.server_id)
+
+    # The default space level rejects the writes before the store is full.
+    host_id = await manager.get_host_id(server.server_id)
+    mark = await log.mark()
+    await cql.run_async(f"ALTER NODE {host_id} WITH logstor_critical_disk_utilization_level = 1.0")
+    await log.wait_for("Updating the critical disk utilization level to", from_mark=mark, timeout=60)
+
+    async with new_test_keyspace(manager, "WITH replication = {'class': 'NetworkTopologyStrategy', 'replication_factor': 1} AND tablets = {'initial': 8}") as ks:
+        await cql.run_async(f"CREATE TABLE {ks}.test (pk int PRIMARY KEY, v text) WITH storage_engine = 'logstor'")
+        await manager.api.disable_autocompaction(server.ip_addr, ks, 'test')
+
+        insert = cql.prepare(f"INSERT INTO {ks}.test (pk, v) VALUES (?, ?)")
+        value = 'x' * 3500
+        written = []
+        failure = None
+        while failure is None:
+            first = len(written)
+            assert first < 5000, "The writes do not fill the shard"
+            pks = range(first, first + 20)
+            results = await asyncio.gather(*[cql.run_async(insert, [pk, value]) for pk in pks], return_exceptions=True)
+            for pk, result in zip(pks, results):
+                if isinstance(result, Exception):
+                    failure = result
+                else:
+                    written.append(pk)
+        logger.info(f"{len(written)} writes succeeded before the failure {failure!r}")
+
+        mark = await log.mark()
+        stop_start = time.time()
+        await manager.server_stop_gracefully(server.server_id, timeout=150)
+        logger.info(f"The stop took {time.time() - stop_start:.1f} s")
+        assert await log.grep("Shutting down logstor complete", from_mark=mark)
+        # The stop flushes the separator buffers of all the tablets. Without a flush that found no
+        # segment, the stop did not run on a full shard.
+        assert await log.grep("Separator flush of table .* failed: No segment for .* not tried again because of a stop", from_mark=mark)
+        # A mixed segment that the stop kept needs the restart to become free, and the start needs
+        # free segments to separate its records, so the store gets a larger disk.
+        await manager.server_update_config(server.server_id, 'logstor_disk_size_in_mb', 32)
+        await manager.server_start(server.server_id)
+        cql, _ = await manager.get_ready_cql([server])
+        rows = await cql.run_async(f"SELECT pk, v FROM {ks}.test")
+        assert {row.pk for row in rows} >= set(written)
+        assert all(row.v == value for row in rows)
