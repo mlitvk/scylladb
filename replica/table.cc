@@ -6757,14 +6757,31 @@ future<> storage_group::stop(sstring reason) noexcept {
     // and output will be written to left and right groups. If either left or right are stopped before
     // main, split completion will add sstable to a closed group, and that might in turn trigger an
     // exception while running under row_cache::external_updater::execute, resulting in node crash.
-    co_await _main_cg->stop(reason);
-    co_await coroutine::parallel_for_each(_split_ready_groups, [&reason] (const compaction_group_ptr& cg_ptr) {
-        return cg_ptr->stop(reason);
-    });
-    co_await coroutine::parallel_for_each(_merging_groups, [&reason] (const compaction_group_ptr& cg_ptr) {
-        return cg_ptr->stop(reason);
-    });
+    //
+    // The stop of a group can fail after its teardown, when its flush failed. The other groups stop
+    // also then, because a later stop of the storage group finds its gate closed and does nothing,
+    // and a group must not be destroyed before it stopped.
+    std::exception_ptr failure;
+    auto keep_first_failure = [&failure] (future<> f) {
+        if (f.failed()) {
+            auto ex = f.get_exception();
+            if (!failure) {
+                failure = std::move(ex);
+            }
+        }
+    };
+    auto stop_groups = [&reason] (const std::vector<compaction_group_ptr>& groups) -> future<> {
+        co_await coroutine::parallel_for_each(groups, [&reason] (const compaction_group_ptr& cg_ptr) {
+            return cg_ptr->stop(reason);
+        });
+    };
+    keep_first_failure(co_await coroutine::as_future(_main_cg->stop(reason)));
+    keep_first_failure(co_await coroutine::as_future(stop_groups(_split_ready_groups)));
+    keep_first_failure(co_await coroutine::as_future(stop_groups(_merging_groups)));
     co_await std::move(closed_gate_fut);
+    if (failure) {
+        co_await coroutine::return_exception_ptr(std::move(failure));
+    }
 }
 
 future<> table::stop_compaction_groups(storage_group& sg) {

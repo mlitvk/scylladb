@@ -25,6 +25,7 @@
 #include "replica/logstor/compaction.hh"
 #include "replica/logstor/record_stream.hh"
 #include "replica/logstor/segment_manager.hh"
+#include "test/boost/sstable_test.hh"
 #include "test/lib/cql_test_env.hh"
 #include "test/lib/eventually.hh"
 #include "test/lib/logstor_test_utils.hh"
@@ -356,6 +357,32 @@ SEASTAR_TEST_CASE(test_table_stop_ends_the_retry_of_a_separator_flush) {
             auto& table = db.find_column_family("test_ks", "tbl");
             table.stop().get();
             BOOST_REQUIRE_GE(utils::get_local_injector().enter_count(flush_failure), 1u);
+            BOOST_REQUIRE_EQUAL(tests::logstor::read_segment_manager_metric("kept_segments"), 1);
+        });
+    });
+}
+
+// Checks that a tablet cleanup whose flush gives up, because logstor stops, stops each compaction
+// group of the tablet before it fails. In split mode the tablet has more groups than the one whose
+// flush fails, and a later stop of the table does not stop the groups of this tablet again.
+SEASTAR_TEST_CASE(test_tablet_cleanup_whose_flush_gives_up_stops_each_compaction_group) {
+    return with_failing_separator_flush([] (cql_test_env& env, unsigned shard) {
+        run_on_shard(env, shard, [&env] (replica::database& db) {
+            auto& table = db.find_column_family("test_ks", "tbl");
+            auto& storage_group = *column_family_test::get_storage_group_manager(table)->storage_groups().at(0);
+            BOOST_REQUIRE(!storage_group.set_split_mode());
+            const auto groups = storage_group.compaction_groups_immediate();
+            BOOST_REQUIRE_EQUAL(groups.size(), 3u);
+
+            auto cleanup = table.cleanup_tablet(db, env.get_system_keyspace().local(), locator::tablet_id(0));
+            wait_for_failed_flush_attempts();
+            BOOST_REQUIRE(!cleanup.available());
+
+            table.get_logstor_segment_manager().begin_stop();
+            BOOST_REQUIRE_THROW(cleanup.get(), std::runtime_error);
+            for (const auto& group : groups) {
+                BOOST_REQUIRE(group->stopped());
+            }
             BOOST_REQUIRE_EQUAL(tests::logstor::read_segment_manager_metric("kept_segments"), 1);
         });
     });
