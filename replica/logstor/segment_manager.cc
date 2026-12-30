@@ -1275,7 +1275,12 @@ future<> segment_manager_impl::run_separator_fiber() {
                 }
                 auto ex = pass.get_exception();
                 if (!co_await retry.after_failed_step(ex)) {
-                    std::ranges::for_each(task.records, drop_from_task);
+                    for (auto& record : task.records) {
+                        if (record.target.cg) {
+                            record.target.cg->on_separator_records_given_up(ex);
+                        }
+                        drop_from_task(record);
+                    }
                     complete = false;
                     break;
                 }
@@ -2316,6 +2321,7 @@ future<> segment_manager_impl::write_task_records(separator_task& task, bool& co
                 // The index still points at these records in the segment of the task. Their table
                 // or their group stops, so the records are dead after it, or recovery separates
                 // them at the next start.
+                group.cg->on_separator_records_given_up(ex);
                 std::for_each(record, group.records.end(), [] (separator_record* r) { drop_from_task(*r); });
                 complete = false;
                 co_return;

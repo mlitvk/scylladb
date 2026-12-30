@@ -560,9 +560,10 @@ class logstor_group {
     separator_buffer _flushing_buffer;
     uint64_t _separator_generation{1};
     shared_future<> _separator_flush{make_ready_future<>()};
-    // The first failure of a separator flush of the group. A flush fails only when the table of the
-    // group stopped or logstor stops, and the records of that flush are then in no segment of the
-    // group, so each later flush_separator() call reports the failure.
+    // The first failure of a separator flush of the group, or of a separator task that gave up records
+    // of the group. Both happen only when the table of the group stopped or logstor stops, and the
+    // records are then in no segment of the group, so each later flush_separator() call reports the
+    // failure.
     std::exception_ptr _separator_flush_failure;
     shared_future<> _active_buffer_allocation{make_ready_future<>()};
     seastar::gate _separator_flush_calls;
@@ -642,6 +643,14 @@ public:
     // failed, each call reports that failure after it waited for its flushes, because the records of
     // that flush are in no segment of the group.
     future<> flush_separator(std::optional<segment_sequence> seq_num = std::nullopt);
+
+    // Makes each later flush_separator() call fail with `ex`, or with the failure that came first,
+    // because the separator gave up records of the group, which are then in no segment of the group.
+    void on_separator_records_given_up(std::exception_ptr ex) noexcept {
+        if (!_separator_flush_failure) {
+            _separator_flush_failure = std::move(ex);
+        }
+    }
 
     // Lets the separator write to this group. Called by the compaction manager when the group is
     // registered with it, which is what makes the group's buffers flushable.
