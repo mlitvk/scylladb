@@ -3397,13 +3397,20 @@ void database::update_dirty_memory_threshold(size_t reserved_memory) {
     _dirty_memory_manager.update_threshold(threshold);
 }
 
+size_t database::measure_logstor_memory_usage() {
+    if (!_logstor) {
+        return 0;
+    }
+    const size_t logstor_memory = get_logstor_memory_usage();
+    _logstor->update_total_memory_usage(logstor_memory);
+    return logstor_memory;
+}
+
 void database::update_logstor_memory_usage() {
     if (!_logstor) {
         return;
     }
-    const size_t logstor_memory = get_logstor_memory_usage();
-    update_dirty_memory_threshold(logstor_memory);
-    _logstor->update_total_memory_usage(logstor_memory);
+    update_dirty_memory_threshold(measure_logstor_memory_usage());
 }
 
 size_t database::get_logstor_memory_usage() const {

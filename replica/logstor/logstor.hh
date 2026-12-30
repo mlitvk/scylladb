@@ -125,7 +125,11 @@ public:
     // segment_manager::make_record_stream_sink(). While refuses_tablets() is true, the function
     // fails with critical_disk_utilization_exception, and so does an open sink at its next segment
     // write.
-    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream);
+    // `measure_memory` must give the current logstor memory of the shard to
+    // update_total_memory_usage(). This function calls it before its check, and the sink calls it
+    // before each segment write, until the sink is closed or aborted.
+    future<std::unique_ptr<record_stream_sink>> make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream,
+            noncopyable_function<void()> measure_memory);
 
     segment_manager& get_segment_manager() noexcept;
     const segment_manager& get_segment_manager() const noexcept;

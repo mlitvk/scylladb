@@ -307,7 +307,7 @@ public:
 
 future<foreign_record_stream_sink> make_foreign_record_stream_sink(sharded<replica::database>& db, table_id tid, shard_id target_shard) {
     auto sink = co_await db.invoke_on(target_shard, [tid] (replica::database& db) -> future<record_stream_sink_ptr> {
-        co_return make_foreign(co_await db.find_column_family(tid).make_logstor_record_sink());
+        co_return make_foreign(co_await db.find_column_family(tid).make_logstor_record_sink(db));
     });
     co_return foreign_record_stream_sink(db, target_shard, std::move(sink));
 }

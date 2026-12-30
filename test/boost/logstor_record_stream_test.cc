@@ -1288,7 +1288,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_refuses_when_the_pool_is_criti
     auto rest = make_chunks(schema, std::span(records).subspan(before_level_change), 7);
 
     const auto refused_before = segment_manager_metric("streams_refused");
-    auto sink = env.ls.make_record_stream_sink(schema->id(), {}).get();
+    auto sink = env.ls.make_record_stream_sink(schema->id(), {}, [] {}).get();
     sink->put(first).get();
     BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
 
@@ -1300,7 +1300,7 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_refuses_when_the_pool_is_criti
     BOOST_REQUIRE_EXCEPTION(sink->put(rest).get(), replica::critical_disk_utilization_exception, names_the_space);
     sink->abort().get();
     sink.reset();
-    BOOST_REQUIRE_EXCEPTION(env.ls.make_record_stream_sink(schema->id(), {}).get(), replica::critical_disk_utilization_exception, names_the_space);
+    BOOST_REQUIRE_EXCEPTION(env.ls.make_record_stream_sink(schema->id(), {}, [] {}).get(), replica::critical_disk_utilization_exception, names_the_space);
     BOOST_REQUIRE_EQUAL(segment_manager_metric("streams_refused") - refused_before, 2);
     group.close_gates().get();
 
@@ -1342,10 +1342,10 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_refuses_above_the_migration_me
         return std::string_view(e.what()).contains("rejected streamed logstor records: logstor memory at");
     };
     env.ls.update_total_memory_usage(limit + 1);
-    BOOST_REQUIRE_EXCEPTION(env.ls.make_record_stream_sink(schema->id(), {}).get(), replica::critical_disk_utilization_exception, names_the_memory);
+    BOOST_REQUIRE_EXCEPTION(env.ls.make_record_stream_sink(schema->id(), {}, [] {}).get(), replica::critical_disk_utilization_exception, names_the_memory);
 
     env.ls.update_total_memory_usage(limit);
-    auto sink = env.ls.make_record_stream_sink(schema->id(), {}).get();
+    auto sink = env.ls.make_record_stream_sink(schema->id(), {}, [] {}).get();
     sink->put(first).get();
     BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
 
@@ -1363,6 +1363,63 @@ SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_refuses_above_the_migration_me
         } else {
             BOOST_REQUIRE(!lookup_location(group.logstor_index(), index_key_of(schema, records[i]), *schema));
         }
+    }
+}
+
+// The sink measures the logstor memory before each segment, so a stream whose index entries take the
+// memory above the tablet migration memory level fails at its next segment, with no update of the
+// memory from outside the sink.
+SEASTAR_THREAD_TEST_CASE(test_logstor_record_sink_measures_the_memory_before_each_segment) {
+    auto schema = make_schema();
+    const size_t shard_memory = size_t(1) << 30;
+    utils::updateable_value_source<double> migration_level(1);
+    logstor_env env(logstor_params{
+        .available_memory = shard_memory,
+        .tablet_migration_memory_utilization_level = utils::updateable_value<double>(migration_level),
+    });
+    test_logstor_group group(schema, env.ls);
+    auto compaction_guard = env.ls.get_compaction_manager().disable_compaction(group).get();
+    env.catalog.add(group);
+
+    const auto records = make_records(150, 2000);
+    const auto starts = segment_starts(schema, records);
+    BOOST_REQUIRE_GE(starts.size(), 3);
+    // The records of the first segment and the first record of the second one: the sink writes the
+    // first segment and keeps the record in its buffer.
+    const size_t before_level_change = starts[1] + 1;
+    auto first = make_chunks(schema, std::span(records).first(before_level_change), 7);
+    auto rest = make_chunks(schema, std::span(records).subspan(before_level_change), 7);
+
+    // The logstor memory of the test is the memory of the index of the group.
+    auto index_memory = [&group] {
+        return group.logstor_index().get_usage().memory_usage;
+    };
+    const size_t memory_before = index_memory();
+    const auto refused_before = segment_manager_metric("streams_refused");
+    auto sink = env.ls.make_record_stream_sink(schema->id(), {}, [&] {
+        env.ls.update_total_memory_usage(index_memory());
+    }).get();
+    sink->put(first).get();
+    BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
+
+    // The sink measured the memory last before it wrote the first segment, so the value that the
+    // store has is `memory_before`, which is under the new limit. Only a new measurement shows
+    // that the index entries of the first segment took the memory above the limit.
+    const size_t memory_after = index_memory();
+    BOOST_REQUIRE_LT(memory_before, memory_after / 2);
+    migration_level.set(double(memory_after / 2) / shard_memory);
+    BOOST_REQUIRE_EXCEPTION(sink->put(rest).get(), replica::critical_disk_utilization_exception,
+            [] (const replica::critical_disk_utilization_exception& e) {
+        return std::string_view(e.what()).contains("rejected streamed logstor records: logstor memory at");
+    });
+    sink->abort().get();
+    sink.reset();
+    BOOST_REQUIRE_EQUAL(segment_manager_metric("streams_refused") - refused_before, 1);
+    group.close_gates().get();
+
+    BOOST_REQUIRE_EQUAL(group.logstor_segments().segment_count(), 1);
+    for (size_t i = 0; i < starts[1]; ++i) {
+        require_reads_back(env.ls, schema, group.logstor_index(), records[i]);
     }
 }
 

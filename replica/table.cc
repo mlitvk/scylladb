@@ -1957,10 +1957,15 @@ future<std::vector<std::unique_ptr<logstor::record_stream_source>>> table::make_
     co_return sources;
 }
 
-future<std::unique_ptr<logstor::record_stream_sink>> table::make_logstor_record_sink() {
+future<std::unique_ptr<logstor::record_stream_sink>> table::make_logstor_record_sink(database& db) {
     // The sink keeps the stream in progress for the table until the sink is closed or aborted, so
     // the stop of the table and await_pending_ops() wait for the sink.
-    return _logstor->make_record_stream_sink(schema()->id(), stream_in_progress());
+    // The sink gives the measured memory to logstor only. It does not update the dirty memory
+    // threshold, which the periodic update of the database keeps current, so that a stream does
+    // not move the memtable limits at each segment.
+    // The sink calls the function only while it is open, and the stop of logstor waits for the
+    // open sinks, so `db` is valid at each call.
+    return _logstor->make_record_stream_sink(schema()->id(), stream_in_progress(), [&db] { db.measure_logstor_memory_usage(); });
 }
 
 future<utils::chunked_vector<sstables::entry_descriptor>>

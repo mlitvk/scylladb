@@ -142,14 +142,21 @@ bool logstor::refuses_tablets() const noexcept {
     return _admission.refuses_tablets();
 }
 
-future<std::unique_ptr<record_stream_sink>> logstor::make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream) {
+future<std::unique_ptr<record_stream_sink>> logstor::make_record_stream_sink(table_id table, utils::phased_barrier::operation table_stream,
+        noncopyable_function<void()> measure_memory) {
     // A streamed tablet takes the space that compaction needs. The check reads the live records and
     // not the free segments, because compaction can reclaim the dead records and not the live ones.
     // The records of a segment count in the live records when the segment is written, so each open
     // sink writes at most one segment above the level.
-    // A streamed tablet also adds index entries, which nothing evicts. For the memory, the check
-    // reads the value of the last update_total_memory_usage().
-    return _segment_manager.make_record_stream_sink(table, std::move(table_stream), [this] { return _admission.tablet_refusal(); });
+    // A streamed tablet also adds index entries, which nothing evicts. A stream adds them faster
+    // than the periodic update of the logstor memory follows, so the check measures the memory
+    // first. The index of a segment is complete before the sink writes the next segment, so each
+    // open sink adds at most the index entries of one segment above the level.
+    return _segment_manager.make_record_stream_sink(table, std::move(table_stream),
+            [this, measure_memory = std::move(measure_memory)] {
+                measure_memory();
+                return _admission.tablet_refusal();
+            });
 }
 
 segment_manager& logstor::get_segment_manager() noexcept {

@@ -1639,7 +1639,9 @@ public:
 
     // Returns a sink for a record stream of this table. The stream is in progress for the table
     // until the sink is closed or aborted.
-    future<std::unique_ptr<logstor::record_stream_sink>> make_logstor_record_sink();
+    // The sink measures the logstor memory of the shard through `db`, see
+    // logstor::make_record_stream_sink(). The caller must pass the database of this shard.
+    future<std::unique_ptr<logstor::record_stream_sink>> make_logstor_record_sink(database& db);
 
     // Clones storage of a given tablet. Memtable is flushed first to guarantee that the
     // snapshot (list of sstables) will include all the data written up to the time it was taken.
@@ -2350,8 +2352,11 @@ public:
     void trigger_logstor_compaction(bool major);
     size_t get_logstor_memory_usage() const;
     size_t get_logstor_index_entries_memory_usage() const;
-    // Measures the logstor memory of this shard, and updates the two limits that depend on it: the
-    // dirty memory threshold and the memory level of logstor.
+    // Measures the logstor memory of this shard, gives the result to the memory levels of logstor,
+    // and returns it. Visits each table of the shard and does not yield.
+    size_t measure_logstor_memory_usage();
+    // Measures the logstor memory of this shard as measure_logstor_memory_usage() does, and also
+    // updates the dirty memory threshold, which depends on it.
     void update_logstor_memory_usage();
     logstor::cluster_options& logstor_cluster_options() noexcept {
         return *_logstor_cluster_options;
