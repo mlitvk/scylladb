@@ -434,6 +434,7 @@ add_scylla_test(combined_tests
     logstor_index_test.cc
     logstor_index_tree_test.cc
     logstor_record_stream_test.cc
+    logstor_segment_invalidator_test.cc
     logstor_segment_pool_test.cc
     logstor_write_buffer_test.cc
     memtable_test.cc

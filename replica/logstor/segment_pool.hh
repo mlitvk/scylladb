@@ -89,10 +89,16 @@ public:
     // The caller must not call allocate() again before the previous call ends.
     future<seg_ptr> allocate(abort_source& as);
 
-    // Puts the segment on the free list, and returns true. A segment at or above the configured
-    // count is retired, and this returns false.
+    // Returns true if the segment is at or above the configured count. Such a segment is never
+    // allocated again.
+    bool is_retired(log_segment_id segment_id) const noexcept {
+        return segment_id.value >= _configured_segment_count;
+    }
+
+    // Puts the segment on the free list, and returns true. For a retired segment it does nothing
+    // and returns false.
     bool free(log_segment_id segment_id) noexcept {
-        if (segment_id.value >= _configured_segment_count) {
+        if (is_retired(segment_id)) {
             return false;
         }
         // The free list has room for every configured segment, so this does not allocate.
